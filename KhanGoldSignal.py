@@ -2,1147 +2,766 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
-import json
 import hashlib
-from datetime import datetime, timedelta, timezone, time
+import json
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+# ============================================================
+# AFG GOLD V2 — SINGLE FILE
+# XAU/USD + BTC/USD | Rule-Based Multi-Timeframe Trend Following
+# Analytical only: does not place broker orders.
+# ============================================================
+
 st.set_page_config(
-    page_title="KhanGoldSignal | GOLD & BTC",
+    page_title="AFG GOLD V2",
     page_icon="🟡",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
 
-APP_NAME = "KhanGoldSignal"
-UTC = timezone.utc
+st.markdown("""
+<style>
+.stApp {background:#090611;color:#e9def6}
+[data-testid="stSidebar"] {background:#17131f;border-right:1px solid #493653}
+.block-container {max-width:1220px;padding-top:1.1rem;padding-bottom:2rem}
+div[data-testid="stMetric"] {background:#100b1b;border:1px solid #49345d;padding:12px;border-radius:12px}
+.gold-title {color:#e5bd55;font-size:31px;font-weight:900;letter-spacing:.3px}
+.small-muted {color:#a28dbb;font-size:11px;letter-spacing:1.5px}
+.signal-card {background:#100b1b;border:1px solid #49345d;border-radius:14px;padding:14px 16px}
+div.stButton>button[kind="primary"] {background:#b58a36;border-color:#b58a36;color:#160f1d}
+</style>
+""", unsafe_allow_html=True)
+
 ASSETS = {
-    "GOLD": {"symbol": "XAU/USD", "label": "XAUUSD"},
-    "BITCOIN": {"symbol": "BTC/USD", "label": "BTCUSD"}
+    "XAU/USD": {
+        "symbol": "XAU/USD", "label": "Gold", "digits": 2,
+        "market": "GOLD", "session_timezone": "America/New_York",
+    },
+    "BTC/USD": {
+        "symbol": "BTC/USD", "label": "Bitcoin", "digits": 2,
+        "market": "CRYPTO", "session_timezone": "UTC",
+    },
 }
 PROFILES = {
-    "Scalping": {
-        "entry_tf": "1min", "trend_tf": "5min", "confirm_tf": "15min",
-        "min_score": 65, "min_adx": 15, "atr_sl": 1.5,
-        "pullback_min": .05, "pullback_max": .75
-    },
-    "Intraday": {
-        "entry_tf": "15min", "trend_tf": "1h", "confirm_tf": "4h",
-        "min_score": 65, "min_adx": 16, "atr_sl": 1.7,
-        "pullback_min": .08, "pullback_max": .90
-    },
-    "Swing": {
-        "entry_tf": "4h", "trend_tf": "1day", "confirm_tf": "1day",
-        "min_score": 65, "min_adx": 17, "atr_sl": 2.0,
-        "pullback_min": .10, "pullback_max": 1.10
-    }
+    "Scalping": {"validity_minutes": 30, "timeframe": "5min", "adx_min": 18},
+    "Intraday": {"validity_minutes": 60, "timeframe": "15min", "adx_min": 20},
+    "Swing": {"validity_minutes": 240, "timeframe": "1h", "adx_min": 22},
 }
-VALIDITY_MINUTES = 45
-SIGNAL_TABLE = "signals"
-OUTBOX_TABLE = "telegram_outbox"
+TP_R_MULTIPLES = (1.4, 2.2, 3.0)
+MIN_SCORE = 40
+# Limit-first policy. Market entries are disabled by default to avoid chasing price.
+ALLOW_MARKET_ENTRIES = False
+MAX_DATA_AGE_MINUTES = {"5min": 20, "15min": 45, "1h": 180, "4h": 600}
 
-st.markdown(
-    """<style>
-    .stApp{background:#090611;color:#e3d9f2}
-    .block-container{max-width:1400px;padding-top:1rem}
-    [data-testid=stSidebar]{background:#17131f}
-    div[data-testid=stMetric]{background:#100b1b;border:1px solid #30233d;padding:10px;border-radius:12px}
-    </style>""",
-    unsafe_allow_html=True
-)
+def get_secret(name):
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
 
-# --------------------------- General helpers ---------------------------
+TWELVE_DATA_API_KEY = get_secret("TWELVE_DATA_API_KEY")
+TELEGRAM_BOT_TOKEN = get_secret("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = get_secret("TELEGRAM_CHAT_ID")
+SUPABASE_URL = get_secret("SUPABASE_URL").rstrip("/")
+SUPABASE_KEY = get_secret("SUPABASE_KEY")
 
 def utc_now():
-    return datetime.now(UTC)
+    return datetime.now(timezone.utc)
 
-def iso_utc(value):
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value
-    return value.astimezone(UTC).isoformat()
+def iso_time(value):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
 
-def parse_dt(value):
+def parse_time(value):
     if not value:
         return None
     try:
-        result = pd.Timestamp(value).to_pydatetime()
+        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         if result.tzinfo is None:
-            result = result.replace(tzinfo=UTC)
-        return result.astimezone(UTC)
+            result = result.replace(tzinfo=timezone.utc)
+        return result.astimezone(timezone.utc)
     except Exception:
         return None
 
-def num(value, default=None):
-    try:
-        result = float(value)
-        return result if np.isfinite(result) else default
-    except Exception:
-        return default
+def format_price(value, asset):
+    if value is None or pd.isna(value):
+        return "—"
+    digits = ASSETS.get(asset, {}).get("digits", 2)
+    return f"{float(value):,.{digits}f}"
 
-def price(value):
-    result = num(value)
-    return f"{result:,.2f}" if result is not None else "—"
+def make_signal_key(asset, profile, direction, candle_time):
+    raw = f"{asset}|{profile}|{direction}|{candle_time.isoformat()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def secret(name, default=""):
-    try:
-        return str(st.secrets.get(name, default)).strip()
-    except Exception:
-        return str(default).strip()
-
-def interval_delta(tf):
-    values = {
-        "1min": timedelta(minutes=1),
-        "5min": timedelta(minutes=5),
-        "15min": timedelta(minutes=15),
-        "30min": timedelta(minutes=30),
-        "1h": timedelta(hours=1),
-        "4h": timedelta(hours=4),
-        "1day": timedelta(days=1)
-    }
-    return values[tf]
-
-def market_session():
-    now = utc_now()
-    london = now.astimezone(ZoneInfo("Europe/London"))
-    new_york = now.astimezone(ZoneInfo("America/New_York"))
-    london_open = london.weekday() < 5 and 8 <= london.hour < 17
-    ny_open = new_york.weekday() < 5 and 8 <= new_york.hour < 17
-    if london_open and ny_open:
-        return "LONDON / NEW YORK OVERLAP"
-    if london_open:
-        return "LONDON"
-    if ny_open:
-        return "NEW YORK"
-    return "ASIA / OFF SESSION" if now.weekday() < 5 else "WEEKEND"
-
-# --------------------------- Gold market calendar ---------------------------
-# Default schedule is a configurable reference schedule, not a broker guarantee.
-# Defaults: Sunday 18:00 New York open; Friday 17:00 close;
-# daily maintenance break 17:00-18:00 New York time.
-# Configure these values in Streamlit secrets to match the actual broker.
-
-def gold_market_status(now=None):
+def gold_market_is_open(now=None):
+    """Approximate OTC gold schedule; broker holidays/maintenance may differ."""
     now = now or utc_now()
-    tz_name = secret("GOLD_MARKET_TIMEZONE", "America/New_York")
-    try:
-        market_tz = ZoneInfo(tz_name)
-    except Exception:
-        return False, f"Invalid GOLD_MARKET_TIMEZONE: {tz_name}"
+    ny = now.astimezone(ZoneInfo("America/New_York"))
+    wd, minute = ny.weekday(), ny.hour * 60 + ny.minute
+    if wd == 5 or (wd == 4 and minute >= 17 * 60) or (wd == 6 and minute < 18 * 60):
+        return False
+    if 17 * 60 <= minute < 18 * 60:
+        return False
+    return True
 
-    local = now.astimezone(market_tz)
+def asset_market_is_open(asset, now=None):
+    return True if asset == "BTC/USD" else gold_market_is_open(now)
 
-    closed_dates = {
-        item.strip()
-        for item in secret("GOLD_MARKET_CLOSED_DATES", "").split(",")
-        if item.strip()
-    }
-    if local.date().isoformat() in closed_dates:
-        return False, "Configured market holiday"
+def get_market_session(now=None):
+    now = now or utc_now()
+    london = now.astimezone(ZoneInfo("Europe/London"))
+    ny = now.astimezone(ZoneInfo("America/New_York"))
+    la, na = 8 <= london.hour < 17, 8 <= ny.hour < 17
+    if la and na:
+        return "London–New York Overlap"
+    if la:
+        return "London"
+    if na:
+        return "New York"
+    return "Asia"
 
-    try:
-        friday_close = time.fromisoformat(secret("GOLD_FRIDAY_CLOSE", "17:00"))
-        sunday_open = time.fromisoformat(secret("GOLD_SUNDAY_OPEN", "18:00"))
-        maintenance_start = time.fromisoformat(secret("GOLD_MAINTENANCE_START", "17:00"))
-        maintenance_end = time.fromisoformat(secret("GOLD_MAINTENANCE_END", "18:00"))
-    except Exception:
-        return False, "Invalid gold market session configuration"
+# ---------------- Indicators ----------------
 
-    weekday = local.weekday()
-    clock = local.timetz().replace(tzinfo=None)
+def calculate_ema(series, period):
+    return series.ewm(span=period, adjust=False).mean()
 
-    if weekday == 5:
-        return False, "Weekend closure"
-    if weekday == 6 and clock < sunday_open:
-        return False, "Weekend closure"
-    if weekday == 4 and clock >= friday_close:
-        return False, "Weekend closure"
-    if maintenance_start <= clock < maintenance_end:
-        return False, "Daily maintenance break"
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+    ag = gain.ewm(alpha=1 / period, adjust=False).mean()
+    al = loss.ewm(alpha=1 / period, adjust=False).mean()
+    rs = ag / al.replace(0, np.nan)
+    return 100 - 100 / (1 + rs)
 
-    # Optional full-day holiday range, comma-separated YYYY-MM-DD.
-    # Exact dates are configured by the operator; no holiday is guessed.
-    return True, "OPEN"
+def calculate_atr(df, period=14):
+    prev = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev).abs(),
+        (df["low"] - prev).abs()
+    ], axis=1).max(axis=1)
+    return tr.ewm(alpha=1 / period, adjust=False).mean()
 
-def market_status_text():
-    is_open, reason = gold_market_status()
-    return ("OPEN", reason) if is_open else ("CLOSED", reason)
+def calculate_adx(df, period=14):
+    up, down = df["high"].diff(), -df["low"].diff()
+    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0), index=df.index)
+    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0), index=df.index)
+    atr = calculate_atr(df, period).replace(0, np.nan)
+    plus_di = 100 * plus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr
+    minus_di = 100 * minus_dm.ewm(alpha=1 / period, adjust=False).mean() / atr
+    den = (plus_di + minus_di).replace(0, np.nan)
+    dx = 100 * (plus_di - minus_di).abs() / den
+    return dx.ewm(alpha=1 / period, adjust=False).mean()
 
-# --------------------------- Market data ---------------------------
+def add_indicators(df):
+    d = df.copy()
+    for p in (20, 50, 200):
+        d[f"ema{p}"] = calculate_ema(d["close"], p)
+    d["rsi"] = calculate_rsi(d["close"])
+    d["atr"] = calculate_atr(d)
+    d["adx"] = calculate_adx(d)
+    d["volume_sma"] = d["volume"].rolling(20).mean() if "volume" in d else np.nan
+    return d.replace([np.inf, -np.inf], np.nan).dropna(subset=[
+        "ema20", "ema50", "ema200", "rsi", "atr", "adx"
+    ]).copy()
+
+# ---------------- Market data ----------------
 
 @st.cache_data(ttl=45, show_spinner=False)
 def get_candles(api_key, symbol, interval, outputsize=500):
+    if not api_key:
+        raise ValueError("TWELVE_DATA_API_KEY در Streamlit Secrets تنظیم نشده است.")
     response = requests.get(
         "https://api.twelvedata.com/time_series",
         params={
-            "symbol": symbol,
-            "interval": interval,
-            "outputsize": outputsize,
-            "apikey": api_key,
-            "format": "JSON",
-            "timezone": "UTC"
+            "symbol": symbol, "interval": interval,
+            "outputsize": outputsize, "apikey": api_key,
+            "format": "JSON", "timezone": "UTC",
         },
-        timeout=25
+        timeout=25,
     )
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
-        raise RuntimeError(
-            f"Twelve Data {symbol} {interval}: "
-            f"{payload.get('message', payload.get('code', 'No data'))}"
-        )
+        raise ValueError(payload.get("message", "داده بازار دریافت نشد."))
+    frame = pd.DataFrame(payload["values"])
+    for col in ("open", "high", "low", "close"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    if "volume" in frame:
+        frame["volume"] = pd.to_numeric(frame["volume"], errors="coerce")
+    frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
+    frame = frame.dropna(subset=["datetime", "open", "high", "low", "close"])
+    frame = frame.sort_values("datetime").set_index("datetime")
+    if len(frame) < 220:
+        raise ValueError(f"داده کافی برای {symbol} / {interval} موجود نیست.")
+    return frame
 
-    data = pd.DataFrame(payload["values"])
-    for column in ("open", "high", "low", "close"):
-        data[column] = pd.to_numeric(data[column], errors="coerce")
-    data["datetime"] = pd.to_datetime(
-        data["datetime"], utc=True, errors="coerce"
-    )
-    data = (
-        data.dropna(subset=["datetime", "open", "high", "low", "close"])
-        .sort_values("datetime")
-        .drop_duplicates("datetime")
-        .set_index("datetime")
-    )
-    data = data[data.index <= utc_now() - interval_delta(interval)]
-    if len(data) < 220:
-        raise RuntimeError(f"Not enough closed candles for {symbol} {interval}.")
-    return data
+def load_profile_data(asset, profile):
+    symbol = ASSETS[asset]["symbol"]
+    d4 = add_indicators(get_candles(TWELVE_DATA_API_KEY, symbol, "4h"))
+    d1 = add_indicators(get_candles(TWELVE_DATA_API_KEY, symbol, "1h"))
+    d15 = add_indicators(get_candles(TWELVE_DATA_API_KEY, symbol, "15min"))
+    de = add_indicators(get_candles(TWELVE_DATA_API_KEY, symbol, PROFILES[profile]["timeframe"]))
+    return d4, d1, d15, de
 
-def add_indicators(data):
-    result = data.copy()
-    close = result.close
+def data_is_fresh(data, interval):
+    if data is None or data.empty:
+        return False
+    age = (utc_now() - data.index[-1].to_pydatetime()).total_seconds() / 60
+    return age <= MAX_DATA_AGE_MINUTES.get(interval, 180)
 
-    for length in (20, 50, 200):
-        result[f"ema{length}"] = close.ewm(
-            span=length, adjust=False
-        ).mean()
+# ---------------- Analysis engine ----------------
 
-    delta = close.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    result["rsi"] = (
-        (100 - 100 / (1 + rs))
-        .mask((loss == 0) & (gain > 0), 100)
-        .mask((gain == 0) & (loss > 0), 0)
-    )
-
-    previous = close.shift(1)
-    true_range = pd.concat(
-        [
-            result.high - result.low,
-            (result.high - previous).abs(),
-            (result.low - previous).abs()
-        ],
-        axis=1
-    ).max(axis=1)
-    result["atr"] = true_range.ewm(alpha=1/14, adjust=False).mean()
-
-    up = result.high.diff()
-    down = -result.low.diff()
-    plus = pd.Series(
-        np.where((up > down) & (up > 0), up, 0), index=result.index
-    )
-    minus = pd.Series(
-        np.where((down > up) & (down > 0), down, 0), index=result.index
-    )
-    smooth = true_range.ewm(alpha=1/14, adjust=False).mean().replace(0, np.nan)
-    pdi = 100 * plus.ewm(alpha=1/14, adjust=False).mean() / smooth
-    mdi = 100 * minus.ewm(alpha=1/14, adjust=False).mean() / smooth
-    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
-    result["adx"] = dx.ewm(alpha=1/14, adjust=False).mean()
-    result["plus_di"] = pdi
-    result["minus_di"] = mdi
-
-    return result.replace([np.inf, -np.inf], np.nan).dropna()
-
-def trend(row):
-    if (
-        row.ema20 > row.ema50
-        and row.close > row.ema200
-        and row.plus_di > row.minus_di
-    ):
+def get_trend(data):
+    if data is None or len(data) < 205:
+        return "NEUTRAL"
+    r = data.iloc[-1]
+    if r.close > r.ema20 > r.ema50 > r.ema200:
         return "BULLISH"
-    if (
-        row.ema20 < row.ema50
-        and row.close < row.ema200
-        and row.minus_di > row.plus_di
-    ):
+    if r.close < r.ema20 < r.ema50 < r.ema200:
         return "BEARISH"
-    return "SIDEWAYS"
+    return "NEUTRAL"
 
-# --------------------------- Strategy ---------------------------
-
-def evaluate(entry_raw, trend_raw, confirm_raw, profile):
-    cfg = PROFILES[profile]
-    entry_data = add_indicators(entry_raw)
-    trend_data = add_indicators(trend_raw)
-    confirm_data = add_indicators(confirm_raw)
-
-    if min(len(entry_data), len(trend_data), len(confirm_data)) < 5:
-        raise RuntimeError("Insufficient indicator history")
-
-    current = entry_data.iloc[-1]
-    previous = entry_data.iloc[-2]
-    main_trend = trend(trend_data.iloc[-1])
-    higher_trend = trend(confirm_data.iloc[-1])
-    entry_trend = trend(current)
-
-    current_price = float(current.close)
-    atr_value = float(current.atr)
-
-    long_conditions = [
-        entry_trend == "BULLISH",
-        main_trend == "BULLISH",
-        higher_trend == "BULLISH",
-        current.adx >= cfg["min_adx"],
-        current.plus_di > current.minus_di,
-        50 <= current.rsi <= 70,
-        current_price > current.ema20,
-        current.ema20 > current.ema50,
-        current.close > current.open,
-        current.close > previous.high
-    ]
-    short_conditions = [
-        entry_trend == "BEARISH",
-        main_trend == "BEARISH",
-        higher_trend == "BEARISH",
-        current.adx >= cfg["min_adx"],
-        current.minus_di > current.plus_di,
-        30 <= current.rsi <= 50,
-        current_price < current.ema20,
-        current.ema20 < current.ema50,
-        current.close < current.open,
-        current.close < previous.low
-    ]
-    weights = [15, 20, 15, 10, 10, 8, 7, 5, 5, 5]
-    long_score = sum(w for w, ok in zip(weights, long_conditions) if ok)
-    short_score = sum(w for w, ok in zip(weights, short_conditions) if ok)
-
-    if long_score > short_score:
-        direction, score = "BUY", long_score
-    elif short_score > long_score:
-        direction, score = "SELL", short_score
-    else:
-        direction, score = "WAIT", max(long_score, short_score)
-
-    distance_atr = (
-        abs(current_price - float(current.ema20)) / atr_value
-        if atr_value > 0 else 999
-    )
-    aligned = (
-        main_trend == ("BULLISH" if direction == "BUY" else "BEARISH")
-        and higher_trend == ("BULLISH" if direction == "BUY" else "BEARISH")
-    )
-    if (
-        direction == "WAIT"
-        or not aligned
-        or score < cfg["min_score"]
-        or not cfg["pullback_min"] <= distance_atr <= cfg["pullback_max"]
-        or float(current.high - current.low) > 2.8 * atr_value
-    ):
-        direction = "WAIT"
-
-    entry_type = "NONE"
-    entry_price = zone_low = zone_high = stop_loss = np.nan
-    targets = [np.nan, np.nan, np.nan]
-    grade = "—"
-    risk_label = "NO TRADE"
-    status = "WAIT"
-
-    if direction in ("BUY", "SELL") and atr_value > 0:
-        # Near the live/closed-candle price: MARKET. Otherwise a two-price LIMIT zone.
-        # A LIMIT zone is centered around EMA20 and has a total width of 0.10 ATR.
-        market_threshold = max(0.08, min(0.15, cfg["pullback_min"] + 0.05))
-        if distance_atr <= market_threshold:
-            entry_type = "MARKET"
-            entry_price = current_price
-            zone_low = zone_high = np.nan
-        else:
-            entry_type = "LIMIT"
-            zone_low = float(current.ema20 - 0.05 * atr_value)
-            zone_high = float(current.ema20 + 0.05 * atr_value)
-            entry_price = (zone_low + zone_high) / 2.0
-
-        swing_low = float(entry_data.low.tail(10).min())
-        swing_high = float(entry_data.high.tail(10).max())
-
-        if direction == "BUY":
-            stop_loss = min(swing_low, entry_price - cfg["atr_sl"] * atr_value)
-            risk = entry_price - stop_loss
-        else:
-            stop_loss = max(swing_high, entry_price + cfg["atr_sl"] * atr_value)
-            risk = stop_loss - entry_price
-
-        if risk > 0 and np.isfinite(risk):
-            sign = 1 if direction == "BUY" else -1
-            targets = [entry_price + sign * risk * factor for factor in (1, 2, 3)]
-            grade = "A" if score >= 85 else "B" if score >= 70 else "C"
-            risk_label = (
-                "LOWER SETUP RISK" if score >= 85
-                else "MODERATE SETUP" if score >= 70
-                else "WEAKER SETUP"
-            )
-            status = "ACTIVE_TRADE" if entry_type == "MARKET" else "PENDING_LIMIT"
-        else:
-            direction = "WAIT"
-            entry_type = "NONE"
-            entry_price = zone_low = zone_high = stop_loss = np.nan
-            targets = [np.nan, np.nan, np.nan]
-
+def analyze_market_structure(data, lookback=20):
+    if data is None or len(data) < lookback * 2:
+        return {"direction": "NEUTRAL", "swing_high": None, "swing_low": None,
+                "higher_high": False, "higher_low": False, "lower_high": False, "lower_low": False}
+    recent, previous = data.iloc[-lookback:], data.iloc[-2 * lookback:-lookback]
+    rh, ph = float(recent.high.max()), float(previous.high.max())
+    rl, pl = float(recent.low.min()), float(previous.low.min())
+    hh, hl, lh, ll = rh > ph, rl > pl, rh < ph, rl < pl
+    direction = "BULLISH" if hh and hl else "BEARISH" if lh and ll else "NEUTRAL"
+    # Recent local swing levels, excluding the currently forming candle.
     return {
-        "asset": "",
-        "profile": profile,
-        "direction": direction,
-        "entry_type": entry_type,
-        "entry_price": num(entry_price),
-        "zone_low": num(zone_low),
-        "zone_high": num(zone_high),
-        "stop_loss": num(stop_loss),
-        "tp1": num(targets[0]),
-        "tp2": num(targets[1]),
-        "tp3": num(targets[2]),
-        "score": int(score),
-        "grade": grade,
-        "risk_level": risk_label,
-        "session": market_session(),
-        "candle_time": iso_utc(entry_data.index[-1].to_pydatetime()),
-        "current_price": current_price,
-        "atr": atr_value,
-        "status": status
+        "direction": direction, "swing_high": float(data.high.iloc[-lookback-1:-1].max()),
+        "swing_low": float(data.low.iloc[-lookback-1:-1].min()),
+        "higher_high": bool(hh), "higher_low": bool(hl),
+        "lower_high": bool(lh), "lower_low": bool(ll),
     }
 
-def build_candidate(api_key, asset, profile):
-    asset_cfg = ASSETS[asset]
-    profile_cfg = PROFILES[profile]
-    entry_data = get_candles(
-        api_key, asset_cfg["symbol"], profile_cfg["entry_tf"], 500
-    )
-    trend_data = get_candles(
-        api_key, asset_cfg["symbol"], profile_cfg["trend_tf"], 400
-    )
-    confirm_data = get_candles(
-        api_key, asset_cfg["symbol"], profile_cfg["confirm_tf"], 400
-    )
-    candidate = evaluate(entry_data, trend_data, confirm_data, profile)
-    candidate["asset"] = asset
-    candidate["current_price"] = float(entry_data.close.iloc[-1])
-    candidate["atr"] = float(add_indicators(entry_data).atr.iloc[-1])
-    candidate["setup_key"] = hashlib.sha256(
-        (
-            f"{asset}|{profile}|{candidate['direction']}|"
-            f"{candidate['entry_type']}|{candidate['candle_time']}"
-        ).encode()
-    ).hexdigest()[:32]
-    return candidate
+def analyze_momentum(data):
+    if data is None or len(data) < 3:
+        return "NEUTRAL"
+    c, p = data.iloc[-1], data.iloc[-2]
+    if c.rsi >= 52 and c.close > c.ema20 and c.ema20 > p.ema20:
+        return "BULLISH"
+    if c.rsi <= 48 and c.close < c.ema20 and c.ema20 < p.ema20:
+        return "BEARISH"
+    return "NEUTRAL"
 
-# --------------------------- Supabase: existing schema ---------------------------
+def analyze_pullback(data, direction):
+    if data is None or len(data) < 6:
+        return False
+    c, recent = data.iloc[-1], data.iloc[-6:]
+    atr = float(c.atr)
+    if not np.isfinite(atr) or atr <= 0:
+        return False
+    if direction == "BULLISH":
+        touched = float(recent.low.min()) <= float(recent.ema20.max()) + atr * .20
+        return bool(touched and c.close > c.ema20 and c.close >= c.open)
+    if direction == "BEARISH":
+        touched = float(recent.high.max()) >= float(recent.ema20.min()) - atr * .20
+        return bool(touched and c.close < c.ema20 and c.close <= c.open)
+    return False
 
-def supabase_config():
-    url = secret("SUPABASE_URL")
-    key = secret("SUPABASE_KEY") or secret("SUPABASE_SERVICE_ROLE_KEY")
-    if not url or not key:
-        return None, None
-    return url.rstrip("/"), key
+def volatility_state(data):
+    avg = data.atr.iloc[-30:].mean()
+    if not np.isfinite(avg) or avg <= 0:
+        return "UNKNOWN"
+    ratio = float(data.atr.iloc[-1] / avg)
+    if ratio > 1.8: return "VERY_HIGH"
+    if ratio > 1.3: return "HIGH"
+    if ratio < .55: return "LOW"
+    return "NORMAL"
 
-def db_request(method, table, params=None, payload=None, prefer=None):
-    url, key = supabase_config()
-    if not url:
-        raise RuntimeError("Supabase URL/KEY missing in Streamlit secrets")
-    headers = {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Accept": "application/json"
+def calculate_score(direction, t4, t1, t15, te, structure, momentum, pullback, volatility, adx):
+    expected = "BULLISH" if direction == "BUY" else "BEARISH"
+    parts = {
+        "روند 4H": 20 if t4 == expected else 0,
+        "روند 1H": 15 if t1 == expected else 0,
+        "روند 15M": 10 if t15 == expected else 0,
+        "تایم‌فریم ورود": 10 if te == expected else 0,
+        "ساختار بازار": 15 if structure["direction"] == expected else 0,
+        "مومنتوم": 15 if momentum == expected else 0,
+        "پولبک": 10 if pullback else 0,
+        "قدرت روند": 5 if np.isfinite(adx) and adx >= 25 else 3 if np.isfinite(adx) and adx >= 20 else 0,
     }
+    score = sum(parts.values())
+    if volatility == "VERY_HIGH": score -= 12
+    elif volatility in ("HIGH", "UNKNOWN"): score -= 5
+    return max(0, min(100, int(score))), parts
+
+def determine_grade(score):
+    if score >= 90: return "A+"
+    if score >= 80: return "A"
+    if score >= 70: return "B"
+    if score >= 60: return "C"
+    if score >= MIN_SCORE: return "D"
+    return "NO TRADE"
+
+def analyze_profile(profile, d4, d1, d15, de):
+    intervals = [("4h", d4), ("1h", d1), ("15min", d15), (PROFILES[profile]["timeframe"], de)]
+    if any(not data_is_fresh(d, interval) for interval, d in intervals):
+        return {"direction": "WAIT", "score": 0, "grade": "NO TRADE",
+                "reason": "داده کافی یا تازه نیست؛ از صدور سیگنال خودداری شد."}
+    t4, t1, t15, te = map(get_trend, (d4, d1, d15, de))
+    if t4 == t1 == "BULLISH":
+        direction = "BUY"
+    elif t4 == t1 == "BEARISH":
+        direction = "SELL"
+    else:
+        return {"direction": "WAIT", "score": 0, "grade": "NO TRADE",
+                "reason": "روند تایم‌فریم‌های بالاتر هم‌جهت نیست.",
+                "trend_4h": t4, "trend_1h": t1, "trend_15m": t15}
+    expected = "BULLISH" if direction == "BUY" else "BEARISH"
+    structure = analyze_market_structure(de)
+    momentum = analyze_momentum(de)
+    pullback = analyze_pullback(de, expected)
+    vol = volatility_state(de)
+    adx = float(de.iloc[-1].adx)
+    score, parts = calculate_score(direction, t4, t1, t15, te, structure, momentum, pullback, vol, adx)
+    eligible = score >= MIN_SCORE and adx >= PROFILES[profile]["adx_min"] and vol != "VERY_HIGH"
+    return {
+        "direction": direction if eligible else "WAIT",
+        "score": score, "grade": determine_grade(score),
+        "risk_level": "HIGH" if vol in ("VERY_HIGH", "HIGH") else "LOW" if score >= 80 else "MODERATE",
+        "trend_4h": t4, "trend_1h": t1, "trend_15m": t15, "entry_trend": te,
+        "structure": structure, "momentum": momentum, "pullback": pullback,
+        "volatility": vol, "adx": adx, "score_details": parts,
+        "reason": "شرایط تحلیلی تأیید شد." if eligible else "امتیاز یا کیفیت شرایط برای ورود کافی نیست.",
+    }
+
+# ---------------- Structure-based Limit / risk levels ----------------
+
+def build_limit_levels(asset, direction, data):
+    """
+    Candidate limit zone is anchored to the EMA20 pullback and recent swing.
+    SL is beyond structural invalidation with ATR buffer.
+    Targets use nearby structure when available, otherwise conservative R multiples.
+    These are analytical estimates, not guaranteed fills or execution prices.
+    """
+    c = data.iloc[-1]
+    price, atr = float(c.close), float(c.atr)
+    if not np.isfinite(price) or not np.isfinite(atr) or price <= 0 or atr <= 0:
+        return None
+    digits = ASSETS[asset]["digits"]
+    structure = analyze_market_structure(data)
+    recent = data.iloc[-21:-1]
+    if direction == "BUY":
+        support = float(recent.low.min())
+        ema = float(c.ema20)
+        # A buy limit is placed below market, at the overlap of EMA pullback and support area.
+        center = min(price - atr * .08, max(support, ema - atr * .12))
+        half = max(atr * .06, price * .00015)
+        low, high = center - half, center + half
+        if high >= price or price - high > atr * 1.15:
+            return None
+        sl = min(support - atr * .22, low - atr * .55)
+        risk = ((low + high) / 2) - sl
+        if risk <= 0 or risk > atr * 2.5:
+            return None
+        ref = (low + high) / 2
+        candidates = [float(recent.high.iloc[-10:].max()), ref + risk * 2.2, ref + risk * 3.0]
+        targets = []
+        for candidate in candidates:
+            target = max(candidate, ref + risk * 1.25)
+            if not targets or target > targets[-1] + risk * .15:
+                targets.append(target)
+        while len(targets) < 3:
+            targets.append(ref + risk * TP_R_MULTIPLES[len(targets)])
+        tps = targets[:3]
+        if (tps[0] - ref) / risk < 1.2:
+            return None
+    else:
+        resistance = float(recent.high.max())
+        ema = float(c.ema20)
+        center = max(price + atr * .08, min(resistance, ema + atr * .12))
+        half = max(atr * .06, price * .00015)
+        low, high = center - half, center + half
+        if low <= price or low - price > atr * 1.15:
+            return None
+        sl = max(resistance + atr * .22, high + atr * .55)
+        risk = sl - ((low + high) / 2)
+        if risk <= 0 or risk > atr * 2.5:
+            return None
+        ref = (low + high) / 2
+        candidates = [float(recent.low.iloc[-10:].min()), ref - risk * 2.2, ref - risk * 3.0]
+        targets = []
+        for candidate in candidates:
+            target = min(candidate, ref - risk * 1.25)
+            if not targets or target < targets[-1] - risk * .15:
+                targets.append(target)
+        while len(targets) < 3:
+            targets.append(ref - risk * TP_R_MULTIPLES[len(targets)])
+        tps = targets[:3]
+        if (ref - tps[0]) / risk < 1.2:
+            return None
+    return {
+        "entry_type": "LIMIT", "entry_price": None,
+        "zone_low": round(low, digits), "zone_high": round(high, digits),
+        "stop_loss": round(sl, digits), "tp1": round(tps[0], digits),
+        "tp2": round(tps[1], digits), "tp3": round(tps[2], digits),
+        "reference_entry": round(ref, digits),
+        "risk_distance": round(risk, digits),
+    }
+
+def build_signal(asset, profile, analysis, data, now=None):
+    now = now or utc_now()
+    if not asset_market_is_open(asset, now):
+        return None
+    if analysis.get("direction") not in ("BUY", "SELL") or analysis.get("score", 0) < MIN_SCORE:
+        return None
+    if data is None or data.empty:
+        return None
+    direction = analysis["direction"]
+    levels = build_limit_levels(asset, direction, data)
+    # Do not invent a limit if there is no defensible structural zone.
+    if levels is None:
+        if not ALLOW_MARKET_ENTRIES:
+            return None
+        c = data.iloc[-1]
+        px, atr = float(c.close), float(c.atr)
+        risk = atr * 1.5
+        digits = ASSETS[asset]["digits"]
+        if direction == "BUY":
+            sl, tps = px-risk, [px+risk*r for r in TP_R_MULTIPLES]
+        else:
+            sl, tps = px+risk, [px-risk*r for r in TP_R_MULTIPLES]
+        levels = {"entry_type":"MARKET", "entry_price":round(px,digits),
+                  "zone_low":None, "zone_high":None, "stop_loss":round(sl,digits),
+                  "tp1":round(tps[0],digits), "tp2":round(tps[1],digits),
+                  "tp3":round(tps[2],digits), "reference_entry":round(px,digits),
+                  "risk_distance":round(risk,digits)}
+    candle_time = data.index[-1].to_pydatetime()
+    expiry = now + timedelta(minutes=PROFILES[profile]["validity_minutes"])
+    signal = {
+        "signal_key": make_signal_key(asset, profile, direction, candle_time),
+        "asset": asset, "profile": profile, "direction": direction,
+        "entry_type": levels["entry_type"], "entry_price": levels["entry_price"],
+        "zone_low": levels["zone_low"], "zone_high": levels["zone_high"],
+        "stop_loss": levels["stop_loss"], "tp1": levels["tp1"],
+        "tp2": levels["tp2"], "tp3": levels["tp3"],
+        "score": int(analysis["score"]), "grade": analysis["grade"],
+        "risk_level": analysis["risk_level"],
+        "session": get_market_session(now) if asset == "XAU/USD" else "Crypto 24/7",
+        "candle_time": iso_time(candle_time), "generated_at": iso_time(now),
+        "expires_at": iso_time(expiry), "status": "PENDING",
+        "extension_count": 0, "last_review_at": None, "last_review_reason": None,
+        "trade_opened_at": None, "closed_at": None,
+    }
+    return signal
+
+def entry_text(signal):
+    if signal.get("entry_type") == "MARKET":
+        return f"MARKET: {format_price(signal.get('entry_price'), signal.get('asset'))}"
+    a = signal.get("asset")
+    return f"LIMIT: {format_price(signal.get('zone_low'), a)} – {format_price(signal.get('zone_high'), a)}"
+
+def format_signal_message(signal):
+    side = "🟢 BUY" if signal["direction"] == "BUY" else "🔴 SELL"
+    asset = signal["asset"]
+    return (
+        f"🟡 AFG GOLD V2\n\nAsset: {asset}\nProfile: {signal['profile']}\n"
+        f"Direction: {side}\n{entry_text(signal)}\n"
+        f"SL: {format_price(signal['stop_loss'], asset)}\n"
+        f"TP1: {format_price(signal['tp1'], asset)}\n"
+        f"TP2: {format_price(signal['tp2'], asset)}\n"
+        f"TP3: {format_price(signal['tp3'], asset)}\n"
+        f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
+        f"Risk: {signal['risk_level']} | Session: {signal['session']}\n"
+        f"Published: {signal['generated_at']}\nExpires: {signal['expires_at']}\n\n"
+        "Analytical signal only. No broker order has been placed."
+    )
+
+# ---------------- Supabase ----------------
+
+def supabase_headers():
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        raise ValueError("تنظیمات Supabase در Streamlit Secrets ناقص است.")
+    return {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}",
+            "Content-Type": "application/json"}
+
+def supabase_request(method, table, params=None, payload=None, prefer=None):
+    headers = supabase_headers()
     if prefer:
         headers["Prefer"] = prefer
-    response = requests.request(
-        method,
-        f"{url}/rest/v1/{table}",
-        headers=headers,
-        params=params,
-        json=payload,
-        timeout=20
-    )
+    response = requests.request(method, f"{SUPABASE_URL}/rest/v1/{table}",
+        headers=headers, params=params, json=payload, timeout=20)
     if response.status_code >= 400:
-        raise RuntimeError(f"Supabase {response.status_code}: {response.text[:400]}")
+        raise RuntimeError(f"Supabase {table}: HTTP {response.status_code}: {response.text[:300]}")
     return response.json() if response.text.strip() else []
 
-def get_signal_by_key(key):
-    rows = db_request(
-        "GET", SIGNAL_TABLE,
-        {"select": "*", "signal_key": f"eq.{key}", "limit": "1"}
-    )
+def get_existing_signal(key):
+    rows = supabase_request("GET", "signals", {
+        "select":"*", "signal_key":f"eq.{key}", "limit":"1"})
     return rows[0] if rows else None
 
-def get_route_latest(asset, profile):
-    rows = db_request(
-        "GET", SIGNAL_TABLE,
-        {
-            "select": "*",
-            "asset": f"eq.{asset}",
-            "profile": f"eq.{profile}",
-            "order": "generated_at.desc",
-            "limit": "1"
-        }
-    )
+def save_signal_immutable(signal):
+    old = get_existing_signal(signal["signal_key"])
+    if old:
+        return old, False
+    rows = supabase_request("POST", "signals", {"on_conflict":"signal_key"}, signal,
+        "resolution=ignore-duplicates,return=representation")
+    if rows:
+        return rows[0], True
+    old = get_existing_signal(signal["signal_key"])
+    if old:
+        return old, False
+    raise RuntimeError("ثبت سیگنال تأیید نشد.")
+
+def get_active_signals(asset=None):
+    params = {"select":"*", "status":"in.(PENDING,ACTIVE)", "order":"generated_at.desc", "limit":"100"}
+    if asset:
+        params["asset"] = f"eq.{asset}"
+    return supabase_request("GET", "signals", params)
+
+def update_signal_lifecycle(key, changes):
+    allowed = {"status","expires_at","extension_count","last_review_at",
+               "last_review_reason","trade_opened_at","closed_at"}
+    if not changes or not set(changes).issubset(allowed):
+        raise ValueError("تغییر فیلدهای ثابت سیگنال مجاز نیست.")
+    return supabase_request("PATCH","signals",{"signal_key":f"eq.{key}"},changes,"return=minimal")
+
+def get_outbox_record(key):
+    rows = supabase_request("GET","telegram_outbox",{
+        "select":"*","signal_key":f"eq.{key}","limit":"1"})
     return rows[0] if rows else None
 
-def update_signal(signal_key, updates):
-    return db_request(
-        "PATCH", SIGNAL_TABLE,
-        {"signal_key": f"eq.{signal_key}"},
-        updates,
-        "return=representation"
-    )
+def update_outbox(key, status, error=None, message_id=None):
+    ch = {"status":status,"updated_at":iso_time(utc_now())}
+    if error is not None: ch["error_message"] = str(error)[:900]
+    if message_id is not None: ch["telegram_message_id"] = message_id
+    if status == "SENT": ch["sent_at"] = iso_time(utc_now())
+    return supabase_request("PATCH","telegram_outbox",{"signal_key":f"eq.{key}"},ch,"return=minimal")
 
-def make_signal_row(candidate):
-    now = utc_now()
-    row_status = candidate["status"]
-    generated = iso_utc(now)
-    row = {
-        "signal_key": candidate["setup_key"],
-        "asset": candidate["asset"],
-        "profile": candidate["profile"],
-        "direction": candidate["direction"],
-        "entry_type": candidate["entry_type"],
-        "entry_price": candidate["entry_price"],
-        "zone_low": candidate["zone_low"],
-        "zone_high": candidate["zone_high"],
-        "stop_loss": candidate["stop_loss"],
-        "tp1": candidate["tp1"],
-        "tp2": candidate["tp2"],
-        "tp3": candidate["tp3"],
-        "score": candidate["score"],
-        "grade": candidate["grade"],
-        "risk_level": candidate["risk_level"],
-        "session": candidate["session"],
-        "candle_time": candidate["candle_time"],
-        "generated_at": generated,
-        "expires_at": iso_utc(now + timedelta(minutes=VALIDITY_MINUTES)),
-        "status": row_status,
-        "extension_count": 0
-    }
-    if row_status == "ACTIVE_TRADE":
-        row["trade_opened_at"] = generated
-    return row
-
-def is_active(signal):
-    return bool(signal) and signal.get("status") in (
-        "PENDING_LIMIT", "ACTIVE_TRADE", "TP1_HIT", "TP2_HIT"
-    )
-
-def review_pending(existing, candidate):
-    if existing.get("status") != "PENDING_LIMIT":
-        return existing
-    expiry = parse_dt(existing.get("expires_at"))
-    now = utc_now()
-    if expiry and now < expiry:
-        return existing
-
-    old_entry = num(existing.get("entry_price"))
-    current_price = num(candidate.get("current_price"))
-    atr_value = num(candidate.get("atr"), 0)
-    same_direction = (
-        candidate.get("direction") == existing.get("direction")
-        and candidate.get("direction") in ("BUY", "SELL")
-    )
-    tolerance = max((atr_value or 0) * 0.5, (old_entry or 0) * 0.0005)
-
-    actionable = False
-    if old_entry is not None and current_price is not None:
-        if existing.get("direction") == "BUY":
-            actionable = current_price > old_entry and current_price - old_entry <= tolerance
-        elif existing.get("direction") == "SELL":
-            actionable = current_price < old_entry and old_entry - current_price <= tolerance
-
-    if same_direction and actionable:
-        update_signal(
-            existing["signal_key"],
-            {
-                "expires_at": iso_utc(now + timedelta(minutes=VALIDITY_MINUTES)),
-                "extension_count": int(existing.get("extension_count") or 0) + 1,
-                "last_review_at": iso_utc(now),
-                "last_review_reason": "Setup still valid; original prices preserved"
-            }
-        )
-    else:
-        update_signal(
-            existing["signal_key"],
-            {
-                "status": "INVALIDATED",
-                "last_review_at": iso_utc(now),
-                "last_review_reason": "Setup invalid or original entry no longer actionable"
-            }
-        )
-    return get_signal_by_key(existing["signal_key"])
-
-def get_or_create_signal(candidate):
-    existing = get_route_latest(candidate["asset"], candidate["profile"])
-    if is_active(existing):
-        return (
-            review_pending(existing, candidate)
-            if existing.get("status") == "PENDING_LIMIT"
-            else existing
-        )
-
-    if candidate.get("direction") not in ("BUY", "SELL"):
-        return existing
-
-    prior = get_signal_by_key(candidate["setup_key"])
-    if prior:
-        return prior
-
-    rows = db_request(
-        "POST",
-        SIGNAL_TABLE,
-        payload=make_signal_row(candidate),
-        prefer="return=representation"
-    )
-    if not rows:
-        raise RuntimeError("Supabase did not return inserted signal")
-    return rows[0]
-
-def get_history(limit=200):
-    return db_request(
-        "GET", SIGNAL_TABLE,
-        {"select": "*", "order": "generated_at.desc", "limit": str(limit)}
-    )
-
-def get_active():
-    return db_request(
-        "GET", SIGNAL_TABLE,
-        {
-            "select": "*",
-            "status": "in.(PENDING_LIMIT,ACTIVE_TRADE,TP1_HIT,TP2_HIT)",
-            "order": "generated_at.asc",
-            "limit": "300"
-        }
-    )
-
-def snapshot_from_row(row):
-    return {
-        key: row.get(key)
-        for key in (
-            "asset", "profile", "direction", "entry_type", "entry_price",
-            "zone_low", "zone_high", "stop_loss", "tp1", "tp2", "tp3",
-            "score", "grade", "risk_level", "session", "candle_time"
-        )
-    }
-
-# --------------------------- Telegram outbox ---------------------------
-
-def telegram_config():
-    token = secret("TELEGRAM_BOT_TOKEN")
-    chat = secret("TELEGRAM_CHAT_ID")
-    return (token, chat) if token and chat else (None, None)
-
-def telegram_text(row):
-    snapshot = snapshot_from_row(row)
-    symbol = ASSETS.get(snapshot["asset"], {}).get("symbol", snapshot["asset"])
-    if snapshot["entry_type"] == "LIMIT":
-        entry_text = (
-            f"{snapshot['direction']} LIMIT ZONE: "
-            f"{price(snapshot['zone_low'])} – {price(snapshot['zone_high'])}\n"
-            f"Calculation reference (zone midpoint): {price(snapshot['entry_price'])}"
-        )
-    else:
-        entry_text = f"MARKET ENTRY: {price(snapshot['entry_price'])}"
-
-    return (
-        f"🟡 KHAN GOLD SIGNAL\n"
-        f"Asset: {symbol}\n"
-        f"Profile: {snapshot['profile']}\n"
-        f"Direction: {snapshot['direction']}\n"
-        f"Score: {snapshot['score']}/100 | Grade: {snapshot['grade']}\n"
-        f"{entry_text}\n"
-        f"SL: {price(snapshot['stop_loss'])}\n"
-        f"TP1: {price(snapshot['tp1'])}\n"
-        f"TP2: {price(snapshot['tp2'])}\n"
-        f"TP3: {price(snapshot['tp3'])}\n"
-        f"Session: {snapshot['session']}\n"
-        f"Initial validity: {VALIDITY_MINUTES} minutes\n"
-        f"Analytical signal only; not an order execution service."
-    )
-
-def send_telegram(row):
-    # Last safety gate: never send a new Gold alert while Gold is closed.
-    if row.get("asset") == "GOLD":
-        is_open, _ = gold_market_status()
-        if not is_open:
-            return "MARKET_CLOSED"
-
-    key = row.get("signal_key")
-    existing = db_request(
-        "GET", OUTBOX_TABLE,
-        {"select": "*", "signal_key": f"eq.{key}", "limit": "1"}
-    )
-
-    if existing:
-        item = existing[0]
-        if item.get("status") in ("SENT", "UNKNOWN", "SENDING"):
-            return item.get("status")
-        if item.get("status") != "PENDING":
-            return item.get("status")
-    else:
-        message = telegram_text(row)
-        created = db_request(
-            "POST",
-            OUTBOX_TABLE,
-            payload={
-                "signal_key": key,
-                "status": "PENDING",
-                "message_payload": json.dumps(
-                    {"text": message}, ensure_ascii=False
-                ),
-                "created_at": iso_utc(utc_now()),
-                "updated_at": iso_utc(utc_now())
-            },
-            prefer="return=representation"
-        )
-        if not created:
-            return "OUTBOX_ERROR"
-        item = created[0]
-
-    item_id = item.get("id")
-    db_request(
-        "PATCH", OUTBOX_TABLE, {"id": f"eq.{item_id}"},
-        {"status": "SENDING", "updated_at": iso_utc(utc_now())},
-        "return=minimal"
-    )
-
-    token, chat = telegram_config()
-    if not token:
-        db_request(
-            "PATCH", OUTBOX_TABLE, {"id": f"eq.{item_id}"},
-            {
-                "status": "FAILED",
-                "error_message": "Telegram credentials missing",
-                "updated_at": iso_utc(utc_now())
-            },
-            "return=minimal"
-        )
-        return "FAILED"
-
-    payload = item.get("message_payload") or "{}"
-    if isinstance(payload, str):
-        try:
-            payload = json.loads(payload)
-        except Exception:
-            payload = {"text": payload}
-
+def send_telegram_once(signal_key, message):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        return {"sent":False,"status":"NOT_CONFIGURED"}
+    if get_outbox_record(signal_key):
+        return {"sent":False,"status":"EXISTS","reason":"ارسال تکراری خودکار ممنوع است."}
+    payload = {"signal_key":signal_key,"status":"SENDING","message_payload":{"text":message}}
+    inserted = supabase_request("POST","telegram_outbox",{"on_conflict":"signal_key"},payload,
+        "resolution=ignore-duplicates,return=representation")
+    if not inserted:
+        return {"sent":False,"status":"EXISTS"}
     try:
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            json={"chat_id": chat, "text": payload.get("text", "")},
-            timeout=20
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not data.get("ok"):
-            raise RuntimeError("Telegram did not confirm delivery")
+        r = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+            json={"chat_id":TELEGRAM_CHAT_ID,"text":message},timeout=15)
+        body = r.json()
+    except Exception as exc:
+        try: update_outbox(signal_key,"UNKNOWN",str(exc))
+        except Exception: pass
+        return {"sent":False,"status":"UNKNOWN"}
+    if r.ok and body.get("ok"):
+        update_outbox(signal_key,"SENT",message_id=body.get("result",{}).get("message_id"))
+        return {"sent":True,"status":"SENT"}
+    update_outbox(signal_key,"FAILED",body.get("description","Telegram rejected request"))
+    return {"sent":False,"status":"FAILED","reason":body.get("description")}
 
-        db_request(
-            "PATCH", OUTBOX_TABLE, {"id": f"eq.{item_id}"},
-            {
-                "status": "SENT",
-                "telegram_message_id": str(data["result"]["message_id"]),
-                "sent_at": iso_utc(utc_now()),
-                "updated_at": iso_utc(utc_now()),
-                "error_message": None
-            },
-            "return=minimal"
-        )
-        return "SENT"
+def publish_signal(signal):
+    if not asset_market_is_open(signal["asset"]):
+        return {"published":False,"reason":"بازار بسته است."}
+    saved, inserted = save_signal_immutable(signal)
+    if not inserted:
+        return {"published":False,"reason":"این سیگنال قبلاً ثبت شده است.","signal":saved}
+    telegram = send_telegram_once(saved["signal_key"],format_signal_message(saved))
+    return {"published":True,"signal":saved,"telegram":telegram}
 
-    except requests.Timeout as error:
-        db_request(
-            "PATCH", OUTBOX_TABLE, {"id": f"eq.{item_id}"},
-            {
-                "status": "UNKNOWN",
-                "error_message": str(error)[:400],
-                "updated_at": iso_utc(utc_now())
-            },
-            "return=minimal"
-        )
-        return "UNKNOWN"
-    except Exception as error:
-        db_request(
-            "PATCH", OUTBOX_TABLE, {"id": f"eq.{item_id}"},
-            {
-                "status": "FAILED",
-                "error_message": str(error)[:400],
-                "updated_at": iso_utc(utc_now())
-            },
-            "return=minimal"
-        )
-        return "FAILED"
+# ---------------- Lifecycle review ----------------
 
-# --------------------------- Estimated candle trade lifecycle ---------------------------
-# Replays all available closed candles from the persisted publication/fill time.
-# This makes repeated dashboard refreshes deterministic without adding DB columns.
-# If SL and TP are both touched in one candle, SL is processed first.
+def check_limit_fill(signal, candle):
+    if signal.get("status") != "PENDING" or signal.get("entry_type") != "LIMIT":
+        return False
+    ct = candle.name.to_pydatetime()
+    pub = parse_time(signal.get("generated_at"))
+    if pub and ct <= pub:
+        return False
+    return bool(float(candle.low) <= float(signal["zone_high"]) and
+                float(candle.high) >= float(signal["zone_low"]))
 
-def manage_trade(row):
-    if row.get("status") not in (
-        "PENDING_LIMIT", "ACTIVE_TRADE", "TP1_HIT", "TP2_HIT"
-    ):
-        return row
+def review_pending_signal(signal, current_data, analysis):
+    if signal.get("status") != "PENDING" or signal.get("entry_type") != "LIMIT":
+        return "NO_ACTION"
+    now = utc_now()
+    exp = parse_time(signal.get("expires_at"))
+    if exp is None or now < exp:
+        return "NOT_DUE"
+    asset = signal.get("asset","XAU/USD")
+    if not asset_market_is_open(asset,now) or current_data is None or current_data.empty:
+        return "REVIEW_DEFERRED"
+    expected = "BULLISH" if signal["direction"] == "BUY" else "BEARISH"
+    structure = analysis.get("structure",{})
+    trend_valid = analysis.get("trend_4h") == expected and analysis.get("trend_1h") == expected
+    px = float(current_data.iloc[-1].close)
+    lo, hi = float(signal["zone_low"]), float(signal["zone_high"])
+    actionable = px > hi if signal["direction"] == "BUY" else px < lo
+    if trend_valid and structure.get("direction") == expected and actionable:
+        count = int(signal.get("extension_count") or 0)
+        expiry = now + timedelta(minutes=PROFILES[signal["profile"]]["validity_minutes"])
+        update_signal_lifecycle(signal["signal_key"],{
+            "expires_at":iso_time(expiry),"extension_count":count+1,
+            "last_review_at":iso_time(now),
+            "last_review_reason":"ساختار معتبر؛ محدوده ثابت ورود هنوز قابل اقدام است."})
+        return "EXTENDED"
+    update_signal_lifecycle(signal["signal_key"],{
+        "status":"INVALIDATED","last_review_at":iso_time(now),
+        "last_review_reason":"ساختار یا قابلیت اقدام محدوده ثابت ورود از بین رفته است."})
+    return "INVALIDATED"
 
-    asset = row.get("asset")
-    profile = row.get("profile")
-    signal_key = row.get("signal_key")
-
-    try:
-        candles = get_candles(
-            secret("TWELVE_DATA_API_KEY"),
-            ASSETS[asset]["symbol"],
-            PROFILES[profile]["entry_tf"],
-            500
-        )
-    except Exception:
-        return row
-
-    published_at = parse_dt(row.get("generated_at"))
-    opened_at = parse_dt(row.get("trade_opened_at"))
-    direction = row.get("direction")
-    entry = num(row.get("entry_price"))
-    stop = num(row.get("stop_loss"))
-
-    if published_at is None or entry is None or stop is None:
-        return row
-
-    status = "PENDING_LIMIT" if row.get("entry_type") == "LIMIT" else "ACTIVE_TRADE"
-    fill_time = opened_at
-    last_event_time = None
-    last_reason = None
-    closed_at = None
-
-    if row.get("entry_type") == "MARKET":
-        fill_time = opened_at or published_at
-        status = "ACTIVE_TRADE"
-
-    for candle_time, candle in candles.iterrows():
-        candle_dt = candle_time.to_pydatetime().astimezone(UTC)
-        if candle_dt <= published_at:
+def manage_lifecycle_for_asset(asset, profile, d4, d1, d15, de):
+    records = get_active_signals(asset)
+    analysis = analyze_profile(profile,d4,d1,d15,de)
+    events = []
+    for signal in records:
+        if signal.get("profile") != profile or signal.get("status") != "PENDING":
             continue
-        if status in ("SL_HIT", "TP3_HIT", "INVALIDATED", "CANCELLED"):
-            break
-
-        low = float(candle.low)
-        high = float(candle.high)
-
-        if status == "PENDING_LIMIT":
-            zone_low = num(row.get("zone_low"), entry)
-            zone_high = num(row.get("zone_high"), entry)
-            if low <= zone_high and high >= zone_low:
-                status = "ACTIVE_TRADE"
-                fill_time = candle_dt
-                last_event_time = candle_dt
-                last_reason = "Estimated limit-zone fill from closed candle"
-
-                sl_hit = low <= stop if direction == "BUY" else high >= stop
-                if sl_hit:
-                    status = "SL_HIT"
-                    closed_at = candle_dt
-                    last_reason = "SL checked first on entry candle (conservative)"
-                    break
-            else:
-                continue
-
-        if status in ("ACTIVE_TRADE", "TP1_HIT", "TP2_HIT"):
-            sl_hit = low <= stop if direction == "BUY" else high >= stop
-            if sl_hit:
-                status = "SL_HIT"
-                closed_at = candle_dt
-                last_event_time = candle_dt
-                last_reason = "Conservative rule: stop checked before targets"
-                break
-
-            targets = [num(row.get(f"tp{i}")) for i in (1, 2, 3)]
-            touched = [
-                target is not None and (
-                    high >= target if direction == "BUY" else low <= target
-                )
-                for target in targets
-            ]
-
-            if status == "ACTIVE_TRADE" and touched[0]:
-                status = "TP1_HIT"
-                last_event_time = candle_dt
-                last_reason = "TP1 touched; estimated partial allocation 50%"
-            if status == "TP1_HIT" and touched[1]:
-                status = "TP2_HIT"
-                last_event_time = candle_dt
-                last_reason = "TP2 touched; cumulative estimated allocation 80%"
-            if status == "TP2_HIT" and touched[2]:
-                status = "TP3_HIT"
-                closed_at = candle_dt
-                last_event_time = candle_dt
-                last_reason = "TP3 touched; estimated trade completion"
-                break
-
-    # Never overwrite immutable entry, SL, TP, score, direction or grade.
-    updates = {"status": status}
-    if fill_time and row.get("entry_type") == "LIMIT":
-        updates["trade_opened_at"] = iso_utc(fill_time)
-    if last_event_time:
-        updates["last_review_at"] = iso_utc(utc_now())
-        updates["last_review_reason"] = last_reason
-    if closed_at:
-        updates["closed_at"] = iso_utc(closed_at)
-
-    current_status = row.get("status")
-    if (
-        status != current_status
-        or (fill_time and row.get("entry_type") == "LIMIT"
-            and not row.get("trade_opened_at"))
-        or (closed_at and not row.get("closed_at"))
-    ):
-        update_signal(signal_key, updates)
-        return get_signal_by_key(signal_key)
-
-    return row
-
-def manage_all():
-    try:
-        rows = get_active()
-    except Exception:
-        return
-    for row in rows:
-        try:
-            manage_trade(row)
-        except Exception:
-            pass
-
-# --------------------------- Dashboard ---------------------------
-
-def show_signal(row):
-    snapshot = snapshot_from_row(row)
-    status = row.get("status", "UNKNOWN")
-    symbol = ASSETS.get(snapshot["asset"], {}).get("symbol", snapshot["asset"])
-
-    with st.container(border=True):
-        first, second, third = st.columns([2, 1, 1])
-        first.subheader(f"{symbol} — {snapshot['profile']}")
-        second.metric("Direction", snapshot["direction"])
-        third.metric("Score", f"{snapshot['score']}/100")
-
-        st.caption(
-            f"Signal key: {row.get('signal_key', '—')} | "
-            f"Grade: {snapshot['grade']} | Status: {status}"
-        )
-
-        if snapshot["entry_type"] == "LIMIT":
-            st.markdown(
-                f"**{snapshot['direction']} LIMIT ZONE**  \n"
-                f"### {price(snapshot['zone_low'])} – {price(snapshot['zone_high'])}"
-            )
-            st.caption(
-                f"SL/TP calculation reference — zone midpoint: "
-                f"{price(snapshot['entry_price'])}"
-            )
-        elif snapshot["entry_type"] == "MARKET":
-            st.markdown(
-                f"**MARKET ENTRY**  \n### {price(snapshot['entry_price'])}"
-            )
-
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Stop Loss", price(snapshot["stop_loss"]))
-        col2.metric("Session", snapshot["session"])
-        col3.metric("Entry type", snapshot["entry_type"])
-
-        col1, col2, col3 = st.columns(3)
-        col1.metric("TP1", price(snapshot["tp1"]))
-        col2.metric("TP2", price(snapshot["tp2"]))
-        col3.metric("TP3", price(snapshot["tp3"]))
-
-        if status == "PENDING_LIMIT":
-            expiry = parse_dt(row.get("expires_at"))
-            seconds = (
-                max(0, int((expiry - utc_now()).total_seconds()))
-                if expiry else 0
-            )
-            st.info(
-                f"Validity: {seconds // 60:02d}:{seconds % 60:02d} | "
-                "Expiry is reviewed; published prices stay unchanged."
-            )
-        elif status in ("ACTIVE_TRADE", "TP1_HIT", "TP2_HIT"):
-            st.success(f"Estimated trade lifecycle: {status}")
-        elif status in (
-            "INVALIDATED", "SL_HIT", "TP3_HIT", "CANCELLED"
-        ):
-            st.warning(f"Signal status: {status}")
-
-        st.caption(
-            f"Generated: {row.get('generated_at', '—')} | "
-            f"Candle: {snapshot['candle_time']}"
-        )
-
-def route(asset, profile):
-    try:
-        # Critical: while Gold is closed, do not generate a candidate,
-        # create a new signal, or send a new Telegram notification.
-        if asset == "GOLD":
-            is_open, reason = gold_market_status()
-            if not is_open:
-                st.warning(f"GOLD market CLOSED — {reason}")
-                previous = get_route_latest(asset, profile)
-                if previous:
-                    st.caption("Last published Gold signal (unchanged snapshot):")
-                    show_signal(previous)
-                return
-
-        api_key = secret("TWELVE_DATA_API_KEY")
-        if not api_key:
-            st.warning(
-                "TWELVE_DATA_API_KEY is missing in Streamlit secrets."
-            )
-            return
-
-        candidate = build_candidate(api_key, asset, profile)
-        row = get_or_create_signal(candidate)
-
-        if not row:
-            st.info("No valid setup at this time.")
-            return
-
-        if row.get("status") in ("PENDING_LIMIT", "ACTIVE_TRADE"):
-            try:
-                send_telegram(row)
-            except Exception:
-                pass
-
-        show_signal(row)
-
-    except Exception as error:
-        st.warning(f"{asset} / {profile}: {error}")
-
-def dashboard():
-    st.title("🟡 KhanGoldSignal")
-    st.caption(
-        "Rule-Based Multi-Timeframe Trend Following | GOLD + BITCOIN"
-    )
-
-    with st.sidebar:
-        st.header("Control Panel")
-        if st.button("Refresh Market Data", use_container_width=True):
-            st.cache_data.clear()
-            st.rerun()
-
-        auto_refresh = st.checkbox("Auto refresh", True)
-        st.caption(
-            "Initial validity: 45 minutes | Scalping / Intraday / Swing"
-        )
-
-        gold_open, gold_reason = gold_market_status()
-        if gold_open:
-            st.success("GOLD market: OPEN")
+        if signal.get("entry_type") == "LIMIT" and check_limit_fill(signal,de.iloc[-1]):
+            now = utc_now()
+            update_signal_lifecycle(signal["signal_key"],{
+                "status":"ACTIVE","trade_opened_at":iso_time(now),
+                "last_review_at":iso_time(now),
+                "last_review_reason":"تماس کندل با محدوده ثبت شد؛ پرشدن واقعی بروکر تأیید نشده است."})
+            events.append("تماس تخمینی با محدوده Limit")
         else:
-            st.error(f"GOLD market: CLOSED — {gold_reason}")
+            result = review_pending_signal(signal,de,analysis)
+            if result not in ("NOT_DUE","NO_ACTION"):
+                events.append(result)
+    return events
 
-    if auto_refresh:
-        try:
-            from streamlit_autorefresh import st_autorefresh
-            st_autorefresh(interval=15000, key="khangold_refresh")
-        except Exception:
-            pass
+def countdown(expires):
+    exp = parse_time(expires)
+    if not exp: return "نامشخص"
+    sec = int((exp-utc_now()).total_seconds())
+    if sec <= 0: return "زمان بازبینی رسیده"
+    h, r = divmod(sec,3600)
+    m,s = divmod(r,60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
 
-    manage_all()
+# ---------------- Dashboard ----------------
 
-    gold_tab, bitcoin_tab, trade_tab, history_tab, performance_tab = st.tabs(
-        [
-            "🥇 GOLD",
-            "₿ BITCOIN",
-            "Trade Management",
-            "History",
-            "Performance"
-        ]
-    )
+def display_signal(signal):
+    asset = signal.get("asset","XAU/USD")
+    direction = signal.get("direction","—")
+    st.markdown("### " + ("🟢 BUY" if direction=="BUY" else "🔴 SELL" if direction=="SELL" else direction))
+    c1,c2,c3 = st.columns(3)
+    c1.metric("دارایی",asset)
+    c2.metric("سبک",signal.get("profile","—"))
+    c3.metric("امتیاز",f"{signal.get('score',0)}/100")
+    st.write("**ورود:**",entry_text(signal))
+    a,b = st.columns(2)
+    a.metric("Stop Loss",format_price(signal.get("stop_loss"),asset))
+    b.metric("وضعیت",signal.get("status","—"))
+    x,y,z = st.columns(3)
+    x.metric("TP1",format_price(signal.get("tp1"),asset))
+    y.metric("TP2",format_price(signal.get("tp2"),asset))
+    z.metric("TP3",format_price(signal.get("tp3"),asset))
+    number = signal.get("id")
+    st.caption(f"شماره سیگنال: #{number if number is not None else 'در انتظار ثبت'}")
+    st.caption(f"درجه: {signal.get('grade','—')} | ریسک: {signal.get('risk_level','—')} | سشن: {signal.get('session','—')}")
+    st.caption(f"اعتبار: {countdown(signal.get('expires_at'))} | شناسه: {str(signal.get('signal_key',''))[:12]}")
 
-    with gold_tab:
-        st.header("GOLD — XAU/USD")
-        for profile in PROFILES:
-            route("GOLD", profile)
+st.markdown('<div class="small-muted">RULE-BASED MULTI-TIMEFRAME TREND FOLLOWING</div>',unsafe_allow_html=True)
+st.markdown('<div class="gold-title">🟡 AFG GOLD V2</div>',unsafe_allow_html=True)
+st.caption("XAU/USD • BTC/USD | تحلیل چندتایم‌فریمی قانون‌محور")
 
-    with bitcoin_tab:
-        st.header("BITCOIN — BTC/USD")
-        for profile in PROFILES:
-            route("BITCOIN", profile)
+now = utc_now()
+with st.sidebar:
+    st.markdown("## 🟡 AFG GOLD V2")
+    selected_asset = st.selectbox("دارایی",list(ASSETS.keys()))
+    selected_profile = st.selectbox("سبک معامله",list(PROFILES.keys()),index=1)
+    st.caption(f"اعتبار سیگنال: {PROFILES[selected_profile]['validity_minutes']} دقیقه")
+    st.caption(f"حداقل امتیاز: {MIN_SCORE}/100")
+    st.caption("ورود Limit اولویت دارد؛ بدون ناحیه معتبر سیگنال صادر نمی‌شود.")
+    if st.button("🔄 تازه‌سازی داشبورد"):
+        st.cache_data.clear()
+        st.rerun()
 
-    with trade_tab:
-        try:
-            rows = get_active()
-            if not rows:
-                st.info("No active signals or trades.")
-            for row in rows:
-                show_signal(row)
-            st.caption(
-                "Trade fill and target events are estimated from closed candles, "
-                "not broker-confirmed."
-            )
-        except Exception as error:
-            st.error(str(error))
+market_open = asset_market_is_open(selected_asset,now)
+c1,c2,c3 = st.columns(3)
+c1.metric("دارایی انتخاب‌شده",selected_asset)
+c2.metric("وضعیت بازار","OPEN" if market_open else "CLOSED")
+c3.metric("سشن",get_market_session(now) if selected_asset=="XAU/USD" else "Crypto 24/7")
 
-    with history_tab:
-        try:
-            rows = get_history(200)
-            if rows:
-                columns = (
-                    "signal_key", "asset", "profile", "direction",
-                    "entry_type", "entry_price", "zone_low", "zone_high",
-                    "score", "stop_loss", "tp1", "tp2", "tp3",
-                    "status", "generated_at", "closed_at"
-                )
-                st.dataframe(
-                    [
-                        {key: row.get(key) for key in columns}
-                        for row in rows
-                    ],
-                    use_container_width=True,
-                    hide_index=True
-                )
+with st.expander("وضعیت اتصال‌ها",expanded=False):
+    x,y,z = st.columns(3)
+    x.write("Twelve Data: " + ("تنظیم شده" if TWELVE_DATA_API_KEY else "نیاز به کلید"))
+    y.write("Supabase: " + ("تنظیم شده" if SUPABASE_URL and SUPABASE_KEY else "نیاز به تنظیم"))
+    z.write("Telegram: " + ("تنظیم شده" if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID else "نیاز به تنظیم"))
+    st.caption("تنظیم بودن کلیدها به معنی آزمایش موفق اتصال نیست.")
+
+st.divider()
+st.subheader("تحلیل و تولید سیگنال")
+if not market_open:
+    st.warning("بازار طلا بسته است؛ تولید سیگنال جدید متوقف شده است.")
+if st.button("⚡ تحلیل بازار",type="primary",disabled=not market_open):
+    try:
+        with st.spinner("دریافت داده زنده و تحلیل..."):
+            d4,d1,d15,de = load_profile_data(selected_asset,selected_profile)
+            analysis = analyze_profile(selected_profile,d4,d1,d15,de)
+            st.session_state["analysis"] = analysis
+            lifecycle_events = manage_lifecycle_for_asset(selected_asset,selected_profile,d4,d1,d15,de)
+            if lifecycle_events:
+                st.session_state["lifecycle_events"] = lifecycle_events
+            candidate = build_signal(selected_asset,selected_profile,analysis,de)
+            if candidate is None:
+                st.info("سیگنال مناسب پیدا نشد. سیستم برای جلوگیری از ورود ضعیف منتظر می‌ماند.")
             else:
-                st.info("No saved signals yet.")
-        except Exception as error:
-            st.error(str(error))
+                result = publish_signal(candidate)
+                if result.get("published"):
+                    st.success("سیگنال جدید در Supabase ثبت شد.")
+                    st.session_state["latest_signal"] = result["signal"]
+                    tg = result.get("telegram",{})
+                    if tg.get("sent"):
+                        st.success("اعلان تلگرام ارسال شد.")
+                    else:
+                        st.warning("وضعیت تلگرام: "+str(tg.get("status","نامشخص")))
+                else:
+                    st.info(result.get("reason","سیگنال منتشر نشد."))
+    except Exception as exc:
+        st.error(f"خطا در تحلیل یا ذخیره‌سازی: {exc}")
 
-    with performance_tab:
-        try:
-            rows = get_history(1000)
-            completed = [
-                row for row in rows
-                if row.get("status") in ("TP3_HIT", "SL_HIT")
-            ]
-            wins = sum(row.get("status") == "TP3_HIT" for row in completed)
-            losses = sum(row.get("status") == "SL_HIT" for row in completed)
-            total = len(completed)
+if st.session_state.get("lifecycle_events"):
+    st.caption("بررسی سیگنال‌های قبلی: " + "، ".join(st.session_state["lifecycle_events"]))
 
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Completed", total)
-            col2.metric("TP3", wins)
-            col3.metric("SL", losses)
+if "analysis" in st.session_state:
+    a = st.session_state["analysis"]
+    with st.expander("جزئیات تحلیل",expanded=False):
+        p,q,r = st.columns(3)
+        p.metric("روند 4H",a.get("trend_4h","—"))
+        q.metric("روند 1H",a.get("trend_1h","—"))
+        r.metric("روند 15M",a.get("trend_15m","—"))
+        st.write("Momentum:",a.get("momentum","—"))
+        st.write("Volatility:",a.get("volatility","—"))
+        st.write("ADX:",round(a["adx"],2) if a.get("adx") is not None else "—")
+        st.write("نتیجه:",a.get("reason","—"))
+        if a.get("score_details"):
+            st.json(a["score_details"])
 
-            rate = wins / total * 100 if total else None
-            st.metric(
-                "TP3 completion rate",
-                f"{rate:.1f}%" if rate is not None else "—"
-            )
-            st.caption(
-                "Based only on persisted estimated lifecycle statuses; "
-                "not a guarantee of future results."
-            )
-        except Exception as error:
-            st.error(str(error))
+st.divider()
+st.subheader("سیگنال‌های فعال")
+try:
+    records = get_active_signals(selected_asset)
+    if not records:
+        st.info("سیگنال فعالی برای این دارایی وجود ندارد.")
+    for item in records:
+        with st.expander(f"{item.get('direction')} | {item.get('profile')} | {item.get('status')}"):
+            display_signal(item)
+except Exception as exc:
+    st.error(f"خواندن سیگنال‌ها از Supabase ناموفق بود: {exc}")
 
-    st.divider()
-    st.caption(
-        "Analytical signals only. No broker orders are placed. "
-        "Verify spread, slippage and risk independently."
-    )
-
-if __name__ == "__main__":
-    dashboard()
+st.divider()
+st.markdown("""
+<div style="text-align:center;color:#a28dbb;font-size:12px">
+AFG GOLD V2<br>Rule-Based Multi-Timeframe Trend Following<br>
+XAU/USD + BTC/USD
+</div>
+""",unsafe_allow_html=True)
+st.caption(
+    "این نرم‌افزار فقط ابزار تحلیل است و سفارش بروکری اجرا نمی‌کند. "
+    "برخورد کندل با محدوده Limit فقط تخمین است و تأیید اجرای بروکر نیست. "
+    "قیمت‌های Entry/SL/TP برآوردهای تحلیلی بر اساس داده و ساختار هستند و تضمین دقت یا سودآوری نیستند. "
+    "برنامه تعطیلات و وقفه‌های خاص بروکر طلا را به‌طور کامل نمی‌شناسد."
+)
