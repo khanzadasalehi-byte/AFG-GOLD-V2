@@ -1,4 +1,3 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -6,6 +5,8 @@ import requests
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import html
+import json
+import hashlib
 
 # ============================================================
 # AFG GOLD | RULE-BASED TREND FOLLOWING
@@ -74,6 +75,11 @@ def add_indicators(df):
     df["rsi"] = rsi(df["close"])
     df["atr"] = atr(df)
     df["adx"] = adx(df)
+    # MACD is included as an additional momentum confirmation.
+    macd_fast = ema(df["close"], 12)
+    macd_slow = ema(df["close"], 26)
+    df["macd"] = macd_fast - macd_slow
+    df["macd_signal"] = ema(df["macd"], 9)
     return df.dropna().copy()
 
 # ----------------------- market data ------------------------
@@ -104,23 +110,51 @@ def get_candles(api_key, interval, outputsize=500):
 # ----------------------- strategy ----------------------------
 
 def market_session(now_utc):
-    # London / New York local clocks, including daylight-saving changes.
+    """Four requested display states; London/NY use DST-aware local clocks."""
     london = now_utc.astimezone(ZoneInfo("Europe/London"))
     new_york = now_utc.astimezone(ZoneInfo("America/New_York"))
+    # Tokyo session is represented as Asia; Sydney is intentionally not shown.
+    asia_hour = now_utc.astimezone(ZoneInfo("Asia/Tokyo")).hour
+    asia_open = 9 <= asia_hour < 18
     london_open = 8 <= london.hour < 17
     ny_open = 8 <= new_york.hour < 17
     if london_open and ny_open:
-        return "LONDON + NEW YORK", True
+        return "London–New York Overlap", True
     if london_open:
-        return "LONDON", True
+        return "London", True
     if ny_open:
-        return "NEW YORK", True
-    return "OFF SESSION", False
+        return "New York", True
+    if asia_open:
+        return "Asia", True
+    return "Asia", False
 
-def build_signal(m15, h1, h4, min_adx, min_score, use_session):
-    a = add_indicators(m15)
-    b = add_indicators(h1)
-    c = add_indicators(h4)
+
+def gold_market_is_open(now_utc):
+    """Conservative spot-gold schedule in New York time; not a holiday feed."""
+    ny = now_utc.astimezone(ZoneInfo("America/New_York"))
+    # Typical OTC gold weekly close: Friday 17:00 NY through Sunday 18:00 NY.
+    if ny.weekday() == 5:
+        return False, "WEEKEND MARKET CLOSURE"
+    if ny.weekday() == 4 and ny.hour >= 17:
+        return False, "WEEKEND MARKET CLOSURE"
+    if ny.weekday() == 6 and ny.hour < 18:
+        return False, "WEEKEND MARKET CLOSURE"
+    # Common daily maintenance break, subject to broker/provider schedule.
+    if ny.weekday() < 5 and ny.hour == 17:
+        return False, "DAILY MAINTENANCE WINDOW"
+    return True, "MARKET OPEN"
+
+
+def make_signal_key(profile, side, candle_time):
+    raw = f"XAU/USD|{profile}|{side}|{pd.Timestamp(candle_time).isoformat()}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
+                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday"):
+    """Profile-independent rule engine; preserves the original 7-rule Intraday logic."""
+    a = add_indicators(entry_df)
+    b = add_indicators(trend_df)
+    c = add_indicators(confirm_df)
     if min(len(a), len(b), len(c)) < 5:
         raise ValueError("Not enough historical candles for indicator calculations.")
 
@@ -128,35 +162,80 @@ def build_signal(m15, h1, h4, min_adx, min_score, use_session):
     one, four = b.iloc[-1], c.iloc[-1]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
+    market_open, market_state = gold_market_is_open(now)
 
-    long_checks = {
-        "1H bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
-        "4H bullish trend": four.ema20 > four.ema50,
-        "15M EMA alignment": x.ema20 > x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bullish momentum": 50 <= x.rsi <= 72,
-        "Bullish candle confirmation": x.close > x.open and x.close > p.high,
-        "Price above 15M EMA20": x.close > x.ema20,
-    }
-    short_checks = {
-        "1H bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
-        "4H bearish trend": four.ema20 < four.ema50,
-        "15M EMA alignment": x.ema20 < x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bearish momentum": 28 <= x.rsi <= 50,
-        "Bearish candle confirmation": x.close < x.open and x.close < p.low,
-        "Price below 15M EMA20": x.close < x.ema20,
-    }
+    # Intraday retains the original seven checks. Scalping and Swing use a
+    # separate ten-factor model with profile-specific weights. Every score is
+    # normalized to 0..100 and the minimum-score rule remains strict (>).
+    if profile == "Intraday":
+        long_checks = {
+            f"{trend_label} bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
+            f"{confirm_label} bullish trend": four.ema20 > four.ema50,
+            f"{entry_label} EMA alignment": x.ema20 > x.ema50,
+            "ADX trend strength": x.adx >= min_adx,
+            "RSI bullish momentum": 50 <= x.rsi <= 72,
+            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
+            f"Price above {entry_label} EMA20": x.close > x.ema20,
+        }
+        short_checks = {
+            f"{trend_label} bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
+            f"{confirm_label} bearish trend": four.ema20 < four.ema50,
+            f"{entry_label} EMA alignment": x.ema20 < x.ema50,
+            "ADX trend strength": x.adx >= min_adx,
+            "RSI bearish momentum": 28 <= x.rsi <= 50,
+            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
+            f"Price below {entry_label} EMA20": x.close < x.ema20,
+        }
+        weights = {k: 1.0 for k in long_checks}
+    else:
+        # Different weighting by holding horizon: fast momentum matters more
+        # for Scalping; higher-timeframe structure matters more for Swing.
+        base_rules_long = {
+            f"{trend_label} EMA20 > EMA50": one.ema20 > one.ema50,
+            f"{trend_label} price > EMA200": one.close > one.ema200,
+            f"{confirm_label} EMA20 > EMA50": four.ema20 > four.ema50,
+            f"{entry_label} EMA20 > EMA50": x.ema20 > x.ema50,
+            "ADX trend strength": x.adx >= min_adx,
+            "RSI bullish momentum": 50 <= x.rsi <= 72,
+            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
+            "Price above EMA20": x.close > x.ema20,
+            "MACD bullish confirmation": x.macd > x.macd_signal,
+            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
+        }
+        base_rules_short = {
+            f"{trend_label} EMA20 < EMA50": one.ema20 < one.ema50,
+            f"{trend_label} price < EMA200": one.close < one.ema200,
+            f"{confirm_label} EMA20 < EMA50": four.ema20 < four.ema50,
+            f"{entry_label} EMA20 < EMA50": x.ema20 < x.ema50,
+            "ADX trend strength": x.adx >= min_adx,
+            "RSI bearish momentum": 28 <= x.rsi <= 50,
+            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
+            "Price below EMA20": x.close < x.ema20,
+            "MACD bearish confirmation": x.macd < x.macd_signal,
+            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
+        }
+        if profile == "Scalping":
+            weights = {k: w for k, w in zip(base_rules_long, (1.0, 0.5, 0.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.0))}
+        else:  # Swing
+            weights = {k: w for k, w in zip(base_rules_long, (1.5, 2.0, 2.0, 0.75, 0.75, 0.75, 0.5, 0.75, 0.75, 0.75))}
+        long_checks, short_checks = base_rules_long, base_rules_short
 
-    long_score = sum(bool(v) for v in long_checks.values()) / len(long_checks) * 100
-    short_score = sum(bool(v) for v in short_checks.values()) / len(short_checks) * 100
+    def weighted_score(rules):
+        # Rule names differ by direction; pair weights and booleans by their
+        # stable insertion order rather than dictionary key text.
+        weight_values = list(weights.values())
+        passed_values = list(rules.values())
+        total = sum(weight_values)
+        return (sum(w for w, passed in zip(weight_values, passed_values) if passed) / total * 100) if total else 0
+
+    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-    score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
+    score = int(round(min(100, max(long_score, short_score)))) if side != "WAIT" else 0
     if use_session and not in_session:
         side = "WAIT"
-    # Filters contribute to the score; they are not all mandatory.
-    # Signal only when the score is strictly greater than the selected threshold.
+    if not market_open:
+        side = "WAIT"
     if score <= min_score or not checks:
         side = "WAIT"
 
@@ -164,46 +243,42 @@ def build_signal(m15, h1, h4, min_adx, min_score, use_session):
     volatility = float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated from the returned candles.")
-
     if side == "BUY":
         swing = float(a["low"].tail(8).min())
-        sl = min(swing, price - 1.35 * volatility)
-        risk = max(price - sl, 0.65 * volatility)
+        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
         sl = price - risk
         entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
         direction = 1
     elif side == "SELL":
         swing = float(a["high"].tail(8).max())
-        sl = max(swing, price + 1.35 * volatility)
-        risk = max(sl - price, 0.65 * volatility)
+        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
         sl = price + risk
         entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
         direction = -1
     else:
         sl = risk = entry_low = entry_high = np.nan
         direction = 0
-
     if side != "WAIT":
         tps = [price + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
-        rr_text = f"1:{2.24:.2f}"
-        invalidation = sl
+        rr_text, invalidation = f"1:{2.24:.2f}", sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
         reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
-        reason = "WAIT FOR A VALID TREND SETUP"
-
+        reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
-        "session": session, "price": price, "entry_low": entry_low,
-        "entry_high": entry_high, "sl": sl, "tps": tps, "rr": rr_text,
-        "invalidation": invalidation, "reason": reason, "checks": checks,
-        "rsi": float(x.rsi), "adx": float(x.adx), "atr": volatility,
-        "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
+        "session": session, "market_open": market_open, "market_state": market_state,
+        "price": price, "entry_low": entry_low, "entry_high": entry_high,
+        "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
+        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
+        "atr": volatility, "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
-        "ema20_15m": float(x.ema20),
+        "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
+        "profile": profile,
+        "trend_label": trend_label, "confirm_label": confirm_label,
         "candle_time": a.index[-1],
     }
 
@@ -222,6 +297,334 @@ def secret_value(name):
 api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
+
+supabase_url = secret_value("SUPABASE_URL").rstrip("/")
+supabase_key = secret_value("SUPABASE_KEY")
+
+
+def supabase_headers(prefer=None):
+    headers = {
+        "apikey": supabase_key,
+        "Authorization": f"Bearer {supabase_key}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def supabase_ready():
+    return bool(supabase_url and supabase_key)
+
+
+def supabase_get_outcome(signal_key):
+    """Return the user-confirmed outcome for one immutable signal, if recorded."""
+    if not supabase_ready() or not signal_key:
+        return None
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        params={"signal_key": f"eq.{signal_key}", "select": "signal_key,outcome,recorded_at", "limit": "1"},
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+def supabase_record_outcome(signal_key, outcome):
+    """Insert once; never overwrite a previously recorded user outcome."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to save trade outcomes permanently.")
+    if outcome not in ("WIN", "LOSS"):
+        raise ValueError("Outcome must be WIN or LOSS.")
+    now = datetime.now(timezone.utc).isoformat()
+    response = requests.post(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        json={"signal_key": signal_key, "outcome": outcome, "recorded_at": now},
+        headers=supabase_headers("return=representation"), timeout=15,
+    )
+    if response.status_code == 409:
+        existing = supabase_get_outcome(signal_key)
+        if existing:
+            raise RuntimeError(f"This signal already has a recorded outcome: {existing['outcome']}.")
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not confirm the saved outcome.")
+    return rows[0]
+
+
+def supabase_load_outcomes(limit=100):
+    if not supabase_ready():
+        return []
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signal_outcomes",
+        params={"select": "signal_key,outcome,recorded_at", "order": "recorded_at.desc", "limit": str(limit)},
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def supabase_get_signal(signal_key):
+    if not supabase_ready():
+        return None
+    url = f"{supabase_url}/rest/v1/signals"
+    response = requests.get(
+        url,
+        params={"signal_key": f"eq.{signal_key}", "select": "*", "limit": "1"},
+        headers=supabase_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+def supabase_load_latest_active_signal(profile):
+    """Load the newest persisted ACTIVE snapshot for the selected profile."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to recover active signal snapshots.")
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signals",
+        params={
+            "profile": f"eq.{profile}", "status": "eq.ACTIVE",
+            "select": "*", "order": "generated_at.desc", "limit": "1",
+        },
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+
+def supabase_get_entry_snapshot(signal_key):
+    if not supabase_ready() or not signal_key:
+        return None
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signal_entry_snapshots",
+        params={"signal_key": f"eq.{signal_key}", "select": "*", "limit": "1"},
+        headers=supabase_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else None
+
+def calculate_limit_snapshot(signal, signal_key, created_at=None):
+    """Pure calculation: the zone midpoint is the reference for SL and TP."""
+    center = float(signal["ema20_entry"])
+    market = float(signal["price"])
+    half_width = max(float(signal["atr"]) * 0.10, 0.01)
+    side = signal["side"]
+    low, high = center - half_width, center + half_width
+    available = (high < market) if side == "BUY" else (low > market)
+    row = {"signal_key": signal_key, "limit_available": bool(available),
+           "created_at": created_at or datetime.now(timezone.utc).isoformat()}
+    if available:
+        midpoint = (low + high) / 2.0
+        risk_distance = abs(market - float(signal["sl"]))
+        direction = 1 if side == "BUY" else -1
+        limit_sl = midpoint - direction * risk_distance
+        limit_tps = [midpoint + direction * risk_distance * rr for rr in (1.42, 2.24, 3.0)]
+        row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
+                    "stop_loss": limit_sl, "tp1": limit_tps[0],
+                    "tp2": limit_tps[1], "tp3": limit_tps[2]})
+    return row
+
+def create_limit_snapshot(signal, signal_key):
+    """Persist a fixed pullback zone once; never recalculate an existing row."""
+    existing = supabase_get_entry_snapshot(signal_key)
+    if existing:
+        return existing
+    row = calculate_limit_snapshot(signal, signal_key)
+    response = requests.post(
+        f"{supabase_url}/rest/v1/signal_entry_snapshots", json=row,
+        headers=supabase_headers("return=representation"), timeout=15,
+    )
+    if response.status_code == 409:
+        found = supabase_get_entry_snapshot(signal_key)
+        if found:
+            return found
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not confirm the fixed Limit snapshot.")
+    return rows[0]
+
+def apply_entry_snapshot(signal, row):
+    signal["limit_snapshot"] = row
+    signal["limit_available"] = bool(row.get("limit_available"))
+    if signal["limit_available"]:
+        signal["limit_entry_low"] = float(row["entry_low"])
+        signal["limit_entry_high"] = float(row["entry_high"])
+        signal["limit_entry_mid"] = float(row["entry_mid"])
+        signal["limit_sl"] = float(row["stop_loss"])
+        signal["limit_tps"] = [float(row["tp1"]), float(row["tp2"]), float(row["tp3"])]
+    return signal
+
+def supabase_update_signal(signal_key, values):
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to update signal lifecycle state.")
+    response = requests.patch(
+        f"{supabase_url}/rest/v1/signals",
+        params={"signal_key": f"eq.{signal_key}"}, json=values,
+        headers=supabase_headers("return=minimal"), timeout=15,
+    )
+    response.raise_for_status()
+
+
+def restore_signal_snapshot(signal, snapshot):
+    """Display persisted prices/metadata; never recalculate an existing snapshot."""
+    signal["side"] = snapshot["direction"]
+    signal["price"] = float(snapshot["entry_price"])
+    signal["entry_low"] = float(snapshot["zone_low"]) if snapshot.get("zone_low") is not None else np.nan
+    signal["entry_high"] = float(snapshot["zone_high"]) if snapshot.get("zone_high") is not None else np.nan
+    signal["sl"] = float(snapshot["stop_loss"])
+    signal["invalidation"] = float(snapshot["stop_loss"])
+    signal["tps"] = [float(snapshot["tp1"]), float(snapshot["tp2"]), float(snapshot["tp3"])]
+    signal["score"] = int(round(float(snapshot["score"])))
+    signal["grade"] = snapshot.get("grade") or "—"
+    signal["risk_label"] = snapshot.get("risk_level") or "—"
+    signal["session"] = snapshot.get("session") or signal.get("session", "Asia")
+    signal["candle_time"] = pd.Timestamp(snapshot["candle_time"])
+    signal["rr"] = "1:2.24"
+    signal["reason"] = "PERSISTED SIGNAL — ORIGINAL ENTRY / SL / TP SNAPSHOT"
+    return signal
+
+
+def supabase_insert_signal(snapshot):
+    if not supabase_ready():
+        return None
+    url = f"{supabase_url}/rest/v1/signals"
+    response = requests.post(
+        url, json=snapshot,
+        headers=supabase_headers("return=representation"),
+        timeout=15,
+    )
+    # A concurrent refresh may win the UNIQUE(signal_key) insert race.
+    if response.status_code == 409:
+        existing = supabase_get_signal(snapshot["signal_key"])
+        if existing:
+            return existing
+    response.raise_for_status()
+    rows = response.json()
+    return rows[0] if rows else snapshot
+
+
+def supabase_publish_signal_atomic(snapshot, entry_snapshot):
+    """Create the Market row and its immutable Limit companion in one DB transaction."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required for atomic signal publication.")
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/publish_signal_snapshot",
+        json={"p_signal": snapshot, "p_entry": entry_snapshot},
+        headers=supabase_headers("return=representation"), timeout=20,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict):
+        raise RuntimeError("Supabase returned an invalid atomic publication response.")
+    if result.get("state") == "existing_missing_entry":
+        raise RuntimeError(
+            "This signal already exists without its original Limit snapshot. "
+            "It was not rebuilt from current market data; manual recovery is required."
+        )
+    if result.get("state") not in ("created", "existing"):
+        raise RuntimeError("Supabase did not confirm atomic signal publication.")
+    saved = result.get("signal")
+    entry = result.get("entry")
+    if not isinstance(saved, dict) or not isinstance(entry, dict):
+        raise RuntimeError("Supabase did not return both immutable signal snapshots.")
+    return saved, entry
+
+
+def supabase_update_outbox(signal_key, values):
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required for duplicate-safe Telegram delivery.")
+    response = requests.patch(
+        f"{supabase_url}/rest/v1/telegram_notifications",
+        params={"signal_key": f"eq.{signal_key}"}, json=values,
+        headers=supabase_headers("return=minimal"), timeout=15,
+    )
+    response.raise_for_status()
+
+
+def telegram_outbox_send(signal_key, message):
+    """Record PENDING in the real notifications table before attempting one send."""
+    if not supabase_ready():
+        return False, "Supabase unavailable; safe Telegram delivery is blocked."
+    base = f"{supabase_url}/rest/v1/telegram_notifications"
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        ins = requests.post(
+            base, json={"signal_key": signal_key, "status": "PENDING",
+                        "created_at": now, "updated_at": now},
+            headers=supabase_headers("return=representation"), timeout=15,
+        )
+        if ins.status_code == 409:
+            return False, "Notification already exists; duplicate send prevented."
+        ins.raise_for_status()
+    except Exception as exc:
+        return False, f"Notification could not be safely recorded: {exc}"
+    try:
+        ok, result = send_telegram(message)
+        values = {"status": "SENT" if ok else "FAILED", "error": None if ok else str(result),
+                  "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
+                  "updated_at": datetime.now(timezone.utc).isoformat()}
+        supabase_update_outbox(signal_key, values)
+        return ok, result
+    except requests.exceptions.Timeout:
+        try:
+            supabase_update_outbox(signal_key, {"status": "UNKNOWN",
+                "error": "Telegram timeout; delivery ambiguous; no retry performed.",
+                "updated_at": datetime.now(timezone.utc).isoformat()})
+        except Exception:
+            pass
+        return False, "UNKNOWN: Telegram timeout; automatic resend blocked."
+    except Exception as exc:
+        try:
+            supabase_update_outbox(signal_key, {"status": "UNKNOWN", "error": str(exc),
+                "updated_at": datetime.now(timezone.utc).isoformat()})
+        except Exception:
+            pass
+        return False, f"UNKNOWN: {exc}"
+
+def persist_market_snapshot(signal, profile, valid_minutes):
+    """Persist Market + Limit snapshots atomically; existing snapshots are immutable."""
+    if not supabase_ready() or signal["side"] not in ("BUY", "SELL"):
+        return None
+    key = make_signal_key(profile, signal["side"], signal["candle_time"])
+    now = datetime.now(timezone.utc)
+    snapshot = {
+        "signal_key": key,
+        "asset": "XAU/USD",
+        "profile": profile,
+        "direction": signal["side"],
+        "entry_type": "MARKET",
+        "entry_price": float(signal["price"]),
+        "zone_low": float(signal["entry_low"]),
+        "zone_high": float(signal["entry_high"]),
+        "stop_loss": float(signal["sl"]),
+        "tp1": float(signal["tps"][0]),
+        "tp2": float(signal["tps"][1]),
+        "tp3": float(signal["tps"][2]),
+        "score": float(signal["score"]),
+        "grade": str(signal["grade"]),
+        "risk_level": str(signal["risk_label"]),
+        "session": str(signal["session"]),
+        "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
+        "generated_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=valid_minutes)).isoformat(),
+        "status": "ACTIVE",
+        "extension_count": 0,
+    }
+    # Calculate once from this publication candidate. The database function
+    # inserts both rows together, or returns the already-persisted pair.
+    entry_plan = calculate_limit_snapshot(signal, key, created_at=now.isoformat())
+    saved, entry_row = supabase_publish_signal_atomic(snapshot, entry_plan)
+    signal["limit_snapshot"] = entry_row
+    return saved
+
 
 # ----------------------- Telegram alerts --------------------
 
@@ -266,7 +669,9 @@ st.sidebar.markdown("### STRATEGY SETTINGS")
 min_score = st.sidebar.slider("Minimum signal score", 40, 100, 40, 1)
 min_adx = st.sidebar.slider("Minimum ADX trend strength", 10, 35, 16, 1)
 use_session = st.sidebar.checkbox("London / New York session filter", value=True)
-valid_minutes = st.sidebar.selectbox("Signal validity (minutes)", [15, 30, 45, 60], index=2)
+profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
+valid_minutes = {"Scalping": 30, "Intraday": 60, "Swing": 240}[profile]
+st.sidebar.caption(f"Profile validity: {valid_minutes} minutes")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
 st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
 refresh = st.sidebar.button("↻ REFRESH MARKET DATA", use_container_width=True)
@@ -287,59 +692,159 @@ if not api_key:
 
 try:
     with st.spinner("Loading XAU/USD candles and calculating trend conditions..."):
-        m15 = get_candles(api_key, "15min", 500)
-        h1 = get_candles(api_key, "1h", 300)
-        h4 = get_candles(api_key, "4h", 300)
-        signal = build_signal(m15, h1, h4, min_adx, min_score, use_session)
+        profile_timeframes = {
+            "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
+            "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
+            "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
+        }
+        entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
+        entry_data = get_candles(api_key, entry_tf, 500)
+        trend_data = get_candles(api_key, trend_tf, 300)
+        confirm_data = get_candles(api_key, confirm_tf, 300)
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
+        m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
 except Exception as exc:
     st.error(f"Market data error: {html.escape(str(exc))}")
     st.caption("Check the API key, Twelve Data plan/credits, internet connection, and XAU/USD symbol access.")
     st.stop()
 
+# Recover and review the newest persisted signal before considering publication.
+# Market closure alone never changes an existing signal snapshot or lifecycle state.
+recovered_snapshot = None
+if supabase_ready():
+    try:
+        active_row = supabase_load_latest_active_signal(profile)
+        if active_row:
+            now_utc = datetime.now(timezone.utc)
+            market_is_open_now = bool(signal.get("market_open", False))
+            setup_still_valid = (
+                signal.get("side") == active_row.get("direction")
+                and int(signal.get("score", 0)) > int(min_score)
+            )
+            if not market_is_open_now:
+                # Preserve active snapshot unchanged during a market closure.
+                recovered_snapshot = active_row
+            elif setup_still_valid:
+                expiry = pd.Timestamp(active_row["expires_at"]).to_pydatetime()
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=timezone.utc)
+                if expiry <= now_utc:
+                    new_expiry = now_utc + timedelta(minutes=valid_minutes)
+                    count = int(active_row.get("extension_count") or 0) + 1
+                    supabase_update_signal(active_row["signal_key"], {
+                        "expires_at": new_expiry.isoformat(),
+                        "extension_count": count,
+                        "last_review_at": now_utc.isoformat(),
+                        "last_review_reason": "SETUP STILL VALID; VALIDITY EXTENDED; SNAPSHOT UNCHANGED",
+                    })
+                    active_row["expires_at"] = new_expiry.isoformat()
+                    active_row["extension_count"] = count
+                recovered_snapshot = active_row
+            else:
+                supabase_update_signal(active_row["signal_key"], {
+                    "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+                    "last_review_at": now_utc.isoformat(),
+                    "last_review_reason": "CURRENT MARKET STRUCTURE NO LONGER CONFIRMS PUBLISHED DIRECTION",
+                })
+    except Exception as lifecycle_exc:
+        st.session_state["lifecycle_error"] = str(lifecycle_exc)
+        # Fail closed: do not publish a second signal if lifecycle state cannot be checked.
+        signal["side"] = "WAIT"
+        signal["reason"] = "SIGNAL BLOCKED — ACTIVE SIGNAL STATE COULD NOT BE VERIFIED"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["checks"] = {}
+
+if recovered_snapshot:
+    restore_signal_snapshot(signal, recovered_snapshot)
+    try:
+        fixed_entry = supabase_get_entry_snapshot(recovered_snapshot["signal_key"])
+        if fixed_entry:
+            apply_entry_snapshot(signal, fixed_entry)
+        else:
+            raise RuntimeError("Fixed Limit snapshot is missing for this active signal.")
+    except Exception as entry_exc:
+        st.session_state["entry_snapshot_error"] = str(entry_exc)
+        signal["side"] = "WAIT"
+        signal["reason"] = "SIGNAL BLOCKED — FIXED ENTRY SNAPSHOT COULD NOT BE VERIFIED"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["checks"] = {}
+
 # Persist the validity timer for the same generated signal during reruns.
-signature = (signal["side"], signal["candle_time"].isoformat(), signal["price"])
+signature = (signal["side"], signal["candle_time"].isoformat(), signal["price"], profile)
 if st.session_state.get("signal_signature") != signature:
     st.session_state["signal_signature"] = signature
-    st.session_state["signal_generated_at"] = datetime.now(timezone.utc)
     st.session_state["signal_outcome"] = None
-    # Send each new signal once per Streamlit session. Both entry styles are notified.
-    if signal["side"] in ("BUY", "SELL"):
+    persisted = None
+    if signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
+        try:
+            if not supabase_ready():
+                raise RuntimeError("Supabase is required; new signal publication is blocked.")
+            persisted = persist_market_snapshot(signal, profile, valid_minutes)
+            if not persisted:
+                raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+        except Exception as db_exc:
+            st.session_state["supabase_error"] = str(db_exc)
+            signal["side"] = "WAIT"
+            signal["reason"] = "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+            signal["score"] = 0
+            signal["grade"] = "—"
+            signal["risk_label"] = "NO TRADE"
+            signal["checks"] = {}
+    if persisted:
+        signal["price"] = float(persisted["entry_price"])
+        signal["entry_low"] = float(persisted["zone_low"]) if persisted.get("zone_low") is not None else np.nan
+        signal["entry_high"] = float(persisted["zone_high"]) if persisted.get("zone_high") is not None else np.nan
+        signal["sl"] = float(persisted["stop_loss"])
+        signal["tps"] = [float(persisted["tp1"]), float(persisted["tp2"]), float(persisted["tp3"])]
+        st.session_state["signal_generated_at"] = pd.Timestamp(persisted["generated_at"]).to_pydatetime()
+        st.session_state["signal_expires_at"] = pd.Timestamp(persisted["expires_at"]).to_pydatetime()
+        st.session_state["active_signal_key"] = persisted["signal_key"]
+        if signal.get("limit_snapshot"):
+            apply_entry_snapshot(signal, signal["limit_snapshot"])
+    else:
+        st.session_state["signal_generated_at"] = datetime.now(timezone.utc)
+        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=valid_minutes)
+        st.session_state["active_signal_key"] = make_signal_key(profile, signal["side"], signal["candle_time"]) if signal["side"] in ("BUY", "SELL") else None
+    if recovered_snapshot:
+        st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
+        st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
+        st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
+    # Only open-market signals are eligible for Telegram.
+    if signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
         signal["valid_minutes"] = valid_minutes
         market_entry = signal["price"]
         market_sl = signal["sl"]
         market_tps = signal["tps"]
-        ok, message = send_telegram(
-            telegram_signal_message(signal, "MARKET", market_entry, market_sl, market_tps,
-                                    "Market entry is near the latest closed 15M candle price.")
-        )
-        st.session_state["telegram_market_status"] = (ok, message)
-
-        # A pullback limit is proposed at 15M EMA20 only when it is on the correct
-        # side of current price (below for BUY, above for SELL).
-        limit_entry = signal["ema20_15m"]
-        has_limit = (limit_entry < market_entry) if signal["side"] == "BUY" else (limit_entry > market_entry)
+        # One signal_key maps to one notification row in telegram_notifications.
+        limit_row = signal.get("limit_snapshot") or {}
+        has_limit = bool(limit_row.get("limit_available"))
         if has_limit:
-            risk_distance = abs(market_entry - market_sl)
-            limit_sl = limit_entry - risk_distance if signal["side"] == "BUY" else limit_entry + risk_distance
-            direction = 1 if signal["side"] == "BUY" else -1
-            limit_tps = [limit_entry + direction * risk_distance * rr for rr in (1.42, 2.24, 3.0)]
-            ok, message = send_telegram(
-                telegram_signal_message(signal, "LIMIT", limit_entry, limit_sl, limit_tps,
-                                        "Suggested pullback limit at 15M EMA20; order is not placed automatically.")
-            )
-            st.session_state["telegram_limit_status"] = (ok, message)
+            limit_block = (f"\nLIMIT ENTRY ZONE: {fmt(float(limit_row['entry_low']))} — {fmt(float(limit_row['entry_high']))}"
+                           f"\nLimit reference (zone midpoint): {fmt(float(limit_row['entry_mid']))}"
+                           f"\nLimit SL: {fmt(float(limit_row['stop_loss']))} | TP1/2/3: "
+                           f"{fmt(float(limit_row['tp1']))} / {fmt(float(limit_row['tp2']))} / {fmt(float(limit_row['tp3']))}")
         else:
-            st.session_state["telegram_limit_status"] = (False, "No valid pullback limit price on the correct side of market; no limit alert sent.")
+            limit_block = "\nLIMIT ENTRY: NOT AVAILABLE — no valid pullback zone at publication."
+        market_msg = telegram_signal_message(signal, "MARKET", market_entry, market_sl, market_tps,
+            f"Market entry near latest {signal['entry_label']} candle close.{limit_block}")
+        signal_key = st.session_state.get("active_signal_key")
+        ok, message = telegram_outbox_send(signal_key, market_msg) if signal_key else (False, "Missing persisted signal key.")
+        st.session_state["telegram_market_status"] = (ok, message)
+        st.session_state["telegram_limit_status"] = (ok, "Included in the single signal notification." if ok else message)
     else:
         st.session_state["telegram_market_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
         st.session_state["telegram_limit_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
 
 generated = st.session_state["signal_generated_at"]
-expires = generated + timedelta(minutes=valid_minutes)
+expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=valid_minutes))
 remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
 if remaining == 0 and signal["side"] != "WAIT":
-    signal["side"] = "WAIT"
-    signal["reason"] = "SIGNAL EXPIRED — WAIT FOR A NEW SETUP"
+    signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
 
 side = signal["side"]
 is_buy = side == "BUY"
@@ -379,8 +884,9 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">EXPIRES IN {valid_minutes} MIN</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
-    <div class="small-muted">ENTRY ZONE</div>
-    <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}</div>
+    <div class="small-muted">MARKET ENTRY PRICE</div>
+    <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{fmt(signal['price'])}</div>
+    <div class="small-muted" style="margin-top:5px">Latest {signal['entry_label']} candle close</div>
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
@@ -421,16 +927,29 @@ st.markdown(f"""
 
 # Display both entry approaches. Limit is a conditional pullback idea, not an order execution.
 if side in ("BUY", "SELL"):
-    limit_entry_display = signal["ema20_15m"]
-    limit_valid_display = (limit_entry_display < signal["price"]) if side == "BUY" else (limit_entry_display > signal["price"])
+    fixed_limit = signal.get("limit_snapshot") or {}
     st.markdown("### ENTRY TYPES")
     e1, e2 = st.columns(2)
     with e1:
         st.metric("MARKET ENTRY", fmt(signal["price"]))
-        st.caption("Entry near the latest 15M candle close")
+        st.caption(f"Entry near the latest {signal['entry_label']} candle close")
     with e2:
-        st.metric("LIMIT ENTRY (15M EMA20)", fmt(limit_entry_display) if limit_valid_display else "NOT AVAILABLE")
+        if fixed_limit.get("limit_available"):
+            st.metric("LIMIT ENTRY ZONE", f"{fmt(float(fixed_limit['entry_low']))} — {fmt(float(fixed_limit['entry_high']))}")
+            st.caption(f"Fixed midpoint reference: {fmt(float(fixed_limit['entry_mid']))} · SL {fmt(float(fixed_limit['stop_loss']))} · TP1/2/3 {fmt(float(fixed_limit['tp1']))}/{fmt(float(fixed_limit['tp2']))}/{fmt(float(fixed_limit['tp3']))}")
+        else:
+            st.metric("LIMIT ENTRY ZONE", "NOT AVAILABLE")
+            st.caption("No valid pullback zone was available at publication")
         st.caption("Pullback limit idea only; no broker order is placed")
+
+if supabase_ready():
+    st.sidebar.success("Supabase credentials loaded")
+else:
+    st.sidebar.warning("Supabase not connected: add SUPABASE_URL and SUPABASE_KEY in Streamlit Secrets.")
+if st.session_state.get("supabase_error"):
+    st.warning("Supabase persistence error: " + html.escape(st.session_state["supabase_error"]))
+if not signal.get("market_open", False):
+    st.warning("GOLD MARKET CLOSED — new BUY/SELL signals and Telegram alerts are blocked. " + signal.get("market_state", ""))
 
 with st.expander("Telegram notification status"):
     for key, title in (("telegram_market_status", "Market alert"), ("telegram_limit_status", "Limit alert")):
@@ -440,38 +959,56 @@ with st.expander("Telegram notification status"):
     if not telegram_token or not telegram_chat_id:
         st.warning("Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets.")
 
-# Outcome buttons log only user-confirmed outcomes. No invented hit-rate.
+# Outcome buttons write to a dedicated table; lifecycle status in signals is untouched.
+active_signal_key = st.session_state.get("active_signal_key")
+recorded_outcome = None
+outcome_table_ready = False
+if supabase_ready() and active_signal_key:
+    try:
+        recorded_outcome = supabase_get_outcome(active_signal_key)
+        outcome_table_ready = True
+    except Exception as outcome_exc:
+        st.session_state["outcome_storage_error"] = str(outcome_exc)
+
 st.markdown("### TRADE RESULT")
 c1, c2 = st.columns(2)
 with c1:
-    if st.button("✓  MARK WIN", type="primary", disabled=side == "WAIT"):
-        st.session_state["trade_log"] = st.session_state.get("trade_log", []) + [{
-            "time": datetime.now(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %H:%M"),
-            "side": side, "result": "WIN", "score": signal["score"]
-        }]
-        st.session_state["signal_outcome"] = "WIN"
+    if st.button("✓  MARK WIN", type="primary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
+        try:
+            saved = supabase_record_outcome(active_signal_key, "WIN")
+            st.session_state["signal_outcome"] = saved["outcome"]
+            st.session_state.pop("outcome_storage_error", None)
+            st.rerun()
+        except Exception as outcome_exc:
+            st.session_state["outcome_storage_error"] = str(outcome_exc)
 with c2:
-    if st.button("✕  MARK LOSS", type="secondary", disabled=side == "WAIT"):
-        st.session_state["trade_log"] = st.session_state.get("trade_log", []) + [{
-            "time": datetime.now(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %H:%M"),
-            "side": side, "result": "LOSS", "score": signal["score"]
-        }]
-        st.session_state["signal_outcome"] = "LOSS"
+    if st.button("✕  MARK LOSS", type="secondary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
+        try:
+            saved = supabase_record_outcome(active_signal_key, "LOSS")
+            st.session_state["signal_outcome"] = saved["outcome"]
+            st.session_state.pop("outcome_storage_error", None)
+            st.rerun()
+        except Exception as outcome_exc:
+            st.session_state["outcome_storage_error"] = str(outcome_exc)
 
-if st.session_state.get("signal_outcome"):
-    st.info(f"Current signal marked as {st.session_state['signal_outcome']}.")
+if recorded_outcome:
+    st.info(f"This signal's user-recorded result is {recorded_outcome['outcome']} (saved permanently).")
+elif not outcome_table_ready:
+    st.warning("Permanent trade-result storage is not available. Apply the supplied signal_outcomes SQL migration in Supabase before recording WIN/LOSS.")
+if st.session_state.get("outcome_storage_error"):
+    st.error("Trade-result storage error: " + html.escape(st.session_state["outcome_storage_error"]))
 
 # ----------------------- analysis / audit --------------------
 
 st.markdown("### MARKET FILTERS")
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("XAU/USD", fmt(signal["price"]))
-m2.metric("15M ADX", f"{signal['adx']:.1f}")
-m3.metric("15M RSI", f"{signal['rsi']:.1f}")
-m4.metric("15M ATR", fmt(signal["atr"]))
+m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
+m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
+m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
-t1.metric("1H TREND", signal["trend_1h"])
-t2.metric("4H TREND", signal["trend_4h"])
+t1.metric(f"{signal['trend_label']} TREND", signal["trend_1h"])
+t2.metric(f"{signal['confirm_label']} TREND", signal["trend_4h"])
 
 with st.expander("Show rule-by-rule signal checklist"):
     if signal["checks"]:
@@ -484,19 +1021,25 @@ with st.expander("Show rule-by-rule signal checklist"):
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
 
-log = st.session_state.get("trade_log", [])
 st.markdown("### REAL USER-RECORDED RESULTS")
-if log:
-    wins = sum(x["result"] == "WIN" for x in log)
-    losses = sum(x["result"] == "LOSS" for x in log)
-    total = wins + losses
-    hit_rate = wins / total * 100 if total else 0
-    q1, q2, q3 = st.columns(3)
-    q1.metric("RECORDED TRADES", total)
-    q2.metric("WINS / LOSSES", f"{wins} / {losses}")
-    q3.metric("RECORDED WIN RATE", f"{hit_rate:.1f}%")
-    st.dataframe(pd.DataFrame(log), use_container_width=True, hide_index=True)
+if supabase_ready():
+    try:
+        outcome_rows = supabase_load_outcomes(100)
+        if outcome_rows:
+            wins = sum(row["outcome"] == "WIN" for row in outcome_rows)
+            losses = sum(row["outcome"] == "LOSS" for row in outcome_rows)
+            total = wins + losses
+            hit_rate = wins / total * 100 if total else 0
+            q1, q2, q3 = st.columns(3)
+            q1.metric("RECORDED TRADES", total)
+            q2.metric("WINS / LOSSES", f"{wins} / {losses}")
+            q3.metric("RECORDED WIN RATE", f"{hit_rate:.1f}%")
+            st.dataframe(pd.DataFrame(outcome_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No trade outcomes have been recorded yet. Hit-rate will appear only after you mark actual results.")
+    except Exception as outcome_exc:
+        st.caption("Outcome history is unavailable until the signal_outcomes migration is applied: " + html.escape(str(outcome_exc)))
 else:
-    st.caption("No trade outcomes have been recorded yet. Hit-rate will appear only after you mark actual results.")
+    st.caption("Connect Supabase to store and review confirmed trade outcomes across dashboard refreshes.")
 
 st.caption("Educational decision-support tool. Backtest and forward-test before risking capital. Market data availability and API limits depend on your Twelve Data account.")
