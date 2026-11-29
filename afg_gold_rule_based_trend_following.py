@@ -300,7 +300,7 @@ telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
-
+supabase_service_role_key = secret_value("SUPABASE_SERVICE_ROLE_KEY")
 
 def supabase_headers(prefer=None):
     headers = {
@@ -313,9 +313,21 @@ def supabase_headers(prefer=None):
     return headers
 
 
-def supabase_ready():
-    return bool(supabase_url and supabase_key)
+def supabase_service_headers(prefer=None):
+    headers = {
+        "apikey": supabase_service_role_key,
+        "Authorization": f"Bearer {supabase_service_role_key}",
+        "Content-Type": "application/json",
+    }
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
 
+    
+def supabase_ready():
+    
+    
+    return bool(supabase_url and supabase_key)
 
 def supabase_get_outcome(signal_key):
     """Return the user-confirmed outcome for one immutable signal, if recorded."""
@@ -502,7 +514,7 @@ def supabase_insert_signal(snapshot):
         timeout=15,
     )
     # A concurrent refresh may win the UNIQUE(signal_key) insert race.
-    if response.status_code == 409:
+   def if response.status_code == 409:
         existing = supabase_get_signal(snapshot["signal_key"])
         if existing:
             return existing
@@ -511,14 +523,19 @@ def supabase_insert_signal(snapshot):
     return rows[0] if rows else snapshot
 
 
+ 
+
 def supabase_publish_signal_atomic(snapshot, entry_snapshot):
     """Create the Market row and its immutable Limit companion in one DB transaction."""
     if not supabase_ready():
         raise RuntimeError("Supabase is required for atomic signal publication.")
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
     response = requests.post(
         f"{supabase_url}/rest/v1/rpc/publish_signal_snapshot",
         json={"p_signal": snapshot, "p_entry": entry_snapshot},
-        headers=supabase_headers("return=representation"), timeout=20,
+        headers=supabase_service_headers("return=representation"), timeout=20,
     )
     response.raise_for_status()
     result = response.json()
@@ -533,7 +550,7 @@ def supabase_publish_signal_atomic(snapshot, entry_snapshot):
         raise RuntimeError("Supabase did not confirm atomic signal publication.")
     saved = result.get("signal")
     entry = result.get("entry")
-       if not isinstance(saved, dict) or not isinstance(entry, dict):
+    if not isinstance(saved, dict) or not isinstance(entry, dict):
         raise RuntimeError("Supabase did not return both immutable signal snapshots.")
     if saved.get("status") != "ACTIVE":
         raise RuntimeError(
