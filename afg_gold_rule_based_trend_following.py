@@ -514,7 +514,7 @@ def supabase_insert_signal(snapshot):
         timeout=15,
     )
     # A concurrent refresh may win the UNIQUE(signal_key) insert race.
-   def if response.status_code == 409:
+    if response.status_code == 409:
         existing = supabase_get_signal(snapshot["signal_key"])
         if existing:
             return existing
