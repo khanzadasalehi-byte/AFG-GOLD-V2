@@ -533,8 +533,13 @@ def supabase_publish_signal_atomic(snapshot, entry_snapshot):
         raise RuntimeError("Supabase did not confirm atomic signal publication.")
     saved = result.get("signal")
     entry = result.get("entry")
-    if not isinstance(saved, dict) or not isinstance(entry, dict):
+       if not isinstance(saved, dict) or not isinstance(entry, dict):
         raise RuntimeError("Supabase did not return both immutable signal snapshots.")
+    if saved.get("status") != "ACTIVE":
+        raise RuntimeError(
+            "This signal already exists but is no longer ACTIVE. "
+            "Republishing and Telegram notification are blocked."
+        )
     return saved, entry
 
 
