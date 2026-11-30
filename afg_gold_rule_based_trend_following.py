@@ -109,25 +109,23 @@ def get_candles(api_key, interval, outputsize=500):
 
 # ----------------------- strategy ----------------------------
 
-def market_session(now_utc):
-    """Four requested display states; London/NY use DST-aware local clocks."""
+
+def market_session_statuses(now_utc):
     london = now_utc.astimezone(ZoneInfo("Europe/London"))
     new_york = now_utc.astimezone(ZoneInfo("America/New_York"))
-    # Tokyo session is represented as Asia; Sydney is intentionally not shown.
-    asia_hour = now_utc.astimezone(ZoneInfo("Asia/Tokyo")).hour
-    asia_open = 9 <= asia_hour < 18
+    tokyo = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
+
+    asia_open = 9 <= tokyo.hour < 18
     london_open = 8 <= london.hour < 17
     ny_open = 8 <= new_york.hour < 17
-    if london_open and ny_open:
-        return "London–New York Overlap", True
-    if london_open:
-        return "London", True
-    if ny_open:
-        return "New York", True
-    if asia_open:
-        return "Asia", True
-    return "Asia", False
 
+    overlap = london_open and ny_open
+
+    return {
+        "Asia": asia_open and not overlap and not london_open and not ny_open,
+        "London": london_open and not overlap,
+        "New York": ny_open and not overlap,
+        "London–New York Overlap": overlap,}
 
 def gold_market_is_open(now_utc):
     """Conservative spot-gold schedule in New York time; not a holiday feed."""
