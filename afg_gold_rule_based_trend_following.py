@@ -231,6 +231,42 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
+
+    # Direction reversal is deliberately stricter than an ordinary signal score.
+    # Exclude the newest candle (which may still be forming) and require:
+    # two consecutive closed entry-timeframe candles beyond EMA50, a break
+    # of the recent 8-candle structure, and bearish/bullish alignment on
+    # BOTH higher timeframes.
+    reversal_confirmed_for = None
+    if min(len(a), len(b), len(c)) >= 12:
+        closed_entry = a.iloc[:-1]
+        closed_trend = b.iloc[:-1]
+        closed_confirm = c.iloc[:-1]
+        if min(len(closed_entry), len(closed_trend), len(closed_confirm)) >= 10:
+            e1, e2 = closed_entry.iloc[-1], closed_entry.iloc[-2]
+            t1, c1 = closed_trend.iloc[-1], closed_confirm.iloc[-1]
+            structure = closed_entry.iloc[-10:-2]
+
+            bearish_entry_reversal = (
+                e1.close < e1.ema50 and e2.close < e2.ema50
+                and e1.close < float(structure["low"].min())
+            )
+            bullish_entry_reversal = (
+                e1.close > e1.ema50 and e2.close > e2.ema50
+                and e1.close > float(structure["high"].max())
+            )
+            higher_timeframes_bearish = (
+                t1.ema20 < t1.ema50 and t1.close < t1.ema200
+                and c1.ema20 < c1.ema50
+            )
+            higher_timeframes_bullish = (
+                t1.ema20 > t1.ema50 and t1.close > t1.ema200
+                and c1.ema20 > c1.ema50
+            )
+            if bearish_entry_reversal and higher_timeframes_bearish:
+                reversal_confirmed_for = "SELL"
+            elif bullish_entry_reversal and higher_timeframes_bullish:
+                reversal_confirmed_for = "BUY"
     score = int(round(min(100, max(long_score, short_score)))) if side != "WAIT" else 0
     if use_session and not in_session:
         side = "WAIT"
@@ -279,6 +315,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile,
         "trend_label": trend_label, "confirm_label": confirm_label,
+        "reversal_confirmed_for": reversal_confirmed_for,
         "candle_time": a.index[-1],
     }
 
@@ -772,14 +809,18 @@ if supabase_ready():
         if active_row:
             now_utc = datetime.now(timezone.utc)
             market_is_open_now = bool(signal.get("market_open", False))
-            setup_still_valid = (
-                signal.get("side") == active_row.get("direction")
-                and int(signal.get("score", 0)) > int(min_score)
+            active_direction = active_row.get("direction")
+            opposite_direction = "SELL" if active_direction == "BUY" else "BUY"
+            confirmed_reversal = (
+                signal.get("reversal_confirmed_for") == opposite_direction
             )
             if not market_is_open_now:
                 # Preserve active snapshot unchanged during a market closure.
                 recovered_snapshot = active_row
-            elif setup_still_valid:
+            elif not confirmed_reversal:
+                # Persisted ACTIVE signal locks its direction through ordinary
+                # score fluctuations and short-lived opposite signals.
+                recovered_snapshot = active_row
                 expiry = pd.Timestamp(active_row["expires_at"]).to_pydatetime()
                 if expiry.tzinfo is None:
                     expiry = expiry.replace(tzinfo=timezone.utc)
@@ -799,7 +840,7 @@ if supabase_ready():
                 supabase_update_signal(active_row["signal_key"], {
                     "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
                     "last_review_at": now_utc.isoformat(),
-                    "last_review_reason": "CURRENT MARKET STRUCTURE NO LONGER CONFIRMS PUBLISHED DIRECTION",
+                    "last_review_reason": "MULTI-TIMEFRAME REVERSAL CONFIRMED; PRIOR DIRECTION INVALIDATED",
                 })
     
     except Exception as lifecycle_exc:
