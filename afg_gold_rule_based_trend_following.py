@@ -801,8 +801,10 @@ if supabase_ready():
                     "last_review_at": now_utc.isoformat(),
                     "last_review_reason": "CURRENT MARKET STRUCTURE NO LONGER CONFIRMS PUBLISHED DIRECTION",
                 })
+    
     except Exception as lifecycle_exc:
         st.session_state["lifecycle_error"] = str(lifecycle_exc)
+        st.error(f"Lifecycle diagnostic: {lifecycle_exc}")
         # Fail closed: do not publish a second signal if lifecycle state cannot be checked.
         signal["side"] = "WAIT"
         signal["reason"] = "SIGNAL BLOCKED — ACTIVE SIGNAL STATE COULD NOT BE VERIFIED"
@@ -810,7 +812,6 @@ if supabase_ready():
         signal["grade"] = "—"
         signal["risk_label"] = "NO TRADE"
         signal["checks"] = {}
-
 if recovered_snapshot:
     restore_signal_snapshot(signal, recovered_snapshot)
     try:
