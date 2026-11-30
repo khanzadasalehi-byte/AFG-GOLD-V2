@@ -346,6 +346,9 @@ api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
+# TEST BRANCH SAFETY: keep Telegram disabled here so the live main app remains the only sender.
+TEST_TELEGRAM_ENABLED = False
+
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
 supabase_service_role_key = secret_value("SUPABASE_SERVICE_ROLE_KEY")
@@ -1019,8 +1022,11 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
         st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
         st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
-    # Only one selected entry plan is sent for each immutable signal key.
-    if signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
+    # Test branch: never send Telegram. The production main app remains the sole sender.
+    if not TEST_TELEGRAM_ENABLED:
+        st.session_state["telegram_market_status"] = (False, "TEST BRANCH — Telegram sending is intentionally disabled.")
+        st.session_state["telegram_limit_status"] = (False, "TEST BRANCH — no Telegram message is sent.")
+    elif signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
         signal["valid_minutes"] = valid_minutes
         selected_type = signal.get("entry_type", "MARKET")
         selected_entry = float(signal.get("entry_price", signal["price"]))
