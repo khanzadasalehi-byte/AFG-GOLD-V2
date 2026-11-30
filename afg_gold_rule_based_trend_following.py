@@ -773,7 +773,34 @@ if refresh:
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
 st.markdown("<div class='small-muted'>ORIGINAL RULE-BASED TREND FOLLOWING · XAU/USD</div>", unsafe_allow_html=True)
 st.write("")
+session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
+session_cards = []
+for name, active in session_statuses.items():
+    if active:
+        border = "#d6a944"
+        color = "#e2b84e"
+        background = "#211b0b"
+        status = "ACTIVE NOW"
+    else:
+        border = "#30283b"
+        color = "#8d7da8"
+        background = "#100b1b"
+        status = "INACTIVE"
+
+    session_cards.append(
+        f"<div style='border:1px solid {border};background:{background};"
+        f"border-radius:12px;padding:12px 10px;text-align:center;'>"
+        f"<div style='font-weight:800;color:{color};font-size:13px'>{html.escape(name)}</div>"
+        f"<div style='font-size:10px;letter-spacing:1px;color:{color};margin-top:5px'>{status}</div>"
+        f"</div>"
+    )
+
+st.markdown(
+    "<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));"
+    "gap:8px;margin:10px 0 18px 0'>" + "".join(session_cards) + "</div>",
+    unsafe_allow_html=True,
+)
 if not api_key:
     st.info("Enter your Twelve Data API Key in the left settings panel to load live market candles and calculate a signal.")
     st.warning("The signal card below will populate only after real market data is received. No sample price or fabricated signal is used.")
