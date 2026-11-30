@@ -125,9 +125,21 @@ def market_session_statuses(now_utc):
         "Asia": asia_open and not london_open and not ny_open,
         "London": london_open and not overlap,
         "New York": ny_open and not overlap,
-        "London–New York Overlap": overlap,
-    }
+        "London–New York Overlap": overlap,}
+    
+def market_session(now_utc):
+    statuses = market_session_statuses(now_utc)
 
+    if statuses["London–New York Overlap"]:
+        return "London–New York Overlap", True
+    if statuses["London"]:
+        return "London", True
+    if statuses["New York"]:
+        return "New York", True
+    if statuses["Asia"]:
+        return "Asia", True
+
+    return "Asia", False
 def gold_market_is_open(now_utc):
     """Conservative spot-gold schedule in New York time; not a holiday feed."""
     ny = now_utc.astimezone(ZoneInfo("America/New_York"))
