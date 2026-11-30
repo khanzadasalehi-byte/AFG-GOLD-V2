@@ -309,6 +309,13 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     volatility = float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated from the returned candles.")
+    # Market-entry risk uses recent candle structure plus an ATR safety buffer.
+    # Limit zones are calculated separately from completed-candle support/resistance.
+    structure = a.iloc[-21:-1] if len(a) >= 22 else a.iloc[:-1]
+    if len(structure) < 5:
+        raise ValueError("Not enough completed candles to identify market structure.")
+    support_level = float(structure["low"].tail(20).min())
+    resistance_level = float(structure["high"].tail(20).max())
     if side == "BUY":
         swing = float(a["low"].tail(8).min())
         risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
@@ -340,7 +347,9 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "price": price, "entry_low": entry_low, "entry_high": entry_high,
         "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
         "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
-        "atr": volatility, "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
+        "atr": volatility, "support_level": support_level,
+        "resistance_level": resistance_level,
+        "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile,
@@ -509,24 +518,42 @@ def supabase_get_entry_snapshot(signal_key):
     return rows[0] if rows else None
 
 def calculate_limit_snapshot(signal, signal_key, created_at=None):
-    """Pure calculation: the zone midpoint is the reference for SL and TP."""
-    center = float(signal["ema20_entry"])
+    """Build a two-price LIMIT zone from completed-candle structure; derive SL/TP from its midpoint."""
     market = float(signal["price"])
-    half_width = max(float(signal["atr"]) * 0.10, 0.01)
+    atr_value = float(signal["atr"])
     side = signal["side"]
-    low, high = center - half_width, center + half_width
-    available = (high < market) if side == "BUY" else (low > market)
+    # A zone is a band around recent support (BUY) or resistance (SELL),
+    # with width scaled to current volatility rather than a hard-coded price.
+    half_width = max(atr_value * 0.15, abs(market) * 0.00005)
+    if side == "BUY":
+        level = float(signal.get("support_level", np.nan))
+        low, high = level - half_width, level + half_width
+        available = np.isfinite(level) and high < market - 0.05 * atr_value
+        direction = 1
+        structural_sl = low - 0.35 * atr_value
+    elif side == "SELL":
+        level = float(signal.get("resistance_level", np.nan))
+        low, high = level - half_width, level + half_width
+        available = np.isfinite(level) and low > market + 0.05 * atr_value
+        direction = -1
+        structural_sl = high + 0.35 * atr_value
+    else:
+        low = high = structural_sl = np.nan
+        available = False
+        direction = 0
     row = {"signal_key": signal_key, "limit_available": bool(available),
            "created_at": created_at or datetime.now(timezone.utc).isoformat()}
     if available:
         midpoint = (low + high) / 2.0
-        risk_distance = abs(market - float(signal["sl"]))
-        direction = 1 if side == "BUY" else -1
-        limit_sl = midpoint - direction * risk_distance
-        limit_tps = [midpoint + direction * risk_distance * rr for rr in (1.42, 2.24, 3.0)]
-        row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
-                    "stop_loss": limit_sl, "tp1": limit_tps[0],
-                    "tp2": limit_tps[1], "tp3": limit_tps[2]})
+        risk_distance = abs(midpoint - structural_sl)
+        if not np.isfinite(risk_distance) or risk_distance < 0.5 * atr_value:
+            available = False
+            row["limit_available"] = False
+        else:
+            limit_tps = [midpoint + direction * risk_distance * rr for rr in (1.0, 2.0, 3.0)]
+            row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
+                        "stop_loss": structural_sl, "tp1": limit_tps[0],
+                        "tp2": limit_tps[1], "tp3": limit_tps[2]})
     return row
 
 def create_limit_snapshot(signal, signal_key):
@@ -595,6 +622,30 @@ def supabase_update_signal(signal_key, values):
     if not rows:
         raise RuntimeError("Supabase did not update an ACTIVE signal; it may no longer be active.")
     return rows[0]
+
+
+def stop_loss_was_hit(active_row, candles):
+    """Confirm an SL touch only from candles formed after the signal was published."""
+    try:
+        direction = str(active_row.get("direction", "")).upper()
+        stop = float(active_row["stop_loss"])
+        generated = pd.Timestamp(active_row["generated_at"])
+        idx = pd.to_datetime(candles.index, utc=True, errors="coerce")
+        generated = generated.tz_localize("UTC") if generated.tzinfo is None else generated.tz_convert("UTC")
+        later = candles.loc[idx > generated].copy()
+        # The newest Twelve Data bar can still be forming; use closed bars only.
+        if len(later) <= 1:
+            return False
+        later = later.iloc[:-1]
+        if later.empty:
+            return False
+        if direction == "BUY":
+            return bool((pd.to_numeric(later["low"], errors="coerce") <= stop).any())
+        if direction == "SELL":
+            return bool((pd.to_numeric(later["high"], errors="coerce") >= stop).any())
+    except Exception:
+        return False
+    return False
 
 
 def restore_signal_snapshot(signal, snapshot):
@@ -737,7 +788,7 @@ def choose_entry_plan(signal, limit_candidate):
     distance_atr = abs(float(signal["price"]) - midpoint) / max(float(signal["atr"]), 1e-9)
     # Avoid publishing distant pullback orders; otherwise LIMIT can be selected
     # only when its complete fixed SL/TP plan is available and close to market.
-    if distance_atr <= 0.35:
+    if distance_atr <= 1.50:
         return {
             "entry_type": "LIMIT", "entry_price": midpoint,
             "zone_low": float(limit_candidate["entry_low"]),
@@ -974,10 +1025,24 @@ if supabase_ready():
             market_is_open_now = bool(signal.get("market_open", False))
             active_direction = active_row.get("direction")
             opposite_direction = "SELL" if active_direction == "BUY" else "BUY"
+            sl_hit = stop_loss_was_hit(active_row, entry_data)
+            if sl_hit:
+                supabase_update_signal(active_row["signal_key"], {
+                    "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+                    "last_review_at": now_utc.isoformat(),
+                    "last_review_reason": "STOP LOSS HIT BY A POST-PUBLICATION MARKET CANDLE",
+                })
+                # SL is a terminal event: permit a fresh decision immediately,
+                # without waiting for the normal 45-minute review window.
+                _decision_due = True
+                st.session_state["_afg_last_decision_review"] = now_utc
+                recovered_snapshot = None
             confirmed_reversal = (
                 signal.get("reversal_confirmed_for") == opposite_direction
             )
-            if not market_is_open_now:
+            if sl_hit:
+                pass  # The stopped-out signal is closed; evaluate a fresh setup below.
+            elif not market_is_open_now:
                 # Preserve active snapshot unchanged during a market closure.
                 recovered_snapshot = active_row
             elif not confirmed_reversal or not _decision_due:
@@ -1119,7 +1184,7 @@ accent = "#22d879" if is_buy else "#ff596d" if side == "SELL" else "#d6a944"
 bg = "#041b0d" if is_buy else "#250911" if side == "SELL" else "#211b0b"
 symbol = "🟢" if is_buy else "🔴" if side == "SELL" else "🟡"
 rr_display = signal["rr"] if side != "WAIT" else "—"
-local_generated = generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%I:%M %p")
+local_generated = generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
 
 # ----------------------- main signal card -------------------
 
@@ -1152,8 +1217,8 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
-    <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{fmt(signal['price'])}</div>
-    <div class="small-muted" style="margin-top:5px">{'Fixed pullback zone midpoint' if signal.get('entry_type') == 'LIMIT' else f"Latest {signal['entry_label']} candle close"}</div>
+    <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{(fmt(signal['entry_low']) + ' — ' + fmt(signal['entry_high'])) if signal.get('entry_type') == 'LIMIT' else fmt(signal['price'])}</div>
+    <div class="small-muted" style="margin-top:5px">{'LIMIT ENTRY ZONE · midpoint ' + fmt(signal['price']) if signal.get('entry_type') == 'LIMIT' else f"Latest {signal['entry_label']} candle close"}</div>
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
@@ -1349,7 +1414,19 @@ if btc_signal is not None:
             if _btc_active_row:
                 _btc_opposite = "SELL" if _btc_active_row.get("direction") == "BUY" else "BUY"
                 _btc_reversal = btc_signal.get("reversal_confirmed_for") == _btc_opposite
-                if not btc_signal.get("market_open", True):
+                _btc_sl_hit = stop_loss_was_hit(_btc_active_row, _btc_entry_data)
+                if _btc_sl_hit:
+                    supabase_update_signal(_btc_active_row["signal_key"], {
+                        "status": "INVALIDATED", "closed_at": _btc_now.isoformat(),
+                        "last_review_at": _btc_now.isoformat(),
+                        "last_review_reason": "STOP LOSS HIT BY A POST-PUBLICATION MARKET CANDLE",
+                    })
+                    _btc_decision_due = True
+                    st.session_state["_afg_btc_last_decision_review"] = _btc_now
+                    _btc_recovered = None
+                if _btc_sl_hit:
+                    pass  # Stop-out permits a new BTC signal decision immediately.
+                elif not btc_signal.get("market_open", True):
                     _btc_recovered = _btc_active_row
                 elif not _btc_reversal or not _btc_decision_due:
                     _btc_recovered = _btc_active_row
@@ -1441,6 +1518,7 @@ if btc_signal is not None:
     _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
     _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
     _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
+    _btc_generated_local = _btc_generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
     _btc_side = btc_signal["side"]
     _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
     _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
@@ -1454,9 +1532,10 @@ if btc_signal is not None:
             <div style="color:#bba7d7;font-family:monospace">BTC/USD · {html.escape(btc_signal['session'])}</div>
             <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
             </div>
-            <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {fmt(btc_signal['price'])}<br>
+            <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
             <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
             TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
+            GENERATED (KABUL): {_btc_generated_local}<br>
             VALID: {_btc_remaining//60:02d}:{_btc_remaining%60:02d}</div>
             </div>""",
             unsafe_allow_html=True,
