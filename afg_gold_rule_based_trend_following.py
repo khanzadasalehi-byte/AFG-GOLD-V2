@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 import html
 import json
 import hashlib
+import time
 
 # ============================================================
 # AFG GOLD | RULE-BASED TREND FOLLOWING
@@ -84,7 +85,7 @@ def add_indicators(df):
 
 # ----------------------- market data ------------------------
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=840, show_spinner=False)
 def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     url = "https://api.twelvedata.com/time_series"
     params = {
@@ -95,7 +96,25 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
         "format": "JSON",
         "timezone": "UTC",
     }
-    response = requests.get(url, params=params, timeout=25)
+    # Retry temporary Twelve Data throttling instead of immediately failing.
+    # Cached results are kept for 14 minutes to prevent repeated API credits
+    # when Streamlit reruns after widget changes or scheduled market checks.
+    response = None
+    for attempt in range(3):
+        response = requests.get(url, params=params, timeout=25)
+        if response.status_code != 429:
+            break
+        retry_after = response.headers.get("Retry-After")
+        try:
+            wait_seconds = float(retry_after) if retry_after else (20 * (attempt + 1))
+        except (TypeError, ValueError):
+            wait_seconds = 20 * (attempt + 1)
+        if attempt < 2:
+            time.sleep(min(max(wait_seconds, 5), 60))
+    if response is None:
+        raise RuntimeError("Twelve Data did not return a response")
+    if response.status_code == 429:
+        raise RuntimeError("Twelve Data rate limit (429). Cached data will be reused; please wait before retrying.")
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
@@ -820,9 +839,9 @@ valid_minutes = {"Scalping": 30, "Intraday": 60, "Swing": 240}[profile]
 st.sidebar.caption(f"Profile validity: {valid_minutes} minutes")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
 st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
-refresh = st.sidebar.button("↻ REFRESH MARKET DATA", use_container_width=True)
+refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
 if refresh:
-    st.cache_data.clear()
+    # Rerun the UI without forcing six immediate API requests.
     st.rerun()
 
 # Two separate clocks:
@@ -836,11 +855,12 @@ if hasattr(st, "fragment"):
         if last_check is None or (now - last_check).total_seconds() >= 15 * 60:
             st.session_state["_afg_last_market_check"] = now
             st.session_state["_afg_market_check_label"] = now.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %H:%M:%S")
-            st.cache_data.clear()
+            # Candle cache expires after 14 minutes; do not clear it here,
+            # otherwise each scheduled check forces six simultaneous API calls.
             st.rerun()
     _afg_scheduled_market_check()
 else:
-    st.sidebar.caption("Automatic 15-minute market checks need Streamlit fragment scheduling. Manual refresh remains available.")
+    st.sidebar.caption("Automatic 15-minute market checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
 st.sidebar.caption("Market check: every 15 minutes · Signal decision: every 45 minutes")
 _last_check_label = st.session_state.get("_afg_market_check_label")
@@ -896,13 +916,39 @@ try:
         entry_data = get_candles(api_key, entry_tf, 500)
         trend_data = get_candles(api_key, trend_tf, 300)
         confirm_data = get_candles(api_key, confirm_tf, 300)
+        # Keep the most recent successful real candles in this browser session.
+        # If Twelve Data throttles a later rerun, the app can still render the
+        # last verified market analysis and recover its immutable Supabase signal.
+        st.session_state["_afg_last_good_candles"] = {
+            "profile": profile,
+            "entry": entry_data,
+            "trend": trend_data,
+            "confirm": confirm_data,
+            "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
+        }
         signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
                               use_session, entry_label, trend_label, confirm_label, profile)
         m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
 except Exception as exc:
-    st.error(f"Market data error: {html.escape(str(exc))}")
-    st.caption("Check the API key, Twelve Data plan/credits, internet connection, and XAU/USD symbol access.")
-    st.stop()
+    last_good = st.session_state.get("_afg_last_good_candles")
+    if last_good and last_good.get("profile") == profile:
+        entry_data = last_good["entry"]
+        trend_data = last_good["trend"]
+        confirm_data = last_good["confirm"]
+        _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
+        m15 = entry_data
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
+        signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
+        st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
+        st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
+        st.session_state["_afg_data_is_fallback"] = True
+    else:
+        st.error(f"Market data error: {html.escape(str(exc))}")
+        st.caption("No previously verified candles are available in this session. Wait for Twelve Data limits to reset; no fabricated signal will be shown.")
+        st.stop()
+else:
+    st.session_state["_afg_data_is_fallback"] = False
 
 # The first run may make the initial decision. Later publication/lifecycle decisions
 # are rate-limited to one per 45 minutes, independently of 15-minute market checks.
@@ -999,7 +1045,8 @@ if st.session_state.get("signal_signature") != signature:
     st.session_state["signal_signature"] = signature
     st.session_state["signal_outcome"] = None
     persisted = None
-    if signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
+    if (signal["side"] in ("BUY", "SELL") and signal.get("market_open", False)
+            and not st.session_state.get("_afg_data_is_fallback", False)):
         try:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
