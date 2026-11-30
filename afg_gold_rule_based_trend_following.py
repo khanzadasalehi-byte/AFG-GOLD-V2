@@ -283,7 +283,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         side = "WAIT"
     if not market_open:
         side = "WAIT"
-    if score <= min_score or not checks:
+    if score < min_score or not checks:
         side = "WAIT"
 
     price = float(x.close)
