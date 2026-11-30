@@ -568,6 +568,8 @@ def supabase_update_signal(signal_key, values):
 def restore_signal_snapshot(signal, snapshot):
     """Display persisted prices/metadata; never recalculate an existing snapshot."""
     signal["side"] = snapshot["direction"]
+    signal["entry_type"] = snapshot.get("entry_type", "MARKET")
+    signal["entry_price"] = float(snapshot["entry_price"])
     signal["price"] = float(snapshot["entry_price"])
     signal["entry_low"] = float(snapshot["zone_low"]) if snapshot.get("zone_low") is not None else np.nan
     signal["entry_high"] = float(snapshot["zone_high"]) if snapshot.get("zone_high") is not None else np.nan
@@ -691,40 +693,66 @@ def telegram_outbox_send(signal_key, message):
             pass
         return False, f"UNKNOWN: {exc}"
 
+def choose_entry_plan(signal, limit_candidate):
+    """Choose exactly one published entry; LIMIT needs a valid, nearby pullback."""
+    if not limit_candidate or not limit_candidate.get("limit_available"):
+        return {
+            "entry_type": "MARKET", "entry_price": float(signal["price"]),
+            "zone_low": float(signal["entry_low"]), "zone_high": float(signal["entry_high"]),
+            "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]],
+        }
+    midpoint = float(limit_candidate["entry_mid"])
+    distance_atr = abs(float(signal["price"]) - midpoint) / max(float(signal["atr"]), 1e-9)
+    # Avoid publishing distant pullback orders; otherwise LIMIT can be selected
+    # only when its complete fixed SL/TP plan is available and close to market.
+    if distance_atr <= 0.35:
+        return {
+            "entry_type": "LIMIT", "entry_price": midpoint,
+            "zone_low": float(limit_candidate["entry_low"]),
+            "zone_high": float(limit_candidate["entry_high"]),
+            "stop_loss": float(limit_candidate["stop_loss"]),
+            "tps": [float(limit_candidate["tp1"]), float(limit_candidate["tp2"]), float(limit_candidate["tp3"])],
+        }
+    return {
+        "entry_type": "MARKET", "entry_price": float(signal["price"]),
+        "zone_low": float(signal["entry_low"]), "zone_high": float(signal["entry_high"]),
+        "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]],
+    }
+
+
 def persist_market_snapshot(signal, profile, valid_minutes):
-    """Persist Market + Limit snapshots atomically; existing snapshots are immutable."""
+    """Persist one selected entry plus the legacy companion row for DB compatibility."""
     if not supabase_ready() or signal["side"] not in ("BUY", "SELL"):
         return None
     key = make_signal_key(profile, signal["side"], signal["candle_time"])
     now = datetime.now(timezone.utc)
+    entry_plan = calculate_limit_snapshot(signal, key, created_at=now.isoformat())
+    selected = choose_entry_plan(signal, entry_plan)
     snapshot = {
-        "signal_key": key,
-        "asset": "XAU/USD",
-        "profile": profile,
-        "direction": signal["side"],
-        "entry_type": "MARKET",
-        "entry_price": float(signal["price"]),
-        "zone_low": float(signal["entry_low"]),
-        "zone_high": float(signal["entry_high"]),
-        "stop_loss": float(signal["sl"]),
-        "tp1": float(signal["tps"][0]),
-        "tp2": float(signal["tps"][1]),
-        "tp3": float(signal["tps"][2]),
-        "score": float(signal["score"]),
-        "grade": str(signal["grade"]),
-        "risk_level": str(signal["risk_label"]),
-        "session": str(signal["session"]),
+        "signal_key": key, "asset": "XAU/USD", "profile": profile,
+        "direction": signal["side"], "entry_type": selected["entry_type"],
+        "entry_price": selected["entry_price"],
+        "zone_low": selected["zone_low"], "zone_high": selected["zone_high"],
+        "stop_loss": selected["stop_loss"],
+        "tp1": selected["tps"][0], "tp2": selected["tps"][1], "tp3": selected["tps"][2],
+        "score": float(signal["score"]), "grade": str(signal["grade"]),
+        "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now.isoformat(),
         "expires_at": (now + timedelta(minutes=valid_minutes)).isoformat(),
-        "status": "ACTIVE",
-        "extension_count": 0,
+        "status": "ACTIVE", "extension_count": 0,
     }
-    # Calculate once from this publication candidate. The database function
-    # inserts both rows together, or returns the already-persisted pair.
-    entry_plan = calculate_limit_snapshot(signal, key, created_at=now.isoformat())
+    # The existing Supabase RPC still requires its companion payload. It is
+    # retained privately for backward compatibility, not offered as a second entry.
     saved, entry_row = supabase_publish_signal_atomic(snapshot, entry_plan)
     signal["limit_snapshot"] = entry_row
+    signal["entry_type"] = saved.get("entry_type", selected["entry_type"])
+    signal["entry_price"] = float(saved["entry_price"])
+    signal["entry_low"] = float(saved["zone_low"]) if saved.get("zone_low") is not None else np.nan
+    signal["entry_high"] = float(saved["zone_high"]) if saved.get("zone_high") is not None else np.nan
+    signal["price"] = signal["entry_price"]
+    signal["sl"] = float(saved["stop_loss"])
+    signal["tps"] = [float(saved["tp1"]), float(saved["tp2"]), float(saved["tp3"])]
     return saved
 
 
@@ -780,6 +808,23 @@ refresh = st.sidebar.button("↻ REFRESH MARKET DATA", use_container_width=True)
 if refresh:
     st.cache_data.clear()
     st.rerun()
+
+# Re-run the complete market analysis every 45 minutes while this dashboard is open.
+# Existing ACTIVE snapshots remain immutable; this only refreshes candles and reviews conditions.
+if hasattr(st, "fragment"):
+    @st.fragment(run_every="45m")
+    def _afg_scheduled_market_review():
+        now = datetime.now(timezone.utc)
+        last_review = st.session_state.get("_afg_last_scheduled_review")
+        if last_review is None:
+            st.session_state["_afg_last_scheduled_review"] = now
+        elif (now - last_review).total_seconds() >= 45 * 60:
+            st.session_state["_afg_last_scheduled_review"] = now
+            st.cache_data.clear()
+            st.rerun()
+    _afg_scheduled_market_review()
+else:
+    st.sidebar.caption("Automatic 45-minute refresh requires a Streamlit version with fragment scheduling; use REFRESH MARKET DATA meanwhile.")
 
 # ----------------------- header -----------------------------
 
@@ -948,28 +993,24 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
         st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
         st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
-    # Only open-market signals are eligible for Telegram.
+    # Only one selected entry plan is sent for each immutable signal key.
     if signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
         signal["valid_minutes"] = valid_minutes
-        market_entry = signal["price"]
-        market_sl = signal["sl"]
-        market_tps = signal["tps"]
-        # One signal_key maps to one notification row in telegram_notifications.
-        limit_row = signal.get("limit_snapshot") or {}
-        has_limit = bool(limit_row.get("limit_available"))
-        if has_limit:
-            limit_block = (f"\nLIMIT ENTRY ZONE: {fmt(float(limit_row['entry_low']))} — {fmt(float(limit_row['entry_high']))}"
-                           f"\nLimit reference (zone midpoint): {fmt(float(limit_row['entry_mid']))}"
-                           f"\nLimit SL: {fmt(float(limit_row['stop_loss']))} | TP1/2/3: "
-                           f"{fmt(float(limit_row['tp1']))} / {fmt(float(limit_row['tp2']))} / {fmt(float(limit_row['tp3']))}")
+        selected_type = signal.get("entry_type", "MARKET")
+        selected_entry = float(signal.get("entry_price", signal["price"]))
+        selected_sl = float(signal["sl"])
+        selected_tps = signal["tps"]
+        if selected_type == "LIMIT":
+            entry_note = (f"LIMIT ZONE: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}\n"
+                          "Wait for price to enter this zone; no market order is implied.")
         else:
-            limit_block = "\nLIMIT ENTRY: NOT AVAILABLE — no valid pullback zone at publication."
-        market_msg = telegram_signal_message(signal, "MARKET", market_entry, market_sl, market_tps,
-            f"Market entry near latest {signal['entry_label']} candle close.{limit_block}")
+            entry_note = f"Market entry near latest {signal['entry_label']} candle close."
+        message = telegram_signal_message(signal, selected_type, selected_entry,
+                                           selected_sl, selected_tps, entry_note)
         signal_key = st.session_state.get("active_signal_key")
-        ok, message = telegram_outbox_send(signal_key, market_msg) if signal_key else (False, "Missing persisted signal key.")
-        st.session_state["telegram_market_status"] = (ok, message)
-        st.session_state["telegram_limit_status"] = (ok, "Included in the single signal notification." if ok else message)
+        ok, message_result = telegram_outbox_send(signal_key, message) if signal_key else (False, "Missing persisted signal key.")
+        st.session_state["telegram_market_status"] = (ok, message_result)
+        st.session_state["telegram_limit_status"] = (False, "Only one entry type is published; no second alert.")
     else:
         st.session_state["telegram_market_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
         st.session_state["telegram_limit_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
@@ -1018,9 +1059,9 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">EXPIRES IN {valid_minutes} MIN</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
-    <div class="small-muted">MARKET ENTRY PRICE</div>
+    <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
     <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{fmt(signal['price'])}</div>
-    <div class="small-muted" style="margin-top:5px">Latest {signal['entry_label']} candle close</div>
+    <div class="small-muted" style="margin-top:5px">{'Fixed pullback zone midpoint' if signal.get('entry_type') == 'LIMIT' else f"Latest {signal['entry_label']} candle close"}</div>
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
@@ -1059,22 +1100,16 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# Display both entry approaches. Limit is a conditional pullback idea, not an order execution.
+# Show only the entry type stored in the immutable signal snapshot.
 if side in ("BUY", "SELL"):
-    fixed_limit = signal.get("limit_snapshot") or {}
-    st.markdown("### ENTRY TYPES")
-    e1, e2 = st.columns(2)
-    with e1:
-        st.metric("MARKET ENTRY", fmt(signal["price"]))
+    selected_type = signal.get("entry_type", "MARKET")
+    st.markdown("### SELECTED ENTRY")
+    st.metric(f"{selected_type} ENTRY", fmt(signal.get("entry_price", signal["price"])))
+    if selected_type == "LIMIT":
+        st.caption(f"Fixed entry zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone")
+    else:
         st.caption(f"Entry near the latest {signal['entry_label']} candle close")
-    with e2:
-        if fixed_limit.get("limit_available"):
-            st.metric("LIMIT ENTRY ZONE", f"{fmt(float(fixed_limit['entry_low']))} — {fmt(float(fixed_limit['entry_high']))}")
-            st.caption(f"Fixed midpoint reference: {fmt(float(fixed_limit['entry_mid']))} · SL {fmt(float(fixed_limit['stop_loss']))} · TP1/2/3 {fmt(float(fixed_limit['tp1']))}/{fmt(float(fixed_limit['tp2']))}/{fmt(float(fixed_limit['tp3']))}")
-        else:
-            st.metric("LIMIT ENTRY ZONE", "NOT AVAILABLE")
-            st.caption("No valid pullback zone was available at publication")
-        st.caption("Pullback limit idea only; no broker order is placed")
+    st.caption("One entry plan only · No broker order is placed automatically")
 
 if supabase_ready():
     st.sidebar.success("Supabase credentials loaded")
@@ -1086,10 +1121,9 @@ if not signal.get("market_open", False):
     st.warning("GOLD MARKET CLOSED — new BUY/SELL signals and Telegram alerts are blocked. " + signal.get("market_state", ""))
 
 with st.expander("Telegram notification status"):
-    for key, title in (("telegram_market_status", "Market alert"), ("telegram_limit_status", "Limit alert")):
-        result = st.session_state.get(key)
-        if result:
-            st.write(f"{title}: {'SENT' if result[0] else 'NOT SENT'} — {result[1]}")
+    result = st.session_state.get("telegram_market_status")
+    if result:
+        st.write(f"Single signal alert: {'SENT' if result[0] else 'NOT SENT'} — {result[1]}")
     if not telegram_token or not telegram_chat_id:
         st.warning("Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets.")
 
