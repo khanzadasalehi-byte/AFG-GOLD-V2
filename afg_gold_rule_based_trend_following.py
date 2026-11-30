@@ -385,12 +385,14 @@ def supabase_headers(prefer=None):
 
 
 def supabase_service_headers(prefer=None):
-    # Server-side requests use the sb_secret_* key in the apikey header only.
-    # New Supabase secret keys are not JWTs and must not be sent as Bearer tokens.
+    # Support both current sb_secret_* keys and legacy service_role JWT keys.
+    # sb_secret_* is sent only as apikey; legacy JWT keys also require Bearer auth.
     headers = {
         "apikey": supabase_service_role_key,
         "Content-Type": "application/json",
     }
+    if supabase_service_role_key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {supabase_service_role_key}"
     if prefer:
         headers["Prefer"] = prefer
     return headers
