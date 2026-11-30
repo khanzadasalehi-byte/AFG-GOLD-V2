@@ -392,31 +392,37 @@ def supabase_get_signal(signal_key):
     rows = response.json()
     return rows[0] if rows else None
 
-
 def supabase_load_latest_active_signal(profile):
-    """Load the newest persisted ACTIVE snapshot for the selected profile."""
+    """Load the newest persisted ACTIVE snapshot through a restricted RPC."""
     if not supabase_ready():
         raise RuntimeError("Supabase is required to recover active signal snapshots.")
-    response = requests.get(
-        f"{supabase_url}/rest/v1/signals",
-        params={
-            "profile": f"eq.{profile}", "status": "eq.ACTIVE",
-            "select": "*", "order": "generated_at.desc", "limit": "1",
-        },
-        headers=supabase_headers(), timeout=15,
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/get_latest_active_signal",
+        json={"p_profile": profile},
+        headers=supabase_service_headers(),
+        timeout=15,
     )
     response.raise_for_status()
     rows = response.json()
     return rows[0] if rows else None
 
 
+
 def supabase_get_entry_snapshot(signal_key):
+    """Read immutable Limit snapshot through a restricted RPC."""
     if not supabase_ready() or not signal_key:
         return None
-    response = requests.get(
-        f"{supabase_url}/rest/v1/signal_entry_snapshots",
-        params={"signal_key": f"eq.{signal_key}", "select": "*", "limit": "1"},
-        headers=supabase_headers(), timeout=15,
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/get_signal_entry_snapshot",
+        json={"p_signal_key": signal_key},
+        headers=supabase_service_headers(),
+        timeout=15,
     )
     response.raise_for_status()
     rows = response.json()
@@ -475,14 +481,40 @@ def apply_entry_snapshot(signal, row):
     return signal
 
 def supabase_update_signal(signal_key, values):
+    """Update lifecycle fields through the restricted lifecycle RPC."""
     if not supabase_ready():
         raise RuntimeError("Supabase is required to update signal lifecycle state.")
-    response = requests.patch(
-        f"{supabase_url}/rest/v1/signals",
-        params={"signal_key": f"eq.{signal_key}"}, json=values,
-        headers=supabase_headers("return=minimal"), timeout=15,
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is missing from Secrets.")
+
+    allowed = {
+        "status", "expires_at", "extension_count",
+        "last_review_at", "last_review_reason", "closed_at",
+    }
+    if not isinstance(values, dict) or not values or not set(values).issubset(allowed):
+        raise ValueError("Unsupported signal lifecycle update.")
+
+    payload = {
+        "p_signal_key": signal_key,
+        "p_status": values.get("status"),
+        "p_expires_at": values.get("expires_at"),
+        "p_extension_count": values.get("extension_count"),
+        "p_last_review_at": values.get("last_review_at"),
+        "p_last_review_reason": values.get("last_review_reason"),
+        "p_closed_at": values.get("closed_at"),
+    }
+
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/update_signal_lifecycle",
+        json=payload,
+        headers=supabase_service_headers(),
+        timeout=15,
     )
     response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        raise RuntimeError("Supabase did not update an ACTIVE signal; it may no longer be active.")
+    return rows[0]
 
 
 def restore_signal_snapshot(signal, snapshot):
