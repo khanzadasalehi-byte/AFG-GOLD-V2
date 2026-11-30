@@ -811,22 +811,27 @@ if refresh:
     st.cache_data.clear()
     st.rerun()
 
-# Re-run the complete market analysis every 45 minutes while this dashboard is open.
-# Existing ACTIVE snapshots remain immutable; this only refreshes candles and reviews conditions.
+# Two separate clocks:
+# - Market conditions are rechecked every 15 minutes while the dashboard is open.
+# - Signal publication / lifecycle decisions are allowed only every 45 minutes.
 if hasattr(st, "fragment"):
-    @st.fragment(run_every="45m")
-    def _afg_scheduled_market_review():
+    @st.fragment(run_every="15m")
+    def _afg_scheduled_market_check():
         now = datetime.now(timezone.utc)
-        last_review = st.session_state.get("_afg_last_scheduled_review")
-        if last_review is None:
-            st.session_state["_afg_last_scheduled_review"] = now
-        elif (now - last_review).total_seconds() >= 45 * 60:
-            st.session_state["_afg_last_scheduled_review"] = now
+        last_check = st.session_state.get("_afg_last_market_check")
+        if last_check is None or (now - last_check).total_seconds() >= 15 * 60:
+            st.session_state["_afg_last_market_check"] = now
+            st.session_state["_afg_market_check_label"] = now.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %H:%M:%S")
             st.cache_data.clear()
             st.rerun()
-    _afg_scheduled_market_review()
+    _afg_scheduled_market_check()
 else:
-    st.sidebar.caption("Automatic 45-minute refresh requires a Streamlit version with fragment scheduling; use REFRESH MARKET DATA meanwhile.")
+    st.sidebar.caption("Automatic 15-minute market checks need Streamlit fragment scheduling. Manual refresh remains available.")
+
+st.sidebar.caption("Market check: every 15 minutes · Signal decision: every 45 minutes")
+_last_check_label = st.session_state.get("_afg_market_check_label")
+if _last_check_label:
+    st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
 
 # ----------------------- header -----------------------------
 
@@ -885,6 +890,17 @@ except Exception as exc:
     st.caption("Check the API key, Twelve Data plan/credits, internet connection, and XAU/USD symbol access.")
     st.stop()
 
+# The first run may make the initial decision. Later publication/lifecycle decisions
+# are rate-limited to one per 45 minutes, independently of 15-minute market checks.
+_now_for_decision = datetime.now(timezone.utc)
+_last_decision = st.session_state.get("_afg_last_decision_review")
+_decision_due = (
+    _last_decision is None
+    or (_now_for_decision - _last_decision).total_seconds() >= 45 * 60
+)
+if _decision_due:
+    st.session_state["_afg_last_decision_review"] = _now_for_decision
+
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
 recovered_snapshot = None
@@ -902,14 +918,14 @@ if supabase_ready():
             if not market_is_open_now:
                 # Preserve active snapshot unchanged during a market closure.
                 recovered_snapshot = active_row
-            elif not confirmed_reversal:
+            elif not confirmed_reversal or not _decision_due:
                 # Persisted ACTIVE signal locks its direction through ordinary
                 # score fluctuations and short-lived opposite signals.
                 recovered_snapshot = active_row
                 expiry = pd.Timestamp(active_row["expires_at"]).to_pydatetime()
                 if expiry.tzinfo is None:
                     expiry = expiry.replace(tzinfo=timezone.utc)
-                if expiry <= now_utc:
+                if expiry <= now_utc and _decision_due:
                     new_expiry = now_utc + timedelta(minutes=valid_minutes)
                     count = int(active_row.get("extension_count") or 0) + 1
                     supabase_update_signal(active_row["signal_key"], {
@@ -938,6 +954,14 @@ if supabase_ready():
         signal["grade"] = "—"
         signal["risk_label"] = "NO TRADE"
         signal["checks"] = {}
+if not recovered_snapshot and not _decision_due and signal["side"] in ("BUY", "SELL"):
+    signal["side"] = "WAIT"
+    signal["reason"] = "MARKET CHECK ONLY — NEXT SIGNAL DECISION IS ON THE 45-MINUTE REVIEW"
+    signal["score"] = 0
+    signal["grade"] = "—"
+    signal["risk_label"] = "NO TRADE"
+    signal["checks"] = {}
+
 if recovered_snapshot:
     restore_signal_snapshot(signal, recovered_snapshot)
     try:
