@@ -351,9 +351,10 @@ supabase_key = secret_value("SUPABASE_KEY")
 supabase_service_role_key = secret_value("SUPABASE_SERVICE_ROLE_KEY")
 
 def supabase_headers(prefer=None):
+    # Supabase sb_publishable_* keys are opaque API keys, not JWTs.
+    # Send them in the apikey header only; do not use them as Bearer tokens.
     headers = {
         "apikey": supabase_key,
-        "Authorization": f"Bearer {supabase_key}",
         "Content-Type": "application/json",
     }
     if prefer:
@@ -362,9 +363,10 @@ def supabase_headers(prefer=None):
 
 
 def supabase_service_headers(prefer=None):
+    # Server-side requests use the sb_secret_* key in the apikey header only.
+    # New Supabase secret keys are not JWTs and must not be sent as Bearer tokens.
     headers = {
         "apikey": supabase_service_role_key,
-        "Authorization": f"Bearer {supabase_service_role_key}",
         "Content-Type": "application/json",
     }
     if prefer:
@@ -648,7 +650,7 @@ def supabase_update_outbox(signal_key, values):
     response = requests.patch(
         f"{supabase_url}/rest/v1/telegram_notifications",
         params={"signal_key": f"eq.{signal_key}"}, json=values,
-        headers=supabase_headers("return=minimal"), timeout=15,
+        headers=supabase_service_headers("return=minimal"), timeout=15,
     )
     response.raise_for_status()
 
@@ -663,7 +665,7 @@ def telegram_outbox_send(signal_key, message):
         ins = requests.post(
             base, json={"signal_key": signal_key, "status": "PENDING",
                         "created_at": now, "updated_at": now},
-            headers=supabase_headers("return=representation"), timeout=15,
+            headers=supabase_service_headers("return=representation"), timeout=15,
         )
         if ins.status_code == 409:
             return False, "Notification already exists; duplicate send prevented."
