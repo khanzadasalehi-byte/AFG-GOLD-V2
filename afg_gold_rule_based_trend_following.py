@@ -1450,7 +1450,24 @@ if st.session_state.get("signal_signature") != signature:
             entry_note = (f"LIMIT ZONE: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}\n"
                           "Wait for price to enter this zone; no market order is implied.")
         else:
-            entry_note = f"Live MARKET quote from Twelve Data: {fmt(selected_entry)}. Quote received at {signal.get('live_quote_time', datetime.now(timezone.utc)).astimezone(ZoneInfo('Asia/Kabul')).strftime('%Y-%m-%d %H:%M:%S')} Kabul time."
+            # Normalize quote time: Twelve Data / Supabase may provide a string,
+            # pandas Timestamp, naive datetime, or timezone-aware datetime.
+            _quote_time = signal.get("live_quote_time")
+            try:
+                _quote_time = (
+                    pd.Timestamp(_quote_time).to_pydatetime()
+                    if _quote_time is not None
+                    else datetime.now(timezone.utc)
+                )
+                if _quote_time.tzinfo is None:
+                    _quote_time = _quote_time.replace(tzinfo=timezone.utc)
+            except Exception:
+                _quote_time = datetime.now(timezone.utc)
+            _quote_time_kabul = _quote_time.astimezone(ZoneInfo("Asia/Kabul"))
+            entry_note = (
+                f"Live MARKET quote from Twelve Data: {fmt(selected_entry)}. "
+                f"Quote received at {_quote_time_kabul.strftime('%Y-%m-%d %H:%M:%S')} Kabul time."
+            )
         message = telegram_signal_message(signal, selected_type, selected_entry,
                                            selected_sl, selected_tps, entry_note)
         signal_key = st.session_state.get("active_signal_key")
