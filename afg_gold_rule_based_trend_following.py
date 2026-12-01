@@ -143,6 +143,40 @@ def get_live_quote(api_key, symbol="XAU/USD"):
         raise ValueError("Twelve Data returned an invalid live quote.")
     return value, datetime.now(timezone.utc)
 
+def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
+    """Build three progressive targets using risk, ATR and nearby confirmed structure."""
+    risk = abs(float(entry) - float(stop))
+    atr_value = max(float(atr_value), 1e-9)
+    if not np.isfinite(risk) or risk <= 0:
+        raise ValueError("Cannot calculate targets without a valid stop distance.")
+    # Minimum progressions; structure may provide a nearer realistic level,
+    # but never below these risk/volatility floors.
+    floors = [max(1.0 * risk, 0.8 * atr_value),
+              max(1.8 * risk, 1.6 * atr_value),
+              max(2.7 * risk, 2.5 * atr_value)]
+    caps = [max(1.8 * risk, 1.5 * atr_value),
+            max(2.8 * risk, 2.5 * atr_value),
+            max(4.0 * risk, 3.8 * atr_value)]
+    levels = []
+    for value in structural_levels or ():
+        try:
+            value = float(value)
+            distance = (value - float(entry)) * int(direction)
+            if np.isfinite(value) and distance > 0:
+                levels.append(distance)
+        except (TypeError, ValueError):
+            continue
+    levels.sort()
+    distances = []
+    for i, floor in enumerate(floors):
+        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
+        cap = max(caps[i], floor)
+        structural = next((d for d in levels if floor <= d <= cap), None)
+        distance = structural if structural is not None else floor
+        distances.append(distance)
+    return [float(entry) + int(direction) * d for d in distances]
+
+
 def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     """Rebase MARKET risk levels and the LIMIT reachability check on the live quote."""
     price = float(quote)
@@ -159,7 +193,10 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
         risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
     signal["price"] = price
     signal["sl"] = price - direction * risk
-    signal["tps"] = [price + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
+    signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
+                                      signal.get("target_levels", ()))
+    risk_distance = abs(price - float(signal["sl"]))
+    signal["rr"] = f"1:{abs(float(signal['tps'][1]) - price) / risk_distance:.2f}"
     signal["entry_low"] = price - 0.12 * volatility
     signal["entry_high"] = price + 0.12 * volatility
     signal["live_quote_time"] = quote_time
@@ -403,8 +440,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         sl = risk = entry_low = entry_high = np.nan
         direction = 0
     if side != "WAIT":
-        tps = [price + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
-        rr_text, invalidation = f"1:{2.24:.2f}", sl
+        tps = adaptive_targets(price, sl, direction, volatility,
+                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)])
+        rr_text = f"1:{abs(float(tps[1]) - price) / risk:.2f}"
+        invalidation = sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
         reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
@@ -420,6 +459,8 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
         "atr": volatility, "support_level": support_level,
         "resistance_level": resistance_level,
+        "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
+                                    if np.isfinite(v))),
         "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
@@ -622,7 +663,8 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
             available = False
             row["limit_available"] = False
         else:
-            limit_tps = [midpoint + direction * risk_distance * rr for rr in (1.0, 2.0, 3.0)]
+            limit_tps = adaptive_targets(midpoint, structural_sl, direction, atr_value,
+                                         signal.get("target_levels", ()))
             row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
                         "stop_loss": structural_sl, "tp1": limit_tps[0],
                         "tp2": limit_tps[1], "tp3": limit_tps[2]})
