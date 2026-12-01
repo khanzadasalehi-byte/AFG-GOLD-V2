@@ -175,8 +175,14 @@ def gold_market_is_open(now_utc):
     return True, "MARKET OPEN"
 
 
-def make_signal_key(profile, side, candle_time, asset="XAU/USD"):
-    raw = f"{asset}|{profile}|{side}|{pd.Timestamp(candle_time).isoformat()}"
+def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_time=None):
+    """Build a unique key while parsing candle_time as one valid timestamp."""
+    candle_stamp = pd.Timestamp(candle_time).isoformat()
+    publication_stamp = (
+        pd.Timestamp(publication_time).isoformat()
+        if publication_time is not None else ""
+    )
+    raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
@@ -829,8 +835,10 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
     if not supabase_ready() or signal["side"] not in ("BUY", "SELL"):
         return None
     now = datetime.now(timezone.utc)
-    publication_candle_key = f"{pd.Timestamp(signal['candle_time']).isoformat()}|{now.isoformat()}"
-    key = make_signal_key(profile, signal["side"], publication_candle_key, asset)
+    key = make_signal_key(
+        profile, signal["side"], signal["candle_time"],
+        asset=asset, publication_time=now.isoformat()
+    )
     entry_plan = calculate_limit_snapshot(signal, key, created_at=now.isoformat())
     selected = choose_entry_plan(signal, entry_plan)
     snapshot = {
