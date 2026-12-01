@@ -379,12 +379,12 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
 
-    # Direction reversal is deliberately stricter than an ordinary signal score.
-    # Exclude the newest candle (which may still be forming) and require:
-    # two consecutive closed entry-timeframe candles beyond EMA50, a break
-    # of the recent 8-candle structure, and bearish/bullish alignment on
-    # BOTH higher timeframes.
+    # A reversal setup is allowed alongside trend-following setups, but it
+    # must pass a separate strict confirmation on CLOSED candles. This lets
+    # the system catch an early structural turn without accepting a lone wick.
     reversal_confirmed_for = None
+    reversal_score = 0
+    reversal_checks = {}
     if min(len(a), len(b), len(c)) >= 12:
         closed_entry = a.iloc[:-1]
         closed_trend = b.iloc[:-1]
@@ -393,28 +393,50 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             e1, e2 = closed_entry.iloc[-1], closed_entry.iloc[-2]
             t1, c1 = closed_trend.iloc[-1], closed_confirm.iloc[-1]
             structure = closed_entry.iloc[-10:-2]
-
-            bearish_entry_reversal = (
-                e1.close < e1.ema50 and e2.close < e2.ema50
-                and e1.close < float(structure["low"].min())
+            bullish_htf_support = (
+                (t1.ema20 > t1.ema50 or t1.close > t1.ema200)
+                or (c1.ema20 > c1.ema50)
             )
-            bullish_entry_reversal = (
-                e1.close > e1.ema50 and e2.close > e2.ema50
-                and e1.close > float(structure["high"].max())
+            bearish_htf_support = (
+                (t1.ema20 < t1.ema50 or t1.close < t1.ema200)
+                or (c1.ema20 < c1.ema50)
             )
-            higher_timeframes_bearish = (
+            bullish_not_fully_opposed = not (
                 t1.ema20 < t1.ema50 and t1.close < t1.ema200
                 and c1.ema20 < c1.ema50
             )
-            higher_timeframes_bullish = (
+            bearish_not_fully_opposed = not (
                 t1.ema20 > t1.ema50 and t1.close > t1.ema200
                 and c1.ema20 > c1.ema50
             )
-            if bearish_entry_reversal and higher_timeframes_bearish:
-                reversal_confirmed_for = "SELL"
-            elif bullish_entry_reversal and higher_timeframes_bullish:
-                reversal_confirmed_for = "BUY"
+            bullish_rules = {
+                "Two closed candles above EMA50": e1.close > e1.ema50 and e2.close > e2.ema50,
+                "Bullish structure break": e1.close > float(structure["high"].max()),
+                "Bullish momentum confirmation": e1.macd > e1.macd_signal and e1.rsi >= 50,
+                "Higher-timeframe support": bullish_htf_support and bullish_not_fully_opposed,
+            }
+            bearish_rules = {
+                "Two closed candles below EMA50": e1.close < e1.ema50 and e2.close < e2.ema50,
+                "Bearish structure break": e1.close < float(structure["low"].min()),
+                "Bearish momentum confirmation": e1.macd < e1.macd_signal and e1.rsi <= 50,
+                "Higher-timeframe support": bearish_htf_support and bearish_not_fully_opposed,
+            }
+            bull_rev_score = int(round(100 * sum(bullish_rules.values()) / len(bullish_rules)))
+            bear_rev_score = int(round(100 * sum(bearish_rules.values()) / len(bearish_rules)))
+            if bull_rev_score >= 75 and bull_rev_score > bear_rev_score:
+                reversal_confirmed_for, reversal_score, reversal_checks = "BUY", bull_rev_score, bullish_rules
+            elif bear_rev_score >= 75 and bear_rev_score > bull_rev_score:
+                reversal_confirmed_for, reversal_score, reversal_checks = "SELL", bear_rev_score, bearish_rules
+
     score = int(round(min(100, max(long_score, short_score)))) if side != "WAIT" else 0
+    setup_type = "TREND"
+    # A confirmed reversal may override the ordinary trend vote. The reversal
+    # score is based on four explicit confirmations, not a win-probability claim.
+    if reversal_confirmed_for and reversal_score >= min_score:
+        side = reversal_confirmed_for
+        score = reversal_score
+        checks = reversal_checks
+        setup_type = "REVERSAL"
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
@@ -469,7 +491,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         invalidation = sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
-        reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
+        if setup_type == "REVERSAL":
+            reason = "REVERSAL CONFIRMED — CLOSED-CANDLE STRUCTURE + MOMENTUM"
+        else:
+            reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
@@ -490,12 +515,57 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "profile": profile,
         "trend_label": trend_label, "confirm_label": confirm_label,
         "reversal_confirmed_for": reversal_confirmed_for,
+        "setup_type": setup_type if side != "WAIT" else "WAIT",
         "candle_time": a.index[-2],
         "signal_number": None,
     }
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
+
+
+def directional_zone(signal, side):
+    """Return a current BUY support zone or SELL resistance zone, if valid."""
+    try:
+        price = float(signal["price"])
+        atr_value = float(signal["atr"])
+        level = float(signal.get("support_level" if side == "BUY" else "resistance_level", np.nan))
+        if not all(np.isfinite(v) for v in (price, atr_value, level)) or atr_value <= 0:
+            return None
+        half_width = max(atr_value * 0.15, abs(price) * 0.00005)
+        low, high = level - half_width, level + half_width
+        if side == "BUY" and high >= price - 0.05 * atr_value:
+            return None
+        if side == "SELL" and low <= price + 0.05 * atr_value:
+            return None
+        return (low, high)
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def render_directional_zones(signal, asset_label):
+    """Show both independently calculated structural zones without inventing prices."""
+    st.markdown(f"### {asset_label} — BUY / SELL ZONES")
+    buy_zone = directional_zone(signal, "BUY")
+    sell_zone = directional_zone(signal, "SELL")
+    z1, z2 = st.columns(2)
+    with z1:
+        if buy_zone:
+            st.markdown("**🟢 BUY ZONE**")
+            st.metric("Support pullback range", f"{fmt(buy_zone[0])} — {fmt(buy_zone[1])}")
+            st.caption("Based on completed-candle swing support · valid only while price remains above the zone")
+        else:
+            st.markdown("**🟢 BUY ZONE**")
+            st.caption("No valid nearby support zone right now — no artificial level is displayed.")
+    with z2:
+        if sell_zone:
+            st.markdown("**🔴 SELL ZONE**")
+            st.metric("Resistance pullback range", f"{fmt(sell_zone[0])} — {fmt(sell_zone[1])}")
+            st.caption("Based on completed-candle swing resistance · valid only while price remains below the zone")
+        else:
+            st.markdown("**🔴 SELL ZONE**")
+            st.caption("No valid nearby resistance zone right now — no artificial level is displayed.")
+    st.caption(f"Setup mode: {signal.get('setup_type', 'TREND')} · Zones are analysis levels, not broker orders.")
 
 # ----------------------- secure settings --------------------
 
@@ -881,7 +951,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"Scalping": 30, "Intraday": 45, "Swing": 120}.get(str(profile), 45)
+    return {"Scalping": 15, "Intraday": 45, "Swing": 120}.get(str(profile), 45)
 
 
 def manage_active_signal(active_row, candles, now_utc):
@@ -1201,6 +1271,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Trading Style: {profile_label}\n"
+        f"Setup Type: {str(signal.get('setup_type', 'TREND')).upper()}\n"
         f"Symbol: XAU/USD\nDirection: {side}\n"
         f"Entry: {fmt(entry)}\nStop Loss: {fmt(sl)}\n"
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
@@ -1611,6 +1682,8 @@ if side in ("BUY", "SELL"):
     elif signal.get("entry_type") == "LIMIT":
         st.caption("LIMIT price is derived from confirmed candle support/resistance; execution is not broker-confirmed.")
 
+render_directional_zones(signal, "XAU/USD")
+
 # ----------------------- manual NEWS SIGNAL -----------------------
 # Event time is supplied by the user in Kabul time. The news setup reuses
 # only the current live, rule-based market plan; it never invents a direction
@@ -1933,6 +2006,7 @@ if btc_signal is not None:
         st.write(btc_signal["reason"])
     with st.expander("Recent BTC/USD candles"):
         st.line_chart(_btc_entry_data.tail(120)["close"], height=220)
+    render_directional_zones(btc_signal, "BTC/USD")
     with st.expander("BTC rule-by-rule checklist"):
         if btc_signal["checks"]:
             for _btc_rule, _btc_passed in btc_signal["checks"].items():
