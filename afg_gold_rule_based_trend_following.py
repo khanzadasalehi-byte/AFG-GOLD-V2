@@ -513,8 +513,8 @@ api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
-# TEST BRANCH SAFETY: keep Telegram disabled here so the live main app remains the only sender.
-TEST_TELEGRAM_ENABLED = False
+# Telegram alerts are enabled for XAU/USD and BTC/USD.
+TEST_TELEGRAM_ENABLED = True
 
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
@@ -1007,55 +1007,80 @@ def supabase_publish_signal_atomic(snapshot, entry_snapshot):
 
 
 def supabase_update_outbox(signal_key, values):
+    """Update the existing telegram_outbox row for one immutable signal."""
     if not supabase_ready():
         raise RuntimeError("Supabase is required for duplicate-safe Telegram delivery.")
     response = requests.patch(
-        f"{supabase_url}/rest/v1/telegram_notifications",
-        params={"signal_key": f"eq.{signal_key}"}, json=values,
-        headers=supabase_service_headers("return=minimal"), timeout=15,
+        f"{supabase_url}/rest/v1/telegram_outbox",
+        params={"signal_key": f"eq.{signal_key}"},
+        json=values,
+        headers=supabase_service_headers("return=minimal"),
+        timeout=15,
     )
     response.raise_for_status()
 
 
 def telegram_outbox_send(signal_key, message):
-    """Record PENDING in the real notifications table before attempting one send."""
-    if not supabase_ready():
-        return False, "Supabase unavailable; safe Telegram delivery is blocked."
-    base = f"{supabase_url}/rest/v1/telegram_notifications"
+    """Claim a unique outbox key before sending; never retry an ambiguous delivery."""
+    if not supabase_ready() or not supabase_service_role_key:
+        return False, "Supabase service-role access unavailable; safe Telegram delivery is blocked."
+    if not signal_key:
+        return False, "Missing persisted signal key; Telegram delivery is blocked."
+
+    base = f"{supabase_url}/rest/v1/telegram_outbox"
     now = datetime.now(timezone.utc).isoformat()
     try:
+        # Requires a UNIQUE constraint/index on telegram_outbox.signal_key.
+        # A conflict returns no inserted row and therefore prevents a second send.
         ins = requests.post(
-            base, json={"signal_key": signal_key, "status": "PENDING",
-                        "created_at": now, "updated_at": now},
-            headers=supabase_service_headers("return=representation"), timeout=15,
+            base,
+            params={"on_conflict": "signal_key"},
+            json={"signal_key": signal_key, "status": "PENDING",
+                  "created_at": now, "updated_at": now},
+            headers=supabase_service_headers("resolution=ignore-duplicates,return=representation"),
+            timeout=15,
         )
-        if ins.status_code == 409:
-            return False, "Notification already exists; duplicate send prevented."
         ins.raise_for_status()
+        inserted = ins.json()
+        if not isinstance(inserted, list) or not inserted:
+            return False, "Notification already exists; duplicate Telegram send prevented."
+        if len(inserted) != 1 or inserted[0].get("signal_key") != signal_key:
+            return False, "Outbox claim could not be verified; Telegram send blocked."
     except Exception as exc:
-        return False, f"Notification could not be safely recorded: {exc}"
+        return False, f"Outbox claim failed; Telegram send blocked safely: {exc}"
+
     try:
         ok, result = send_telegram(message)
-        values = {"status": "SENT" if ok else "FAILED", "error": None if ok else str(result),
-                  "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
-                  "updated_at": datetime.now(timezone.utc).isoformat()}
+        message_id = result.get("message_id") if isinstance(result, dict) else None
+        values = {
+            "status": "SENT" if ok else "FAILED",
+            "error": None if ok else str(result),
+            "telegram_message_id": message_id,
+            "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
         supabase_update_outbox(signal_key, values)
-        return ok, result
+        return ok, "Telegram alert sent." if ok else str(result)
     except requests.exceptions.Timeout:
         try:
-            supabase_update_outbox(signal_key, {"status": "UNKNOWN",
-                "error": "Telegram timeout; delivery ambiguous; no retry performed.",
-                "updated_at": datetime.now(timezone.utc).isoformat()})
+            supabase_update_outbox(signal_key, {
+                "status": "UNKNOWN",
+                "error": "Telegram timeout; delivery ambiguous; automatic resend blocked.",
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
         except Exception:
             pass
         return False, "UNKNOWN: Telegram timeout; automatic resend blocked."
     except Exception as exc:
         try:
-            supabase_update_outbox(signal_key, {"status": "UNKNOWN", "error": str(exc),
-                "updated_at": datetime.now(timezone.utc).isoformat()})
+            supabase_update_outbox(signal_key, {
+                "status": "UNKNOWN", "error": str(exc),
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            })
         except Exception:
             pass
         return False, f"UNKNOWN: {exc}"
+
 
 def choose_entry_plan(signal, limit_candidate):
     """Choose entry type from current quote and objective structure, without quotas or preference."""
@@ -1153,16 +1178,17 @@ def send_telegram(message):
         payload = response.json()
         if not payload.get("ok"):
             return False, "Telegram did not accept the message. Check Chat ID and bot access."
-        return True, "Telegram alert sent."
+        result = payload.get("result") or {}
+        return True, {"message_id": result.get("message_id")}
     except Exception as exc:
         return False, f"Telegram send failed: {exc}"
 
-def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
+def telegram_signal_message(signal, entry_type, entry, sl, tps, note="", asset="XAU/USD"):
     side = signal["side"]
     label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
-        f"Symbol: XAU/USD\nDirection: {side}\n"
+        f"Symbol: {asset}\nDirection: {side}\n"
         f"Entry: {fmt(entry)}\nStop Loss: {fmt(sl)}\n"
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
@@ -1424,10 +1450,10 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["signal_trade_opened_at"] = recovered_snapshot.get("trade_opened_at")
         st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
         st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
-    # Test branch: never send Telegram. The production main app remains the sole sender.
+    # Idempotent outbox claim prevents duplicate delivery across dashboard reruns.
     if not TEST_TELEGRAM_ENABLED:
-        st.session_state["telegram_market_status"] = (False, "TEST BRANCH — Telegram sending is intentionally disabled.")
-        st.session_state["telegram_limit_status"] = (False, "TEST BRANCH — no Telegram message is sent.")
+        st.session_state["telegram_market_status"] = (False, "Telegram delivery is disabled by configuration.")
+        st.session_state["telegram_limit_status"] = (False, "Only one entry type is published.")
     elif signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
         signal["valid_minutes"] = valid_minutes
         selected_type = signal.get("entry_type", "MARKET")
@@ -1440,7 +1466,7 @@ if st.session_state.get("signal_signature") != signature:
         else:
             entry_note = f"Live MARKET quote from Twelve Data: {fmt(selected_entry)}. Quote received at {signal.get('live_quote_time', datetime.now(timezone.utc)).astimezone(ZoneInfo('Asia/Kabul')).strftime('%Y-%m-%d %H:%M:%S')} Kabul time."
         message = telegram_signal_message(signal, selected_type, selected_entry,
-                                           selected_sl, selected_tps, entry_note)
+                                           selected_sl, selected_tps, entry_note, asset="XAU/USD")
         signal_key = st.session_state.get("active_signal_key")
         ok, message_result = telegram_outbox_send(signal_key, message) if signal_key else (False, "Missing persisted signal key.")
         st.session_state["telegram_market_status"] = (ok, message_result)
@@ -1819,6 +1845,26 @@ if btc_signal is not None:
             st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=(45 if btc_signal.get("entry_type") == "LIMIT" else valid_minutes))
             st.session_state["_afg_btc_active_signal_key"] = None
 
+    # BTC uses its own immutable signal key and the same duplicate-safe outbox.
+    _btc_telegram_status = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
+    if (TEST_TELEGRAM_ENABLED and btc_signal["side"] in ("BUY", "SELL")
+            and btc_signal.get("market_open", True)):
+        _btc_key = st.session_state.get("_afg_btc_active_signal_key")
+        _btc_entry_type = btc_signal.get("entry_type", "MARKET")
+        _btc_entry = float(btc_signal.get("entry_price", btc_signal["price"]))
+        _btc_note = (
+            f"LIMIT ZONE: {fmt(btc_signal.get('entry_low'))} — {fmt(btc_signal.get('entry_high'))}\\n"
+            "Wait for price to enter this zone; no market order is implied."
+            if _btc_entry_type == "LIMIT"
+            else f"Live MARKET quote from Twelve Data: {fmt(_btc_entry)}."
+        )
+        _btc_message = telegram_signal_message(
+            btc_signal, _btc_entry_type, _btc_entry, float(btc_signal["sl"]),
+            btc_signal["tps"], _btc_note, asset="BTC/USD"
+        )
+        _btc_telegram_status = telegram_outbox_send(_btc_key, _btc_message)
+    st.session_state["_afg_btc_telegram_status"] = _btc_telegram_status
+
     _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
     _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
     _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
@@ -1865,7 +1911,11 @@ if btc_signal is not None:
         else:
             st.write("No BTC trade: waiting for valid trend conditions.")
     with st.expander("BTC Telegram status"):
-        st.write("NOT SENT — TEST BRANCH — Telegram is intentionally disabled for both assets.")
+        _btc_tg = st.session_state.get("_afg_btc_telegram_status")
+        if _btc_tg:
+            st.write(("SENT" if _btc_tg[0] else "NOT SENT") + " — " + str(_btc_tg[1]))
+        else:
+            st.write("No BTC Telegram alert status available.")
 
 
 st.caption("Educational decision-support tool. Backtest and forward-test before risking capital. Market data availability and API limits depend on your Twelve Data account.")
