@@ -880,16 +880,25 @@ def terminal_trade_event(active_row, candles):
 
 
 def manage_active_signal(active_row, candles, now_utc):
-    """Lifecycle: LIMIT waits for its validity, then stays open until TP3 or SL."""
+    """Every published signal ends after 45 minutes, whether entered or not."""
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
+    expiry_value = active_row.get("expires_at")
+    expiry = pd.Timestamp(expiry_value).to_pydatetime() if expiry_value else (
+        pd.Timestamp(active_row["generated_at"]).to_pydatetime() + timedelta(minutes=45)
+    )
+    if expiry.tzinfo is None:
+        expiry = expiry.replace(tzinfo=timezone.utc)
+    valid_candles = candles.loc[candles.index <= pd.Timestamp(expiry)]
+
+    # Mark MARKET entries immediately; LIMIT entries become open only after a real touch.
     if not opened_at and entry_type == "MARKET":
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
     if not opened_at and entry_type == "LIMIT":
-        touch_time = find_limit_entry_touch(active_row, candles)
+        touch_time = find_limit_entry_touch(active_row, valid_candles)
         if touch_time:
-            if limit_entry_candle_stop_hit(active_row, candles, touch_time):
+            if limit_entry_candle_stop_hit(active_row, valid_candles, touch_time):
                 supabase_update_signal(active_row["signal_key"], {
                     "status": "INVALIDATED", "closed_at": touch_time,
                     "last_review_at": now_utc.isoformat(),
@@ -898,8 +907,10 @@ def manage_active_signal(active_row, candles, now_utc):
                 return None, {"state": "STOPPED_ON_ENTRY_CANDLE"}
             active_row = supabase_mark_trade_open(active_row["signal_key"], touch_time)
             opened_at = active_row.get("trade_opened_at") or touch_time
+
+    # Only count SL/TP3 candles that occurred within the signal's 45-minute life.
     if opened_at:
-        event = terminal_trade_event(active_row, candles)
+        event = terminal_trade_event(active_row, valid_candles)
         if event:
             supabase_update_signal(active_row["signal_key"], {
                 "status": event["status"], "closed_at": event["time"],
@@ -907,18 +918,16 @@ def manage_active_signal(active_row, candles, now_utc):
                 "last_review_reason": event["reason"] + "; READY FOR A NEW SETUP",
             })
             return None, event
-        return active_row, {"state": "OPEN"}
-    expiry = pd.Timestamp(active_row["expires_at"]).to_pydatetime()
-    if expiry.tzinfo is None:
-        expiry = expiry.replace(tzinfo=timezone.utc)
+
     if expiry <= now_utc:
         supabase_update_signal(active_row["signal_key"], {
             "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
             "last_review_at": now_utc.isoformat(),
-            "last_review_reason": "LIMIT NOT TOUCHED BEFORE 45-MINUTE VALIDITY; CANCELLED",
+            "last_review_reason": "45-MINUTE SIGNAL VALIDITY ENDED; MARKET REVIEWED FOR A NEW SIGNAL",
         })
-        return None, {"state": "EXPIRED"}
-    return active_row, {"state": "PENDING_LIMIT"}
+        return None, {"state": "EXPIRED_45_MINUTES"}
+
+    return active_row, {"state": "OPEN" if opened_at else "PENDING_LIMIT"}
 
 
 def restore_signal_snapshot(signal, snapshot):
@@ -1131,7 +1140,7 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "generated_at": now.isoformat(),
         # Every pending LIMIT has a fixed 45-minute opportunity window.
         # MARKET entries are activated immediately and are managed until TP3 or SL.
-        "expires_at": (now + timedelta(minutes=(45 if selected["entry_type"] == "LIMIT" else valid_minutes))).isoformat(),
+        "expires_at": (now + timedelta(minutes=45)).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
     }
     # The existing Supabase RPC still requires its companion payload. It is
@@ -1202,8 +1211,8 @@ min_score = st.sidebar.slider("Minimum signal score", 40, 100, 40, 1)
 min_adx = st.sidebar.slider("Minimum ADX trend strength", 10, 35, 16, 1)
 use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
-valid_minutes = {"Scalping": 30, "Intraday": 45, "Swing": 240}[profile]
-st.sidebar.caption(f"Profile validity: {valid_minutes} minutes · Intraday expires after 45 minutes")
+valid_minutes = 45
+st.sidebar.caption("Every signal validity: 45 minutes · Market is reviewed after expiry")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
@@ -1438,7 +1447,7 @@ if st.session_state.get("signal_signature") != signature:
             apply_entry_snapshot(signal, signal["limit_snapshot"])
     else:
         st.session_state["signal_generated_at"] = datetime.now(timezone.utc)
-        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=valid_minutes)
+        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=45)
         st.session_state["active_signal_key"] = make_signal_key(profile, signal["side"], signal["candle_time"]) if signal["side"] in ("BUY", "SELL") else None
     if recovered_snapshot:
         st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
@@ -1450,7 +1459,7 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["telegram_market_status"] = (False, "TEST BRANCH — Telegram sending is intentionally disabled.")
         st.session_state["telegram_limit_status"] = (False, "TEST BRANCH — no Telegram message is sent.")
     elif signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
-        signal["valid_minutes"] = valid_minutes
+        signal["valid_minutes"] = 45
         selected_type = signal.get("entry_type", "MARKET")
         selected_entry = float(signal.get("entry_price", signal["price"]))
         selected_sl = float(signal["sl"])
@@ -1488,11 +1497,11 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["telegram_limit_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
 
 generated = st.session_state["signal_generated_at"]
-expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=valid_minutes))
+expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=45))
 remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
 _active_trade_open = bool((recovered_snapshot and recovered_snapshot.get("trade_opened_at"))
                           or st.session_state.get("signal_trade_opened_at"))
-_countdown_display = "OPEN" if _active_trade_open else f"{remaining//60:02d}:{remaining%60:02d}"
+_countdown_display = f"{remaining//60:02d}:{remaining%60:02d}"
 if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
     signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
 
@@ -1523,15 +1532,15 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'MANAGE OPEN TRADE — EXIT AT TP3 OR SL' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — MANAGE WITH PLAN'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'SIGNAL VALID UNTIL 45-MINUTE REVIEW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — 45-MINUTE VALIDITY'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
     <div><div style="font-size:28px;color:{accent};font-family:monospace">{_countdown_display}</div>
-      <div class="small-muted">{'TRADE OPEN' if _active_trade_open else 'LIMIT COUNTDOWN' if signal.get('entry_type') == 'LIMIT' else 'VALID FOR'}</div></div>
+      <div class="small-muted">45-MINUTE VALIDITY</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">{'ACTIVE UNTIL TP3 OR SL' if _active_trade_open else 'EXPIRES IN ' + str(45 if signal.get('entry_type') == 'LIMIT' else valid_minutes) + ' MIN'}</div></div>
+      <div class="small-muted">ENDS AFTER 45 MINUTES</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -1843,6 +1852,7 @@ if btc_signal is not None:
                 btc_signal["risk_label"] = "NO TRADE"
                 btc_signal["checks"] = {}
         if _btc_persisted:
+            btc_signal["valid_minutes"] = 45
             st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_persisted["generated_at"]).to_pydatetime()
             st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_persisted["expires_at"]).to_pydatetime()
             st.session_state["_afg_btc_active_signal_key"] = _btc_persisted["signal_key"]
@@ -1854,7 +1864,7 @@ if btc_signal is not None:
             st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_recovered["expires_at"]).to_pydatetime()
         else:
             st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
-            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=(45 if btc_signal.get("entry_type") == "LIMIT" else valid_minutes))
+            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=45)
             st.session_state["_afg_btc_active_signal_key"] = None
 
         _btc_key = st.session_state.get("_afg_btc_active_signal_key")
@@ -1872,7 +1882,7 @@ if btc_signal is not None:
             st.session_state["_afg_btc_telegram_status"] = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
 
     _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
-    _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
+    _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=45))
     _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
     _btc_trade_open = bool((_btc_recovered and _btc_recovered.get("trade_opened_at"))
                            or st.session_state.get("_afg_btc_trade_opened_at"))
@@ -1894,7 +1904,7 @@ if btc_signal is not None:
             <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
             TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
             GENERATED (KABUL): {_btc_generated_local}<br>
-            {'TRADE OPEN — UNTIL TP3 OR SL' if _btc_trade_open else f'LIMIT PENDING — EXPIRES IN {_btc_remaining//60:02d}:{_btc_remaining%60:02d}' if btc_signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — MANAGE UNTIL TP3 OR SL'}</div>
+            f'45-MINUTE VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
             </div>""",
             unsafe_allow_html=True,
         )
