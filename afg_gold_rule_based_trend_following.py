@@ -1011,7 +1011,11 @@ def supabase_update_outbox(signal_key, values):
         params={"signal_key": f"eq.{signal_key}"}, json=values,
         headers=supabase_service_headers("return=minimal"), timeout=15,
     )
-    response.raise_for_status()
+    if not response.ok:
+        raise RuntimeError(
+            f"Supabase outbox update failed ({response.status_code}): "
+            f"{response.text[:1000]}"
+        )
 
 
 def telegram_outbox_send(signal_key, message):
@@ -1027,11 +1031,16 @@ def telegram_outbox_send(signal_key, message):
             base,
             params={"on_conflict": "signal_key"},
             json={"signal_key": signal_key, "status": "PENDING",
+                  "message_payload": {"text": message},
                   "created_at": now, "updated_at": now},
             headers=supabase_service_headers("resolution=ignore-duplicates,return=representation"),
             timeout=15,
         )
-        ins.raise_for_status()
+        if not ins.ok:
+            raise RuntimeError(
+                f"Supabase outbox insert failed ({ins.status_code}): "
+                f"{ins.text[:1000]}"
+            )
         inserted = ins.json()
         if not isinstance(inserted, list) or not inserted:
             return False, "This signal already has an outbox record; duplicate Telegram send prevented."
@@ -1042,7 +1051,7 @@ def telegram_outbox_send(signal_key, message):
         ok, result = send_telegram(message)
         values = {
             "status": "SENT" if ok else "FAILED",
-            "error": None if ok else str(result),
+            "error_message": None if ok else str(result),
             "telegram_message_id": result.get("message_id") if ok and isinstance(result, dict) else None,
             "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1053,7 +1062,7 @@ def telegram_outbox_send(signal_key, message):
         try:
             supabase_update_outbox(signal_key, {
                 "status": "UNKNOWN",
-                "error": "Telegram timeout; delivery ambiguous; automatic retry blocked.",
+                "error_message": "Telegram timeout; delivery ambiguous; automatic retry blocked.",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception:
@@ -1062,7 +1071,7 @@ def telegram_outbox_send(signal_key, message):
     except Exception as exc:
         try:
             supabase_update_outbox(signal_key, {
-                "status": "UNKNOWN", "error": str(exc),
+                "status": "UNKNOWN", "error_message": str(exc),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception:
