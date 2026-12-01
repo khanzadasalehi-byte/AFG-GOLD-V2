@@ -126,6 +126,46 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
 
+@st.cache_data(ttl=15, show_spinner=False)
+def get_live_quote(api_key, symbol="XAU/USD"):
+    """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
+    response = requests.get(
+        "https://api.twelvedata.com/price",
+        params={"symbol": symbol, "apikey": api_key},
+        timeout=15,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if "price" not in payload:
+        raise ValueError(payload.get("message", payload.get("code", "Live quote unavailable")))
+    value = float(payload["price"])
+    if not np.isfinite(value) or value <= 0:
+        raise ValueError("Twelve Data returned an invalid live quote.")
+    return value, datetime.now(timezone.utc)
+
+def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
+    """Rebase MARKET risk levels and the LIMIT reachability check on the live quote."""
+    price = float(quote)
+    volatility = float(signal["atr"])
+    closed = entry_candles.iloc[:-1]
+    if len(closed) < 8 or not np.isfinite(volatility) or volatility <= 0:
+        raise ValueError("Not enough completed candles to calculate risk from the live quote.")
+    direction = 1 if signal["side"] == "BUY" else -1
+    if direction > 0:
+        swing = float(closed["low"].tail(8).min())
+        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
+    else:
+        swing = float(closed["high"].tail(8).max())
+        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
+    signal["price"] = price
+    signal["sl"] = price - direction * risk
+    signal["tps"] = [price + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
+    signal["entry_low"] = price - 0.12 * volatility
+    signal["entry_high"] = price + 0.12 * volatility
+    signal["live_quote_time"] = quote_time
+    signal["live_quote_source"] = "Twelve Data /price"
+    return signal
+
 # ----------------------- strategy ----------------------------
 
 
@@ -835,6 +875,7 @@ def restore_signal_snapshot(signal, snapshot):
     signal["candle_time"] = pd.Timestamp(snapshot["candle_time"])
     signal["rr"] = "1:2.24"
     signal["reason"] = "PERSISTED SIGNAL — ORIGINAL ENTRY / SL / TP SNAPSHOT"
+    signal["live_quote_time"] = None  # Stored entry is immutable; do not label it as a fresh quote.
     return signal
 
 
@@ -946,11 +987,7 @@ def telegram_outbox_send(signal_key, message):
         return False, f"UNKNOWN: {exc}"
 
 def choose_entry_plan(signal, limit_candidate):
-    """Prefer a structurally valid two-price LIMIT zone; use MARKET only when LIMIT is unsuitable.
-
-    The 80/90 preference is an observational target, not a forced quota:
-    never create a weak or invalid LIMIT merely to reach a percentage.
-    """
+    """Choose entry type from current quote and objective structure, without quotas or preference."""
     market_price = float(signal["price"])
     atr_value = max(float(signal["atr"]), 1e-9)
     if limit_candidate and limit_candidate.get("limit_available"):
@@ -963,20 +1000,15 @@ def choose_entry_plan(signal, limit_candidate):
                       and low < high and low <= midpoint <= high
                       and np.isfinite(stop) and all(np.isfinite(v) for v in targets))
         distance_atr = abs(market_price - midpoint) / atr_value if zone_valid else float("inf")
-        # Prefer LIMIT when a real structural zone is reasonably reachable.
-        # A real support/resistance zone may be up to 3.5 ATR away; do not invent a zone.
-        if zone_valid and distance_atr <= 3.50:
-            return {
-                "entry_type": "LIMIT", "entry_price": midpoint,
-                "zone_low": low, "zone_high": high,
-                "stop_loss": stop, "tps": targets,
-            }
-    # No valid/reachable two-price LIMIT: publish a single MARKET entry.
-    return {
-        "entry_type": "MARKET", "entry_price": market_price,
-        "zone_low": float(signal["entry_low"]), "zone_high": float(signal["entry_high"]),
-        "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]],
-    }
+        # LIMIT is selected only for a confirmed structural pullback zone that is reasonably reachable.
+        # Otherwise the live quote is the only honest MARKET entry; no quota is applied.
+        if zone_valid and distance_atr <= 1.50:
+            return {"entry_type": "LIMIT", "entry_price": midpoint,
+                    "zone_low": low, "zone_high": high,
+                    "stop_loss": stop, "tps": targets}
+    return {"entry_type": "MARKET", "entry_price": market_price,
+            "zone_low": market_price, "zone_high": market_price,
+            "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]]}
 
 
 def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
@@ -1087,8 +1119,8 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("Entry preference: genuine two-price LIMIT first; MARKET only when no valid, reachable structure exists.")
-st.sidebar.caption("LIMIT share target: 80–90% over time; never force an invalid or artificial LIMIT.")
+st.sidebar.caption("Entry type is selected from live price and confirmed market structure; no MARKET/LIMIT quota or preference.")
+st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
 st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
 refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
@@ -1180,6 +1212,9 @@ try:
         }
         signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
                               use_session, entry_label, trend_label, confirm_label, profile)
+        if signal["side"] in ("BUY", "SELL"):
+            live_quote, live_quote_time = get_live_quote(api_key, "XAU/USD")
+            signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
         m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
 except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
@@ -1199,6 +1234,10 @@ except Exception as exc:
         st.error(f"Market data error: {html.escape(str(exc))}")
         st.caption("No previously verified candles are available in this session. Wait for Twelve Data limits to reset; no fabricated signal will be shown.")
         st.stop()
+    # A fallback candle set is display-only. It cannot create a fresh MARKET signal.
+    signal["side"] = "WAIT"
+    signal["score"] = 0
+    signal["reason"] = "LIVE QUOTE UNAVAILABLE — NEW SIGNAL BLOCKED; SHOWING LAST VERIFIED DATA"
 else:
     st.session_state["_afg_data_is_fallback"] = False
 
@@ -1326,7 +1365,7 @@ if st.session_state.get("signal_signature") != signature:
             entry_note = (f"LIMIT ZONE: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}\n"
                           "Wait for price to enter this zone; no market order is implied.")
         else:
-            entry_note = f"Market entry near latest {signal['entry_label']} candle close."
+            entry_note = f"Live MARKET quote from Twelve Data: {fmt(selected_entry)}. Quote received at {signal.get('live_quote_time', datetime.now(timezone.utc)).astimezone(ZoneInfo('Asia/Kabul')).strftime('%Y-%m-%d %H:%M:%S')} Kabul time."
         message = telegram_signal_message(signal, selected_type, selected_entry,
                                            selected_sl, selected_tps, entry_note)
         signal_key = st.session_state.get("active_signal_key")
@@ -1386,7 +1425,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
     <div style="font-size:23px;color:#c9b1ee;font-family:monospace;margin-top:8px">{(fmt(signal['entry_low']) + ' — ' + fmt(signal['entry_high'])) if signal.get('entry_type') == 'LIMIT' else fmt(signal['price'])}</div>
-    <div class="small-muted" style="margin-top:5px">{'LIMIT ENTRY ZONE · midpoint ' + fmt(signal['price']) if signal.get('entry_type') == 'LIMIT' else f"Latest {signal['entry_label']} candle close"}</div>
+    <div class="small-muted" style="margin-top:5px">{'LIMIT ENTRY ZONE · midpoint ' + fmt(signal['price']) if signal.get('entry_type') == 'LIMIT' else "Twelve Data live quote captured at publication"}</div>
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
@@ -1433,8 +1472,12 @@ if side in ("BUY", "SELL"):
     if selected_type == "LIMIT":
         st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone · Expires after 45 minutes if untouched")
     else:
-        st.caption(f"Entry near the latest {signal['entry_label']} candle close")
+        st.caption("Entry price captured from the Twelve Data live quote at publication time")
     st.caption("One entry plan only · No broker order is placed automatically")
+    if signal.get("entry_type") == "MARKET" and signal.get("live_quote_time"):
+        st.caption(f"Live quote: Twelve Data · received {signal['live_quote_time'].astimezone(ZoneInfo('Asia/Kabul')).strftime('%H:%M:%S')} Kabul time")
+    elif signal.get("entry_type") == "LIMIT":
+        st.caption("LIMIT price is derived from confirmed candle support/resistance; execution is not broker-confirmed.")
 
 # ----------------------- manual NEWS SIGNAL -----------------------
 # Event time is supplied by the user in Kabul time. The news setup reuses
