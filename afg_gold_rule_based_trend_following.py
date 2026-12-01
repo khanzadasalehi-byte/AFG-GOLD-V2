@@ -1005,7 +1005,9 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now.isoformat(),
-        "expires_at": (now + timedelta(minutes=(45 if profile == "Intraday" else valid_minutes))).isoformat(),
+        # Every pending LIMIT has a fixed 45-minute opportunity window.
+        # MARKET entries are activated immediately and are managed until TP3 or SL.
+        "expires_at": (now + timedelta(minutes=(45 if selected["entry_type"] == "LIMIT" else valid_minutes))).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
     }
     # The existing Supabase RPC still requires its companion payload. It is
@@ -1272,7 +1274,8 @@ if st.session_state.get("signal_signature") != signature:
     st.session_state["signal_signature"] = signature
     st.session_state["signal_outcome"] = None
     persisted = None
-    if (signal["side"] in ("BUY", "SELL") and signal.get("market_open", False)
+    if (not recovered_snapshot
+            and signal["side"] in ("BUY", "SELL") and signal.get("market_open", False)
             and not st.session_state.get("_afg_data_is_fallback", False)):
         try:
             if not supabase_ready():
@@ -1370,7 +1373,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'WAIT THIS TRADE' if side == 'WAIT' else 'WAIT FOR ENTRY ZONE' if remaining < valid_minutes*60-60 else 'SETUP CONFIRMED — MANAGE WITH PLAN'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'MANAGE OPEN TRADE — EXIT AT TP3 OR SL' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — MANAGE WITH PLAN'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
@@ -1378,7 +1381,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">{'TRADE OPEN' if _active_trade_open else 'LIMIT COUNTDOWN' if signal.get('entry_type') == 'LIMIT' else 'VALID FOR'}</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">{'ACTIVE UNTIL TP3 OR SL' if _active_trade_open else 'EXPIRES IN ' + str(45 if profile == 'Intraday' and signal.get('entry_type') == 'LIMIT' else valid_minutes) + ' MIN'}</div></div>
+      <div class="small-muted">{'ACTIVE UNTIL TP3 OR SL' if _active_trade_open else 'EXPIRES IN ' + str(45 if signal.get('entry_type') == 'LIMIT' else valid_minutes) + ' MIN'}</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -1428,7 +1431,7 @@ if side in ("BUY", "SELL"):
     st.markdown("### SELECTED ENTRY")
     st.metric(f"{selected_type} ENTRY", fmt(signal.get("entry_price", signal["price"])))
     if selected_type == "LIMIT":
-        st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone")
+        st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone · Expires after 45 minutes if untouched")
     else:
         st.caption(f"Entry near the latest {signal['entry_label']} candle close")
     st.caption("One entry plan only · No broker order is placed automatically")
@@ -1668,7 +1671,7 @@ if btc_signal is not None:
     if st.session_state.get("_afg_btc_signal_signature") != _btc_signature:
         st.session_state["_afg_btc_signal_signature"] = _btc_signature
         _btc_persisted = None
-        if btc_signal["side"] in ("BUY", "SELL"):
+        if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
             try:
                 if not supabase_ready():
                     raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
@@ -1695,7 +1698,7 @@ if btc_signal is not None:
             st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_recovered["expires_at"]).to_pydatetime()
         else:
             st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
-            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=valid_minutes)
+            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=(45 if btc_signal.get("entry_type") == "LIMIT" else valid_minutes))
             st.session_state["_afg_btc_active_signal_key"] = None
 
     _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
@@ -1721,7 +1724,7 @@ if btc_signal is not None:
             <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
             TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
             GENERATED (KABUL): {_btc_generated_local}<br>
-            {'TRADE OPEN — UNTIL TP3 OR SL' if _btc_trade_open else f'LIMIT COUNTDOWN: {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'}</div>
+            {'TRADE OPEN — UNTIL TP3 OR SL' if _btc_trade_open else f'LIMIT PENDING — EXPIRES IN {_btc_remaining//60:02d}:{_btc_remaining%60:02d}' if btc_signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — MANAGE UNTIL TP3 OR SL'}</div>
             </div>""",
             unsafe_allow_html=True,
         )
