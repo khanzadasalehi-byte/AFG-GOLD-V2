@@ -143,6 +143,27 @@ def get_live_quote(api_key, symbol="XAU/USD"):
         raise ValueError("Twelve Data returned an invalid live quote.")
     return value, datetime.now(timezone.utc)
 
+def calculate_target_rrs(entry, stop, targets):
+    """Return the actual 1:R for each target from the same entry and stop."""
+    try:
+        entry = float(entry)
+        stop = float(stop)
+        risk = abs(entry - stop)
+        if not np.isfinite(risk) or risk <= 0:
+            return [np.nan, np.nan, np.nan]
+        values = []
+        for target in targets:
+            distance = abs(float(target) - entry)
+            values.append(distance / risk if np.isfinite(distance) else np.nan)
+        return values
+    except (TypeError, ValueError):
+        return [np.nan, np.nan, np.nan]
+
+
+def format_rr(value):
+    return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
+
+
 def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
     """Build three progressive targets using risk, ATR and nearby confirmed structure."""
     risk = abs(float(entry) - float(stop))
@@ -195,8 +216,9 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     signal["sl"] = price - direction * risk
     signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
                                       signal.get("target_levels", ()))
-    risk_distance = abs(price - float(signal["sl"]))
-    signal["rr"] = f"1:{abs(float(signal['tps'][1]) - price) / risk_distance:.2f}"
+    target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
+    signal["target_rrs"] = target_rrs
+    signal["rr"] = format_rr(target_rrs[1])
     signal["entry_low"] = price - 0.12 * volatility
     signal["entry_high"] = price + 0.12 * volatility
     signal["live_quote_time"] = quote_time
@@ -442,7 +464,8 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     if side != "WAIT":
         tps = adaptive_targets(price, sl, direction, volatility,
                                [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)])
-        rr_text = f"1:{abs(float(tps[1]) - price) / risk:.2f}"
+        rr_values = calculate_target_rrs(price, sl, tps)
+        rr_text = format_rr(rr_values[1])
         invalidation = sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
@@ -915,7 +938,10 @@ def restore_signal_snapshot(signal, snapshot):
     signal["risk_label"] = snapshot.get("risk_level") or "—"
     signal["session"] = snapshot.get("session") or signal.get("session", "Asia")
     signal["candle_time"] = pd.Timestamp(snapshot["candle_time"])
-    signal["rr"] = "1:2.24"
+    signal["target_rrs"] = calculate_target_rrs(
+        signal["entry_price"], signal["sl"], signal["tps"]
+    )
+    signal["rr"] = format_rr(signal["target_rrs"][1])
     signal["reason"] = "PERSISTED SIGNAL — ORIGINAL ENTRY / SL / TP SNAPSHOT"
     signal["live_quote_time"] = None  # Stored entry is immutable; do not label it as a fresh quote.
     return signal
@@ -1103,6 +1129,8 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
     signal["price"] = signal["entry_price"]
     signal["sl"] = float(saved["stop_loss"])
     signal["tps"] = [float(saved["tp1"]), float(saved["tp2"]), float(saved["tp3"])]
+    signal["target_rrs"] = calculate_target_rrs(signal["price"], signal["sl"], signal["tps"])
+    signal["rr"] = format_rr(signal["target_rrs"][1])
     return saved
 
 
@@ -1478,7 +1506,9 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
 """, unsafe_allow_html=True)
 
 tp_alloc = [50, 30, 20]
-for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, [1.42, 2.24, 3.00]), start=1):
+_display_entry = float(signal.get("entry_price", signal.get("price", np.nan)))
+_display_rrs = calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
+for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, _display_rrs), start=1):
     if side == "WAIT":
         hit_label, tp_value = "HIT-RATE: NOT YET MEASURED", "—"
     else:
@@ -1489,7 +1519,7 @@ for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, [1.42, 2.24, 3.
       border-radius:14px;padding:13px 15px;margin:10px 0">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
         <span style="color:#67e6a5;font-family:monospace;font-weight:bold">TP{i} &nbsp; <span style="border:1px solid #299c68;border-radius:20px;padding:3px 8px">{alloc}%</span></span>
-        <span style="color:#ad9acb;font-family:monospace">R:R 1:{rr:.2f}</span>
+        <span style="color:#ad9acb;font-family:monospace">R:R {format_rr(rr)}</span>
         <span style="color:#65e6a4;font-family:monospace;font-size:19px">{tp_value}</span>
       </div>
       <div style="height:5px;background:#24172f;border-radius:8px;margin-top:13px"></div>
