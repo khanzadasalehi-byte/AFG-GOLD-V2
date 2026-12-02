@@ -187,19 +187,22 @@ def analyze_smart_structure(df, lookback=80):
 
 
 def smart_structure_score(structure, side):
-    """Directional structure-confluence score (0..100), not a win probability."""
+    """Directional structure-confluence score (0..100), not a win probability.
+
+    BOS and CHoCH can describe the same break, so they share one score bucket
+    instead of being double-counted as two independent confirmations.
+    """
     if side not in ("BUY", "SELL"):
         return 0
     direction = "BULLISH" if side == "BUY" else "BEARISH"
-    points = 0
-    points += 20 if structure.get("bias") == direction else 0
-    points += 25 if structure.get("bos") == direction else 0
-    points += 20 if structure.get("choch") == direction else 0
+    points = 20 if structure.get("bias") == direction else 0
+    points += 25 if (structure.get("bos") == direction or
+                     structure.get("choch") == direction) else 0
     points += 20 if structure.get("sweep") == direction else 0
     fvg = structure.get("fvg")
     ob = structure.get("order_block")
-    points += 10 if fvg and fvg.get("direction") == direction else 0
-    points += 5 if ob and ob.get("direction") == direction else 0
+    points += 15 if fvg and fvg.get("direction") == direction else 0
+    points += 20 if ob and ob.get("direction") == direction else 0
     return int(points)
 
 # ----------------------- market data ------------------------
@@ -568,10 +571,17 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         candidate_side = side
         candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
         score = int(round(0.70 * technical_score + 0.30 * structure_score))
-        structure_direction = "BUY" if smart_structure.get("bos") == "BULLISH" or smart_structure.get("sweep") == "BULLISH" else (
-            "SELL" if smart_structure.get("bos") == "BEARISH" or smart_structure.get("sweep") == "BEARISH" else None)
+        structure_direction = "BUY" if (
+            smart_structure.get("bos") == "BULLISH" or
+            smart_structure.get("choch") == "BULLISH" or
+            smart_structure.get("sweep") == "BULLISH"
+        ) else "SELL" if (
+            smart_structure.get("bos") == "BEARISH" or
+            smart_structure.get("choch") == "BEARISH" or
+            smart_structure.get("sweep") == "BEARISH"
+        ) else None
         # A confirmed opposite break/sweep blocks chasing the old direction.
-        if structure_direction and structure_direction != candidate_side and structure_score >= 45:
+        if structure_direction and structure_direction != candidate_side and structure_score >= 40:
             side = "WAIT"
         checks = dict(checks)
         checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
@@ -581,9 +591,21 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             z and z.get("direction") == candidate_direction
             for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
         )
-        # Do not publish a low-confluence continuation merely because the
-        # indicator score crossed the user's slider threshold.
-        if structure_score < 20 and technical_score < 65:
+        # Require an actual directional event (BOS/CHoCH or liquidity sweep)
+        # plus independent structural context (swing bias, FVG or Order Block).
+        # This prevents an indicator-only score such as 45/100 from publishing
+        # when market structure has not confirmed the direction.
+        has_directional_event = (
+            smart_structure.get("bos") == candidate_direction or
+            smart_structure.get("choch") == candidate_direction or
+            smart_structure.get("sweep") == candidate_direction
+        )
+        has_structural_context = (
+            smart_structure.get("bias") == candidate_direction or
+            any(z and z.get("direction") == candidate_direction
+                for z in (smart_structure.get("fvg"), smart_structure.get("order_block")))
+        )
+        if structure_score < 40 or not has_directional_event or not has_structural_context:
             side = "WAIT"
 
     if use_session and not in_session:
