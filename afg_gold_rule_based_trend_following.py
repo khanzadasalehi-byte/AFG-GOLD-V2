@@ -368,6 +368,11 @@ def market_session_statuses(now_utc):
         "London–New York Overlap": overlap,}
     
 def market_session(now_utc):
+    """Return the visible session and whether the session filter permits trading.
+
+    Asia, London, New York, and the London–New York overlap are all eligible
+    trading sessions. The session filter only blocks times outside these sessions.
+    """
     statuses = market_session_statuses(now_utc)
 
     if statuses["London–New York Overlap"]:
@@ -379,7 +384,7 @@ def market_session(now_utc):
     if statuses["Asia"]:
         return "Asia", True
 
-    return "Asia", False
+    return "OFF SESSION", False
 def gold_market_is_open(now_utc):
     """Conservative spot-gold schedule in New York time; not a holiday feed."""
     ny = now_utc.astimezone(ZoneInfo("America/New_York"))
@@ -1476,7 +1481,7 @@ min_adx = st.sidebar.slider(
     {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
     key=f"afg_min_adx_{profile.lower()}"
 )
-use_session = st.sidebar.checkbox("London / New York session filter", value=True)
+use_session = st.sidebar.checkbox("Enable session filter (Asia / London / New York)", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
 st.sidebar.caption("Profile timing: Scalping 30m · Intraday 60m · Swing 240m")
