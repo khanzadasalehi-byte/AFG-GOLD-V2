@@ -864,6 +864,40 @@ def supabase_get_signal(signal_key):
     rows = response.json()
     return rows[0] if rows else None
 
+def supabase_get_publication_cooldown(asset="XAU/USD", cooldown_minutes=45):
+    """Return remaining publication cooldown for an asset, across all profiles.
+
+    The timestamp is read from Supabase, so Refreshes and app restarts cannot
+    reset the cooldown. A database read failure is raised and must fail closed.
+    """
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to verify the publication cooldown.")
+    if not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is required to verify the publication cooldown.")
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signals",
+        params={
+            "select": "generated_at",
+            "asset": f"eq.{asset}",
+            "order": "generated_at.desc",
+            "limit": "1",
+        },
+        headers=supabase_service_headers(),
+        timeout=15,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    if not rows or not rows[0].get("generated_at"):
+        return 0
+    published_at = pd.Timestamp(rows[0]["generated_at"])
+    if published_at.tzinfo is None:
+        published_at = published_at.tz_localize("UTC")
+    else:
+        published_at = published_at.tz_convert("UTC")
+    elapsed = (datetime.now(timezone.utc) - published_at.to_pydatetime()).total_seconds()
+    return max(0, int(cooldown_minutes * 60 - elapsed + 0.999))
+
+
 def supabase_load_latest_active_signal(profile, asset="XAU/USD"):
     """Recover ACTIVE signal by BOTH asset and profile; never mix XAU with BTC."""
     if not supabase_ready():
@@ -1617,8 +1651,8 @@ except Exception as exc:
 else:
     st.session_state["_afg_data_is_fallback"] = False
 
-# The first run may make the initial decision. Later publication/lifecycle decisions
-# are rate-limited to the selected profile's validity interval.
+# Profile validity controls lifecycle review. New publications have a separate,
+# persistent 45-minute per-asset cooldown checked against Supabase below.
 _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
 _decision_due = (
@@ -1695,13 +1729,21 @@ if st.session_state.get("signal_signature") != signature:
         try:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
+            _publication_wait = supabase_get_publication_cooldown("XAU/USD", 45)
+            if _publication_wait > 0:
+                raise RuntimeError(
+                    f"PUBLICATION COOLDOWN — wait {_publication_wait // 60:02d}:{_publication_wait % 60:02d}; "
+                    "the 45-minute limit applies across all trading profiles."
+                )
             persisted = persist_market_snapshot(signal, profile, valid_minutes)
             if not persisted:
                 raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
         except Exception as db_exc:
             st.session_state["supabase_error"] = str(db_exc)
+            # Allow the same valid market setup to be reconsidered after cooldown.
+            st.session_state.pop("signal_signature", None)
             signal["side"] = "WAIT"
-            signal["reason"] = "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+            signal["reason"] = str(db_exc) if "COOLDOWN" in str(db_exc) else "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
             signal["score"] = 0
             signal["grade"] = "—"
             signal["risk_label"] = "NO TRADE"
@@ -2116,13 +2158,20 @@ if btc_signal is not None:
             try:
                 if not supabase_ready():
                     raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
+                _btc_publication_wait = supabase_get_publication_cooldown("BTC/USD", 45)
+                if _btc_publication_wait > 0:
+                    raise RuntimeError(
+                        f"BTC PUBLICATION COOLDOWN — wait {_btc_publication_wait // 60:02d}:{_btc_publication_wait % 60:02d}; "
+                        "the 45-minute limit applies across all trading profiles."
+                    )
                 _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
                 if not _btc_persisted:
                     raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
             except Exception as _btc_db_exc:
                 st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
+                st.session_state.pop("_afg_btc_signal_signature", None)
                 btc_signal["side"] = "WAIT"
-                btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+                btc_signal["reason"] = str(_btc_db_exc) if "COOLDOWN" in str(_btc_db_exc) else "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
                 btc_signal["score"] = 0
                 btc_signal["grade"] = "—"
                 btc_signal["risk_label"] = "NO TRADE"
