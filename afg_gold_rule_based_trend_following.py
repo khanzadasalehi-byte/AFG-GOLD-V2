@@ -420,7 +420,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
     closed_structure_candles = a.iloc[:-1].copy()
-    structure = analyze_smart_structure(closed_structure_candles)
+    smart_structure = analyze_smart_structure(closed_structure_candles)
 
     # Intraday retains the original seven checks. Scalping and Swing use a
     # separate ten-factor model with profile-specific weights. Every score is
@@ -513,7 +513,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         if min(len(closed_entry), len(closed_trend), len(closed_confirm)) >= 10:
             e1, e2 = closed_entry.iloc[-1], closed_entry.iloc[-2]
             t1, c1 = closed_trend.iloc[-1], closed_confirm.iloc[-1]
-            structure = closed_entry.iloc[-10:-2]
+            reversal_window = closed_entry.iloc[-10:-2]
             bullish_htf_support = (
                 (t1.ema20 > t1.ema50 or t1.close > t1.ema200)
                 or (c1.ema20 > c1.ema50)
@@ -532,13 +532,13 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             )
             bullish_rules = {
                 "Two closed candles above EMA50": e1.close > e1.ema50 and e2.close > e2.ema50,
-                "Bullish structure break": e1.close > float(structure["high"].max()),
+                "Bullish structure break": e1.close > float(reversal_window["high"].max()),
                 "Bullish momentum confirmation": e1.macd > e1.macd_signal and e1.rsi >= 50,
                 "Higher-timeframe support": bullish_htf_support and bullish_not_fully_opposed,
             }
             bearish_rules = {
                 "Two closed candles below EMA50": e1.close < e1.ema50 and e2.close < e2.ema50,
-                "Bearish structure break": e1.close < float(structure["low"].min()),
+                "Bearish structure break": e1.close < float(reversal_window["low"].min()),
                 "Bearish momentum confirmation": e1.macd < e1.macd_signal and e1.rsi <= 50,
                 "Higher-timeframe support": bearish_htf_support and bearish_not_fully_opposed,
             }
@@ -563,23 +563,23 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # closed-candle market structure. Structure contributes 30%; indicators
     # and multi-timeframe trend retain 70% of the score.
     technical_score = int(score)
-    structure_score = smart_structure_score(structure, side)
+    structure_score = smart_structure_score(smart_structure, side)
     if side in ("BUY", "SELL"):
         candidate_side = side
         candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
         score = int(round(0.70 * technical_score + 0.30 * structure_score))
-        structure_direction = "BUY" if structure.get("bos") == "BULLISH" or structure.get("sweep") == "BULLISH" else (
-            "SELL" if structure.get("bos") == "BEARISH" or structure.get("sweep") == "BEARISH" else None)
+        structure_direction = "BUY" if smart_structure.get("bos") == "BULLISH" or smart_structure.get("sweep") == "BULLISH" else (
+            "SELL" if smart_structure.get("bos") == "BEARISH" or smart_structure.get("sweep") == "BEARISH" else None)
         # A confirmed opposite break/sweep blocks chasing the old direction.
         if structure_direction and structure_direction != candidate_side and structure_score >= 45:
             side = "WAIT"
         checks = dict(checks)
-        checks["SMART structure bias aligned"] = structure.get("bias") == candidate_direction
-        checks["BOS / CHoCH confirmation"] = structure.get("bos") == candidate_direction or structure.get("choch") == candidate_direction
-        checks["Liquidity sweep confirmation"] = structure.get("sweep") == candidate_direction
+        checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
+        checks["BOS / CHoCH confirmation"] = smart_structure.get("bos") == candidate_direction or smart_structure.get("choch") == candidate_direction
+        checks["Liquidity sweep confirmation"] = smart_structure.get("sweep") == candidate_direction
         checks["FVG / Order Block confluence"] = any(
             z and z.get("direction") == candidate_direction
-            for z in (structure.get("fvg"), structure.get("order_block"))
+            for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
         )
         # Do not publish a low-confluence continuation merely because the
         # indicator score crossed the user's slider threshold.
@@ -602,8 +602,8 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # Market-entry risk uses recent candle structure plus an ATR safety buffer.
     # Limit zones are calculated separately from completed-candle support/resistance.
     closed_a = a.iloc[:-1]
-    structure = closed_a.iloc[-20:]
-    if len(structure) < 5:
+    risk_candles = closed_a.iloc[-20:]
+    if len(risk_candles) < 5:
         raise ValueError("Not enough completed candles to identify market structure.")
     # Select the nearest confirmed swing support/resistance, not the farthest
     # 20-candle extreme. This creates more genuinely reachable pullback zones.
@@ -615,8 +615,8 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
                    if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
     below = [v for v in pivot_lows[-30:] if v < price]
     above = [v for v in pivot_highs[-30:] if v > price]
-    support_level = max(below) if below else float(structure["low"].tail(12).min())
-    resistance_level = min(above) if above else float(structure["high"].tail(12).max())
+    support_level = max(below) if below else float(risk_candles["low"].tail(12).min())
+    resistance_level = min(above) if above else float(risk_candles["high"].tail(12).max())
     if side == "BUY":
         swing = float(closed_a["low"].tail(8).min())
         risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
@@ -658,13 +658,13 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "resistance_level": resistance_level,
         "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
                                     if np.isfinite(v))),
-        "structure": structure,
+        "structure": smart_structure,
         "structure_score": structure_score,
-        "structure_bias": structure.get("bias", "NEUTRAL"),
-        "limit_reference_buy": structure.get("limit_reference_buy", np.nan),
-        "limit_reference_sell": structure.get("limit_reference_sell", np.nan),
-        "limit_zone_type_buy": structure.get("buy_zone_type"),
-        "limit_zone_type_sell": structure.get("sell_zone_type"),
+        "structure_bias": smart_structure.get("bias", "NEUTRAL"),
+        "limit_reference_buy": smart_structure.get("limit_reference_buy", np.nan),
+        "limit_reference_sell": smart_structure.get("limit_reference_sell", np.nan),
+        "limit_zone_type_buy": smart_structure.get("buy_zone_type"),
+        "limit_zone_type_sell": smart_structure.get("sell_zone_type"),
         "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
