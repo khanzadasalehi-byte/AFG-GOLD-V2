@@ -83,6 +83,125 @@ def add_indicators(df):
     df["macd_signal"] = ema(df["macd"], 9)
     return df.dropna().copy()
 
+
+def analyze_smart_structure(df, lookback=80):
+    """Analyze confirmed swing structure, BOS/CHoCH, sweeps, FVG and OB.
+
+    Input must contain completed OHLC candles only. A two-candle right-side
+    confirmation is used for swing points to avoid treating unfinished pivots
+    as confirmed structure.
+    """
+    empty = {
+        "bias": "NEUTRAL", "bos": None, "choch": None,
+        "sweep": None, "fvg": None, "order_block": None,
+        "last_swing_high": np.nan, "last_swing_low": np.nan,
+        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
+    }
+    if df is None or len(df) < 12:
+        return empty
+    data = df.tail(lookback).copy().reset_index(drop=True)
+    highs = pd.to_numeric(data["high"], errors="coerce").to_numpy(dtype=float)
+    lows = pd.to_numeric(data["low"], errors="coerce").to_numpy(dtype=float)
+    opens = pd.to_numeric(data["open"], errors="coerce").to_numpy(dtype=float)
+    closes = pd.to_numeric(data["close"], errors="coerce").to_numpy(dtype=float)
+    n = len(data)
+    swing_highs, swing_lows = [], []
+    for i in range(2, n - 2):
+        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3]):
+            swing_highs.append((i, float(highs[i])))
+        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3]):
+            swing_lows.append((i, float(lows[i])))
+    if not swing_highs or not swing_lows:
+        return empty
+    last_sh_i, last_sh = swing_highs[-1]
+    last_sl_i, last_sl = swing_lows[-1]
+    last_close, last_high, last_low = float(closes[-1]), float(highs[-1]), float(lows[-1])
+
+    # Structural bias requires both sides of the swing sequence to agree.
+    bias = "NEUTRAL"
+    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
+        hh = swing_highs[-1][1] > swing_highs[-2][1]
+        hl = swing_lows[-1][1] > swing_lows[-2][1]
+        lh = swing_highs[-1][1] < swing_highs[-2][1]
+        ll = swing_lows[-1][1] < swing_lows[-2][1]
+        if hh and hl:
+            bias = "BULLISH"
+        elif lh and ll:
+            bias = "BEARISH"
+
+    bos = "BULLISH" if last_close > last_sh else "BEARISH" if last_close < last_sl else None
+    choch = bos if ((bias == "BEARISH" and bos == "BULLISH") or
+                    (bias == "BULLISH" and bos == "BEARISH")) else None
+    sweep = ("BULLISH" if last_low < last_sl and last_close > last_sl else
+             "BEARISH" if last_high > last_sh and last_close < last_sh else None)
+
+    # Three-candle fair-value gap, retaining the most recent directional zone.
+    fvg = None
+    for i in range(n - 1, max(1, n - 13), -1):
+        if i < 2:
+            continue
+        if lows[i] > highs[i-2]:
+            fvg = {"direction": "BULLISH", "low": float(highs[i-2]), "high": float(lows[i])}
+            break
+        if highs[i] < lows[i-2]:
+            fvg = {"direction": "BEARISH", "low": float(highs[i]), "high": float(lows[i-2])}
+            break
+
+    # Last opposing candle before a confirmed break/sweep is the candidate OB.
+    order_block = None
+    event_direction = bos or sweep
+    if event_direction == "BULLISH":
+        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] < opens[i]]
+        if candidates:
+            j = candidates[-1]
+            order_block = {"direction": "BULLISH", "low": float(lows[j]), "high": float(highs[j])}
+    elif event_direction == "BEARISH":
+        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] > opens[i]]
+        if candidates:
+            j = candidates[-1]
+            order_block = {"direction": "BEARISH", "low": float(lows[j]), "high": float(highs[j])}
+
+    buy_refs, sell_refs = [], []
+    for zone in (order_block, fvg):
+        if not zone:
+            continue
+        mid = (zone["low"] + zone["high"]) / 2.0
+        if zone["direction"] == "BULLISH" and mid < last_close:
+            buy_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
+        if zone["direction"] == "BEARISH" and mid > last_close:
+            sell_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
+
+    result = dict(empty)
+    preferred_buy = next((z for z in buy_refs if z[3] == "ORDER BLOCK"), buy_refs[-1] if buy_refs else None)
+    preferred_sell = next((z for z in sell_refs if z[3] == "ORDER BLOCK"), sell_refs[-1] if sell_refs else None)
+    result.update({
+        "bias": bias, "bos": bos, "choch": choch, "sweep": sweep,
+        "fvg": fvg, "order_block": order_block,
+        "last_swing_high": last_sh, "last_swing_low": last_sl,
+        "limit_reference_buy": preferred_buy[0] if preferred_buy else np.nan,
+        "limit_reference_sell": preferred_sell[0] if preferred_sell else np.nan,
+        "buy_zone_type": preferred_buy[3] if preferred_buy else None,
+        "sell_zone_type": preferred_sell[3] if preferred_sell else None,
+    })
+    return result
+
+
+def smart_structure_score(structure, side):
+    """Directional structure-confluence score (0..100), not a win probability."""
+    if side not in ("BUY", "SELL"):
+        return 0
+    direction = "BULLISH" if side == "BUY" else "BEARISH"
+    points = 0
+    points += 20 if structure.get("bias") == direction else 0
+    points += 25 if structure.get("bos") == direction else 0
+    points += 20 if structure.get("choch") == direction else 0
+    points += 20 if structure.get("sweep") == direction else 0
+    fvg = structure.get("fvg")
+    ob = structure.get("order_block")
+    points += 10 if fvg and fvg.get("direction") == direction else 0
+    points += 5 if ob and ob.get("direction") == direction else 0
+    return int(points)
+
 # ----------------------- market data ------------------------
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -300,6 +419,8 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
+    closed_structure_candles = a.iloc[:-1].copy()
+    structure = analyze_smart_structure(closed_structure_candles)
 
     # Intraday retains the original seven checks. Scalping and Swing use a
     # separate ten-factor model with profile-specific weights. Every score is
@@ -437,6 +558,34 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         score = reversal_score
         checks = reversal_checks
         setup_type = "REVERSAL"
+
+    # SMART HYBRID: combine the existing multi-timeframe technical score with
+    # closed-candle market structure. Structure contributes 30%; indicators
+    # and multi-timeframe trend retain 70% of the score.
+    technical_score = int(score)
+    structure_score = smart_structure_score(structure, side)
+    if side in ("BUY", "SELL"):
+        candidate_side = side
+        candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
+        score = int(round(0.70 * technical_score + 0.30 * structure_score))
+        structure_direction = "BUY" if structure.get("bos") == "BULLISH" or structure.get("sweep") == "BULLISH" else (
+            "SELL" if structure.get("bos") == "BEARISH" or structure.get("sweep") == "BEARISH" else None)
+        # A confirmed opposite break/sweep blocks chasing the old direction.
+        if structure_direction and structure_direction != candidate_side and structure_score >= 45:
+            side = "WAIT"
+        checks = dict(checks)
+        checks["SMART structure bias aligned"] = structure.get("bias") == candidate_direction
+        checks["BOS / CHoCH confirmation"] = structure.get("bos") == candidate_direction or structure.get("choch") == candidate_direction
+        checks["Liquidity sweep confirmation"] = structure.get("sweep") == candidate_direction
+        checks["FVG / Order Block confluence"] = any(
+            z and z.get("direction") == candidate_direction
+            for z in (structure.get("fvg"), structure.get("order_block"))
+        )
+        # Do not publish a low-confluence continuation merely because the
+        # indicator score crossed the user's slider threshold.
+        if structure_score < 20 and technical_score < 65:
+            side = "WAIT"
+
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
@@ -509,6 +658,13 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "resistance_level": resistance_level,
         "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
                                     if np.isfinite(v))),
+        "structure": structure,
+        "structure_score": structure_score,
+        "structure_bias": structure.get("bias", "NEUTRAL"),
+        "limit_reference_buy": structure.get("limit_reference_buy", np.nan),
+        "limit_reference_sell": structure.get("limit_reference_sell", np.nan),
+        "limit_zone_type_buy": structure.get("buy_zone_type"),
+        "limit_zone_type_sell": structure.get("sell_zone_type"),
         "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
@@ -732,13 +888,17 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
     # with width scaled to current volatility rather than a hard-coded price.
     half_width = max(atr_value * 0.15, abs(market) * 0.00005)
     if side == "BUY":
-        level = float(signal.get("support_level", np.nan))
+        level = float(signal.get("limit_reference_buy", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("support_level", np.nan))
         low, high = level - half_width, level + half_width
         available = np.isfinite(level) and high < market - 0.05 * atr_value
         direction = 1
         structural_sl = low - 0.35 * atr_value
     elif side == "SELL":
-        level = float(signal.get("resistance_level", np.nan))
+        level = float(signal.get("limit_reference_sell", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("resistance_level", np.nan))
         low, high = level - half_width, level + half_width
         available = np.isfinite(level) and low > market + 0.05 * atr_value
         direction = -1
@@ -1276,6 +1436,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
+        f"Structure: {signal.get('structure_bias', 'PERSISTED')} | Structure score: {signal.get('structure_score', '—')}/100\n"
         f"Validity: {validity} minutes\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1306,7 +1467,8 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("Entry type is selected from live price and confirmed market structure; no MARKET/LIMIT quota or preference.")
+st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
+st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
 st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
@@ -1341,7 +1503,7 @@ if _last_check_label:
 # ----------------------- header -----------------------------
 
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
-st.markdown("<div class='small-muted'>ORIGINAL RULE-BASED TREND FOLLOWING · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>SMART HYBRID TREND FOLLOWING · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
 st.write("")
 session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
