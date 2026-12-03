@@ -1227,6 +1227,30 @@ def manage_active_signal(active_row, candles, now_utc):
     return active_row, {"state": "OPEN" if opened_at else "PENDING_LIMIT"}
 
 
+def is_confirmed_early_reversal(candidate, active_row, minimum_score=40):
+    """Allow early replacement only for a confirmed opposite BOS/CHoCH.
+
+    analyze_smart_structure() receives completed candles only, so this check
+    cannot react to an unfinished candle or an ordinary intrabar price spike.
+    """
+    if not isinstance(candidate, dict) or not isinstance(active_row, dict):
+        return False
+    old_side = str(active_row.get("direction", "")).upper()
+    new_side = str(candidate.get("side", "")).upper()
+    if old_side not in ("BUY", "SELL") or new_side not in ("BUY", "SELL") or new_side == old_side:
+        return False
+    if int(candidate.get("score", 0) or 0) < int(minimum_score):
+        return False
+    structure = candidate.get("structure") or {}
+    target = "BULLISH" if new_side == "BUY" else "BEARISH"
+    confirmed_choch = structure.get("choch") == target
+    confirmed_bos_with_bias = (
+        structure.get("bos") == target and structure.get("bias") == target
+    )
+    return bool((confirmed_choch or confirmed_bos_with_bias)
+                and int(candidate.get("structure_score", 0) or 0) >= 40)
+
+
 def restore_signal_snapshot(signal, snapshot):
     """Display persisted prices/metadata; never recalculate an existing snapshot."""
     signal["side"] = snapshot["direction"]
@@ -1529,6 +1553,7 @@ news_event_name = st.sidebar.text_input("News name", value="High-impact economic
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
 st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
+st.sidebar.caption("Early replacement: a confirmed opposite BOS/CHoCH on a closed candle can replace an active signal before its countdown ends.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1665,6 +1690,7 @@ if _decision_due:
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
 recovered_snapshot = None
+_early_reversal_replaced = False
 if supabase_ready():
     try:
         active_row = supabase_load_latest_active_signal(profile)
@@ -1672,6 +1698,21 @@ if supabase_ready():
             now_utc = datetime.now(timezone.utc)
             market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc)
+            if (managed_row is not None and signal.get("side") in ("BUY", "SELL")
+                    and is_confirmed_early_reversal(signal, managed_row, min_score)):
+                supabase_update_signal(managed_row["signal_key"], {
+                    "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+                    "last_review_at": now_utc.isoformat(),
+                    "last_review_reason": (
+                        "EARLY REPLACEMENT — OPPOSITE BOS/CHoCH CONFIRMED ON A CLOSED CANDLE; "
+                        "OLD SIGNAL CLOSED BEFORE EXPIRY"
+                    ),
+                })
+                managed_row = None
+                _early_reversal_replaced = True
+                _decision_due = True
+                st.session_state["_afg_last_decision_review"] = now_utc
+                st.session_state.pop("signal_signature", None)
             if managed_row is None:
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
@@ -1730,7 +1771,7 @@ if st.session_state.get("signal_signature") != signature:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
             _publication_wait = supabase_get_publication_cooldown("XAU/USD", 45)
-            if _publication_wait > 0:
+            if _publication_wait > 0 and not _early_reversal_replaced:
                 raise RuntimeError(
                     f"PUBLICATION COOLDOWN — wait {_publication_wait // 60:02d}:{_publication_wait % 60:02d}; "
                     "the 45-minute limit applies across all trading profiles."
@@ -2111,11 +2152,27 @@ if btc_signal is not None:
         st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
     _btc_recovered = None
+    _btc_early_reversal_replaced = False
     if supabase_ready():
         try:
             _btc_active_row = supabase_load_latest_active_signal(profile, asset="BTC/USD")
             if _btc_active_row:
                 _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_entry_data, _btc_now)
+                if (_btc_managed is not None and btc_signal.get("side") in ("BUY", "SELL")
+                        and is_confirmed_early_reversal(btc_signal, _btc_managed, min_score)):
+                    supabase_update_signal(_btc_managed["signal_key"], {
+                        "status": "INVALIDATED", "closed_at": _btc_now.isoformat(),
+                        "last_review_at": _btc_now.isoformat(),
+                        "last_review_reason": (
+                            "EARLY REPLACEMENT — OPPOSITE BOS/CHoCH CONFIRMED ON A CLOSED CANDLE; "
+                            "OLD SIGNAL CLOSED BEFORE EXPIRY"
+                        ),
+                    })
+                    _btc_managed = None
+                    _btc_early_reversal_replaced = True
+                    _btc_decision_due = True
+                    st.session_state["_afg_btc_last_decision_review"] = _btc_now
+                    st.session_state.pop("_afg_btc_signal_signature", None)
                 if _btc_managed is None:
                     _btc_decision_due = True
                     st.session_state["_afg_btc_last_decision_review"] = _btc_now
@@ -2165,7 +2222,7 @@ if btc_signal is not None:
                 if not supabase_ready():
                     raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
                 _btc_publication_wait = supabase_get_publication_cooldown("BTC/USD", 45)
-                if _btc_publication_wait > 0:
+                if _btc_publication_wait > 0 and not _btc_early_reversal_replaced:
                     raise RuntimeError(
                         f"BTC PUBLICATION COOLDOWN — wait {_btc_publication_wait // 60:02d}:{_btc_publication_wait % 60:02d}; "
                         "the 45-minute limit applies across all trading profiles."
