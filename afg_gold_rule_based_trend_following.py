@@ -1827,6 +1827,10 @@ accent = "#22d879" if is_buy else "#ff596d" if side == "SELL" else "#d6a944"
 bg = "#041b0d" if is_buy else "#250911" if side == "SELL" else "#211b0b"
 symbol = "🟢" if is_buy else "🔴" if side == "SELL" else "🟡"
 rr_display = signal["rr"] if side != "WAIT" else "—"
+# Never present calculated risk levels as an actionable trade while waiting.
+_display_sl = signal["sl"] if side != "WAIT" else np.nan
+_display_tps = signal["tps"] if side != "WAIT" else [np.nan, np.nan, np.nan]
+_display_invalidation = signal["invalidation"] if side != "WAIT" else np.nan
 local_generated = generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
 
 # ----------------------- main signal card -------------------
@@ -1865,7 +1869,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
-    <div style="font-size:24px;color:#ff6677;font-family:monospace;margin-top:8px">{fmt(signal['sl'])}</div>
+    <div style="font-size:24px;color:#ff6677;font-family:monospace;margin-top:8px">{fmt(_display_sl)}</div>
   </div>
   <div style="padding:18px 14px;background:#0b0713">
     <div class="small-muted" style="text-align:center;margin-bottom:15px">🎯 3-TARGET PROFIT SYSTEM</div>
@@ -1873,19 +1877,21 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
 
 tp_alloc = [50, 30, 20]
 _display_entry = float(signal.get("entry_price", signal.get("price", np.nan)))
-_display_rrs = calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
-for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, _display_rrs), start=1):
+_display_rrs = (calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
+                 if side != "WAIT" else [None, None, None])
+for i, (tp, alloc, rr) in enumerate(zip(_display_tps, tp_alloc, _display_rrs), start=1):
     if side == "WAIT":
-        hit_label, tp_value = "HIT-RATE: NOT YET MEASURED", "—"
+        hit_label, tp_value, rr_value = "NO ACTIVE TRADE", "—", "—"
     else:
         tp_value = fmt(tp)
+        rr_value = format_rr(rr)
         hit_label = "HISTORICAL HIT-RATE: NOT ENOUGH DATA"
     st.markdown(f"""
     <div style="background:#10101a;border:1px solid #26313b;border-left:4px solid #26d987;
       border-radius:14px;padding:13px 15px;margin:10px 0">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
         <span style="color:#67e6a5;font-family:monospace;font-weight:bold">TP{i} &nbsp; <span style="border:1px solid #299c68;border-radius:20px;padding:3px 8px">{alloc}%</span></span>
-        <span style="color:#ad9acb;font-family:monospace">R:R {format_rr(rr)}</span>
+        <span style="color:#ad9acb;font-family:monospace">R:R {rr_value}</span>
         <span style="color:#65e6a4;font-family:monospace;font-size:19px">{tp_value}</span>
       </div>
       <div style="height:5px;background:#24172f;border-radius:8px;margin-top:13px"></div>
@@ -1897,7 +1903,7 @@ st.markdown(f"""
   </div>
   <div style="padding:17px;background:#100b1b;border-top:1px solid #30243b">
     <div class="small-muted">INVALIDATION</div>
-    <div style="font-size:20px;color:#ff7787;font-family:monospace;margin-top:8px">{fmt(signal['invalidation'])}</div>
+    <div style="font-size:20px;color:#ff7787;font-family:monospace;margin-top:8px">{fmt(_display_invalidation)}</div>
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -2219,6 +2225,8 @@ if btc_signal is not None:
     _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
     _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
     _btc_symbol = "🟢" if _btc_side == "BUY" else "🔴" if _btc_side == "SELL" else "🟡"
+    _btc_sl_display = btc_signal["sl"] if _btc_side in ("BUY", "SELL") else np.nan
+    _btc_tps_display = btc_signal["tps"] if _btc_side in ("BUY", "SELL") else [np.nan, np.nan, np.nan]
     _btc_cols = st.columns(2)
     with _btc_cols[0]:
         st.markdown(
@@ -2229,10 +2237,10 @@ if btc_signal is not None:
             <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
             </div>
             <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
-            <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
-            TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
+            <span style="color:#ff6677">STOP LOSS: {fmt(_btc_sl_display)}</span><br>
+            TP1: {fmt(_btc_tps_display[0])} · TP2: {fmt(_btc_tps_display[1])} · TP3: {fmt(_btc_tps_display[2])}<br>
             GENERATED (KABUL): {_btc_generated_local}<br>
-            f'{valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
+            {valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}</div>
             </div>""",
             unsafe_allow_html=True,
         )
