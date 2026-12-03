@@ -86,44 +86,44 @@ def add_indicators(df):
 
 @st.cache_resource(show_spinner=False)
 def _twelve_data_throttle_state():
-    # Shared across Streamlit reruns and browser sessions in this app process.
+    # Shared cooldown and request lock across browser sessions in this app process.
     import threading
-    return {"cooldown_until": 0.0, "lock": threading.Lock(), "reason": ""}
+    return {"cooldown_until": 0.0, "lock": threading.Lock()}
 
-def _twelve_data_check_cooldown():
+
+def _twelve_data_request(url, params, timeout):
     state = _twelve_data_throttle_state()
+    # Serialize requests so simultaneous cache misses cannot hit Twelve Data together.
     with state["lock"]:
         remaining = state["cooldown_until"] - time.time()
-        reason = state.get("reason", "")
-    if remaining > 0:
-        raise RuntimeError(
-            f"Twelve Data rate limit cooldown is active ({int(remaining) + 1}s remaining). "
-            "No API request was sent; cached market data may be displayed, but do not create a fresh signal from stale data."
-        )
+        if remaining > 0:
+            raise RuntimeError(
+                f"Twelve Data cooldown is active ({int(remaining) + 1}s remaining). "
+                "No API request was sent; do not create a fresh signal from stale data."
+            )
+        response = requests.get(url, params=params, timeout=timeout)
+        if response.status_code == 429:
+            wait_seconds = 300
+            retry_after = response.headers.get("Retry-After")
+            if retry_after:
+                try:
+                    wait_seconds = max(60, min(int(float(retry_after)), 3600))
+                except (TypeError, ValueError):
+                    pass
+            state["cooldown_until"] = max(
+                state["cooldown_until"], time.time() + wait_seconds
+            )
+            raise RuntimeError(
+                f"Twelve Data rate limit (429). Requests paused for about {wait_seconds}s; "
+                "no immediate retry was sent."
+            )
+        response.raise_for_status()
+        return response
 
-def _twelve_data_start_cooldown(response):
-    # Respect Retry-After when supplied; otherwise pause all Twelve Data calls
-    # for five minutes so six symbol/timeframe calls do not immediately repeat 429.
-    wait_seconds = 300
-    retry_after = response.headers.get("Retry-After") if response is not None else None
-    if retry_after:
-        try:
-            wait_seconds = max(60, min(int(float(retry_after)), 3600))
-        except (TypeError, ValueError):
-            pass
-    state = _twelve_data_throttle_state()
-    with state["lock"]:
-        state["cooldown_until"] = max(state["cooldown_until"], time.time() + wait_seconds)
-        state["reason"] = "HTTP 429"
-    return wait_seconds
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
-    """Cache each real symbol/timeframe candle response for five minutes.
-
-    Streamlit reruns every minute for signal lifecycle timers. The cache keeps
-    those UI reruns from consuming another Twelve Data request each time.
-    """
+    """Cache real candle data for five minutes across reruns and profiles."""
     url = "https://api.twelvedata.com/time_series"
     params = {
         "symbol": symbol,
@@ -133,17 +133,7 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
         "format": "JSON",
         "timezone": "UTC",
     }
-    # Do not retry 429 immediately: retries spend more API requests while
-    # the provider is already throttling this account. A successful response
-    # is cached above and reused across Streamlit timer/widget reruns.
-    _twelve_data_check_cooldown()
-    response = requests.get(url, params=params, timeout=25)
-    if response.status_code == 429:
-        wait_seconds = _twelve_data_start_cooldown(response)
-        raise RuntimeError(
-            f"Twelve Data rate limit (429). All Twelve Data requests are paused for about {wait_seconds} seconds; no immediate retry was sent."
-        )
-    response.raise_for_status()
+    response = _twelve_data_request(url, params, 25)
     payload = response.json()
     if "values" not in payload:
         raise ValueError(payload.get("message", payload.get("code", "No candle data returned")))
@@ -154,21 +144,15 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
 
+
 @st.cache_data(ttl=60, show_spinner=False)
 def get_live_quote(api_key, symbol="XAU/USD"):
-    """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
-    _twelve_data_check_cooldown()
-    response = requests.get(
+    """Cache the live quote briefly; never substitute a candle close."""
+    response = _twelve_data_request(
         "https://api.twelvedata.com/price",
-        params={"symbol": symbol, "apikey": api_key},
-        timeout=15,
+        {"symbol": symbol, "apikey": api_key},
+        15,
     )
-    if response.status_code == 429:
-        wait_seconds = _twelve_data_start_cooldown(response)
-        raise RuntimeError(
-            f"Twelve Data rate limit (429). All Twelve Data requests are paused for about {wait_seconds} seconds; no immediate retry was sent."
-        )
-    response.raise_for_status()
     payload = response.json()
     if "price" not in payload:
         raise ValueError(payload.get("message", payload.get("code", "Live quote unavailable")))
@@ -176,6 +160,7 @@ def get_live_quote(api_key, symbol="XAU/USD"):
     if not np.isfinite(value) or value <= 0:
         raise ValueError("Twelve Data returned an invalid live quote.")
     return value, datetime.now(timezone.utc)
+
 
 def calculate_target_rrs(entry, stop, targets):
     """Return the actual 1:R for each target from the same entry and stop."""
@@ -374,41 +359,9 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         return int(round(100 * sum(w for w, ok in zip(weights, vals) if ok) / sum(weights)))
 
     buy_score, sell_score = score_rules(long_rules), score_rules(short_rules)
-
-    # Soft range filter: reduce conviction in compressed/flat conditions without
-    # hard-blocking every early trend attempt.
-    ema_spread_atr = abs(float(x.ema20) - float(x.ema50)) / atr_now
-    ema_slope_atr = abs(float(x.ema20) - float(prev.ema20)) / atr_now
-    range_market = bool(float(x.adx) < max(18.0, float(min_adx) - 2.0)
-                        and ema_spread_atr < 0.16 and ema_slope_atr < 0.10)
-    range_penalty = 8 if range_market else 0
-
-    # Soft false-breakout check: penalize a wick through the recent boundary
-    # that closes back inside, rather than using it as an automatic veto.
-    recent_closed = a.iloc[:-1]
-    breakout_window = recent_closed.iloc[-9:-1]
-    false_break_buy = False
-    false_break_sell = False
-    if len(breakout_window) >= 5:
-        prior_high = float(breakout_window.high.max())
-        prior_low = float(breakout_window.low.min())
-        upper_wick = float(x.high - max(x.open, x.close))
-        lower_wick = float(min(x.open, x.close) - x.low)
-        false_break_buy = bool(float(x.high) > prior_high and float(x.close) <= prior_high
-                               and upper_wick > max(body_ratio * candle_range, 0.0))
-        false_break_sell = bool(float(x.low) < prior_low and float(x.close) >= prior_low
-                                 and lower_wick > max(body_ratio * candle_range, 0.0))
-
-    buy_penalty = range_penalty + (8 if false_break_buy else 0)
-    sell_penalty = range_penalty + (8 if false_break_sell else 0)
-    buy_score = max(0, buy_score - buy_penalty)
-    sell_score = max(0, sell_score - sell_penalty)
     side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     score = max(buy_score, sell_score) if side != "WAIT" else 0
     checks = dict(long_rules if side == "BUY" else short_rules if side == "SELL" else {})
-    checks.update({"Range conditions detected (soft penalty)": range_market,
-                   "Possible false BUY breakout (soft penalty)": false_break_buy,
-                   "Possible false SELL breakout (soft penalty)": false_break_sell})
     setup_mode = "TREND"
     entry_checks = {}
 
@@ -440,20 +393,18 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             impulse = bool(impulse_break and impulse_close and impulse_strength and bearish_htf
                            and x.macd < x.macd_signal and x.rsi <= 48)
             htf_aligned = bearish_htf
-        # Early-entry checks are now advisory, not a hard veto. The weighted
-        # Rule-Based Trend score and the final minimum-score gate decide whether
-        # a setup is publishable; this avoids rejecting valid trend starts just
-        # because the candle has not yet met every strict impulse/pullback test.
-        setup_mode = "EARLY TREND IMPULSE" if impulse else "TREND CONTINUATION" if continuation else "TREND EARLY WATCH"
+        setup_mode = "EARLY TREND IMPULSE" if impulse else "TREND CONTINUATION" if continuation else "WAIT"
         entry_checks = {
             f"{trend_label} + {confirm_label} trend aligned": bool(htf_aligned),
             f"{entry_label} closed-candle breakout": bool(impulse_break),
             "Impulse candle strength": bool(impulse_strength),
             "Close near directional candle extreme": bool(impulse_close),
             "EMA20 pullback and reclaim": bool(continuation),
-            "Early trend entry evidence": bool(impulse or continuation),
+            "Valid trend entry (impulse OR continuation)": bool(impulse or continuation),
         }
         checks.update(entry_checks)
+        if not (impulse or continuation):
+            side = "WAIT"
 
     if use_session and not in_session:
         side = "WAIT"
@@ -507,6 +458,9 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         if not market_open:
             reason = market_state
+        elif profile == "Intraday" and entry_checks:
+            missing = [n for n, ok in entry_checks.items() if not ok]
+            reason = "WAIT — TREND ENTRY CONDITIONS MISSING: " + ", ".join(missing[:3])
         else:
             reason = "WAIT FOR A VALID RULE-BASED TREND SETUP"
 
@@ -963,28 +917,6 @@ def terminal_trade_event(active_row, candles):
                 return {"status": "INVALIDATED", "reason": "STOP LOSS HIT", "time": pd.Timestamp(ts).isoformat()}
             if tp_hit:
                 return {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED", "time": pd.Timestamp(ts).isoformat()}
-
-        # Smart trend exit: act only after two completed candles confirm loss of
-        # the entry direction (EMA20 cross + MACD reversal + weakening ADX).
-        # This tracks the signal lifecycle; it cannot close a broker position.
-        analyzed_all = add_indicators(candles)
-        analyzed = analyzed_all.loc[analyzed_all.index.isin(later.index)]
-        if len(analyzed) >= 3:
-            last_two = analyzed.iloc[-2:]
-            prior_adx = float(analyzed.iloc[-3].adx)
-            adx_weakened = bool(float(last_two.iloc[-1].adx) < prior_adx
-                                and float(last_two.iloc[-1].adx) < float(last_two.iloc[0].adx))
-            if direction == "BUY":
-                reversal_confirmed = bool((last_two.close < last_two.ema20).all()
-                    and (last_two.macd < last_two.macd_signal).all() and adx_weakened)
-                exit_reason = "SMART EXIT — BULLISH TREND WEAKENED"
-            else:
-                reversal_confirmed = bool((last_two.close > last_two.ema20).all()
-                    and (last_two.macd > last_two.macd_signal).all() and adx_weakened)
-                exit_reason = "SMART EXIT — BEARISH TREND WEAKENED"
-            if reversal_confirmed:
-                return {"status": "INVALIDATED", "reason": exit_reason,
-                        "time": pd.Timestamp(last_two.index[-1]).isoformat()}
     except Exception:
         return None
     return None
@@ -992,7 +924,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"Scalping": 30, "Intraday": 30, "Swing": 30}.get(str(profile), 30)
+    return {"Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
 
 
 def manage_active_signal(active_row, candles, now_utc):
@@ -1326,10 +1258,10 @@ min_adx = st.sidebar.slider(
     {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
     key=f"afg_min_adx_{profile.lower()}"
 )
-use_session = st.sidebar.checkbox("London / New York session filter", value=False)
+use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("All profiles: 30-minute signal validity · Asia, London, New York and overlap sessions are allowed by default.")
+st.sidebar.caption("Intraday focus: 15M entry · 1H trend · 4H confirmation | Validity 45m. Other profiles remain available.")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
@@ -1339,7 +1271,7 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("RULE-BASED TREND FOLLOWING: early-entry evidence is advisory; range and false-breakout checks apply soft score penalties, not automatic vetoes.")
+st.sidebar.caption("RULE-BASED TREND FOLLOWING: EMA trend alignment + ADX + RSI + MACD + ATR. Intraday entries use confirmed trend impulse OR EMA20 pullback continuation.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1419,8 +1351,8 @@ try:
         }
         entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
         entry_data = get_candles(api_key, entry_tf, 500)
-        trend_data = get_candles(api_key, trend_tf, 500)
-        confirm_data = get_candles(api_key, confirm_tf, 500)
+        trend_data = get_candles(api_key, trend_tf, 300)
+        confirm_data = get_candles(api_key, confirm_tf, 300)
         # Keep the most recent successful real candles in this browser session.
         # If Twelve Data throttles a later rerun, the app can still render the
         # last verified market analysis and recover its immutable Supabase signal.
@@ -1852,8 +1784,8 @@ with st.expander("Show rule-by-rule signal checklist"):
         for name, passed in signal["checks"].items():
             st.write(("✅ " if passed else "❌ ") + name)
     else:
-        st.write("No trade: the directional setup has not reached the selected minimum score, or market/data safety checks are active.")
-    st.caption("Pure Rule-Based Trend Following: EMA alignment, higher-timeframe trend, ADX, RSI, MACD and ATR scoring. Early-entry evidence is advisory; range and false-breakout checks reduce score softly. Smart exit requires two completed candles confirming EMA20/MACD reversal with weakening ADX. Score measures setup strength, not win probability.")
+        st.write("No trade: at least one required trend-following condition is not satisfied.")
+    st.caption("Pure Rule-Based Trend Following: EMA alignment, higher-timeframe trend, ADX, RSI, MACD and ATR filters. Intraday accepts a confirmed trend impulse OR EMA20 pullback/reclaim with aligned 1H + 4H trend. No Smart Hybrid, BOS/CHoCH, liquidity-sweep, FVG/Order-Block or reversal strategy is used. Score measures setup strength, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -1896,8 +1828,8 @@ _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_labe
 try:
     with st.spinner("Loading independent BTC/USD candles..."):
         _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
-        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 500, symbol="BTC/USD")
-        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 500, symbol="BTC/USD")
+        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
+        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
         btc_signal = build_signal(
             _btc_entry_data, _btc_trend_data, _btc_confirm_data,
             min_adx, min_score, use_session,
