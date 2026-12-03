@@ -84,127 +84,6 @@ def add_indicators(df):
     return df.dropna().copy()
 
 
-def analyze_smart_structure(df, lookback=80):
-    """Analyze confirmed swing structure, BOS/CHoCH, sweeps, FVG and OB.
-
-    Input must contain completed OHLC candles only. A two-candle right-side
-    confirmation is used for swing points to avoid treating unfinished pivots
-    as confirmed structure.
-    """
-    empty = {
-        "bias": "NEUTRAL", "bos": None, "choch": None,
-        "sweep": None, "fvg": None, "order_block": None,
-        "last_swing_high": np.nan, "last_swing_low": np.nan,
-        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
-    }
-    if df is None or len(df) < 12:
-        return empty
-    data = df.tail(lookback).copy().reset_index(drop=True)
-    highs = pd.to_numeric(data["high"], errors="coerce").to_numpy(dtype=float)
-    lows = pd.to_numeric(data["low"], errors="coerce").to_numpy(dtype=float)
-    opens = pd.to_numeric(data["open"], errors="coerce").to_numpy(dtype=float)
-    closes = pd.to_numeric(data["close"], errors="coerce").to_numpy(dtype=float)
-    n = len(data)
-    swing_highs, swing_lows = [], []
-    for i in range(2, n - 2):
-        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3]):
-            swing_highs.append((i, float(highs[i])))
-        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3]):
-            swing_lows.append((i, float(lows[i])))
-    if not swing_highs or not swing_lows:
-        return empty
-    last_sh_i, last_sh = swing_highs[-1]
-    last_sl_i, last_sl = swing_lows[-1]
-    last_close, last_high, last_low = float(closes[-1]), float(highs[-1]), float(lows[-1])
-
-    # Structural bias requires both sides of the swing sequence to agree.
-    bias = "NEUTRAL"
-    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
-        hh = swing_highs[-1][1] > swing_highs[-2][1]
-        hl = swing_lows[-1][1] > swing_lows[-2][1]
-        lh = swing_highs[-1][1] < swing_highs[-2][1]
-        ll = swing_lows[-1][1] < swing_lows[-2][1]
-        if hh and hl:
-            bias = "BULLISH"
-        elif lh and ll:
-            bias = "BEARISH"
-
-    bos = "BULLISH" if last_close > last_sh else "BEARISH" if last_close < last_sl else None
-    choch = bos if ((bias == "BEARISH" and bos == "BULLISH") or
-                    (bias == "BULLISH" and bos == "BEARISH")) else None
-    sweep = ("BULLISH" if last_low < last_sl and last_close > last_sl else
-             "BEARISH" if last_high > last_sh and last_close < last_sh else None)
-
-    # Three-candle fair-value gap, retaining the most recent directional zone.
-    fvg = None
-    for i in range(n - 1, max(1, n - 13), -1):
-        if i < 2:
-            continue
-        if lows[i] > highs[i-2]:
-            fvg = {"direction": "BULLISH", "low": float(highs[i-2]), "high": float(lows[i])}
-            break
-        if highs[i] < lows[i-2]:
-            fvg = {"direction": "BEARISH", "low": float(highs[i]), "high": float(lows[i-2])}
-            break
-
-    # Last opposing candle before a confirmed break/sweep is the candidate OB.
-    order_block = None
-    event_direction = bos or sweep
-    if event_direction == "BULLISH":
-        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] < opens[i]]
-        if candidates:
-            j = candidates[-1]
-            order_block = {"direction": "BULLISH", "low": float(lows[j]), "high": float(highs[j])}
-    elif event_direction == "BEARISH":
-        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] > opens[i]]
-        if candidates:
-            j = candidates[-1]
-            order_block = {"direction": "BEARISH", "low": float(lows[j]), "high": float(highs[j])}
-
-    buy_refs, sell_refs = [], []
-    for zone in (order_block, fvg):
-        if not zone:
-            continue
-        mid = (zone["low"] + zone["high"]) / 2.0
-        if zone["direction"] == "BULLISH" and mid < last_close:
-            buy_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
-        if zone["direction"] == "BEARISH" and mid > last_close:
-            sell_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
-
-    result = dict(empty)
-    preferred_buy = next((z for z in buy_refs if z[3] == "ORDER BLOCK"), buy_refs[-1] if buy_refs else None)
-    preferred_sell = next((z for z in sell_refs if z[3] == "ORDER BLOCK"), sell_refs[-1] if sell_refs else None)
-    result.update({
-        "bias": bias, "bos": bos, "choch": choch, "sweep": sweep,
-        "fvg": fvg, "order_block": order_block,
-        "last_swing_high": last_sh, "last_swing_low": last_sl,
-        "limit_reference_buy": preferred_buy[0] if preferred_buy else np.nan,
-        "limit_reference_sell": preferred_sell[0] if preferred_sell else np.nan,
-        "buy_zone_type": preferred_buy[3] if preferred_buy else None,
-        "sell_zone_type": preferred_sell[3] if preferred_sell else None,
-    })
-    return result
-
-
-def smart_structure_score(structure, side):
-    """Directional structure-confluence score (0..100), not a win probability.
-
-    BOS and CHoCH can describe the same break, so they share one score bucket
-    instead of being double-counted as two independent confirmations.
-    """
-    if side not in ("BUY", "SELL"):
-        return 0
-    direction = "BULLISH" if side == "BUY" else "BEARISH"
-    points = 20 if structure.get("bias") == direction else 0
-    points += 25 if (structure.get("bos") == direction or
-                     structure.get("choch") == direction) else 0
-    points += 20 if structure.get("sweep") == direction else 0
-    fvg = structure.get("fvg")
-    ob = structure.get("order_block")
-    points += 15 if fvg and fvg.get("direction") == direction else 0
-    points += 20 if ob and ob.get("direction") == direction else 0
-    return int(points)
-
 # ----------------------- market data ------------------------
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -249,39 +128,6 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     return df.sort_values("datetime").set_index("datetime")
 
 
-@st.cache_data(ttl=45, show_spinner=False)
-def get_m1_candles(api_key, interval, outputsize=500):
-    """Fresh XAU/USD candles for the independent M1 profile (45s cache)."""
-    url = "https://api.twelvedata.com/time_series"
-    params = {"symbol": "XAU/USD", "interval": interval, "outputsize": outputsize,
-              "apikey": api_key, "format": "JSON", "timezone": "UTC"}
-    response = None
-    for attempt in range(3):
-        response = requests.get(url, params=params, timeout=25)
-        if response.status_code != 429:
-            break
-        retry_after = response.headers.get("Retry-After")
-        try:
-            wait_seconds = float(retry_after) if retry_after else 20 * (attempt + 1)
-        except (TypeError, ValueError):
-            wait_seconds = 20 * (attempt + 1)
-        if attempt < 2:
-            time.sleep(min(max(wait_seconds, 5), 60))
-    if response is None:
-        raise RuntimeError("Twelve Data did not return a response")
-    if response.status_code == 429:
-        raise RuntimeError("Twelve Data rate limit (429). Wait before retrying M1 data.")
-    response.raise_for_status()
-    payload = response.json()
-    if "values" not in payload:
-        raise ValueError(payload.get("message", payload.get("code", "No M1 candle data returned")))
-    df = pd.DataFrame(payload["values"])
-    for col in ("open", "high", "low", "close"):
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
-    df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
-    return df.sort_values("datetime").set_index("datetime")
-
 @st.cache_data(ttl=15, show_spinner=False)
 def get_live_quote(api_key, symbol="XAU/USD"):
     """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
@@ -321,12 +167,12 @@ def format_rr(value):
 
 
 def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
-    """Build three progressive targets using risk, ATR and nearby confirmed structure."""
+    """Build three progressive targets using risk, ATR and nearby swing levels."""
     risk = abs(float(entry) - float(stop))
     atr_value = max(float(atr_value), 1e-9)
     if not np.isfinite(risk) or risk <= 0:
         raise ValueError("Cannot calculate targets without a valid stop distance.")
-    # Minimum progressions; structure may provide a nearer realistic level,
+    # Minimum progressions; nearby swing levels may provide a nearer realistic level,
     # but never below these risk/volatility floors.
     floors = [max(1.0 * risk, 0.8 * atr_value),
               max(1.8 * risk, 1.6 * atr_value),
@@ -442,205 +288,53 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
                  entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD"):
-    """Profile-independent rule engine; preserves the original 7-rule Intraday logic."""
-    a = add_indicators(entry_df)
-    b = add_indicators(trend_df)
-    c = add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 5:
-        raise ValueError("Not enough historical candles for indicator calculations.")
+    """Single Rule-Based Trend Following engine shared by every time profile.
 
-    # Use only completed candles for signal scoring and price levels.
-    # The newest row from Twelve Data may still be forming.
-    x, p = a.iloc[-2], a.iloc[-3]
+    Profiles change candle horizons and holding time only; they do not select
+    different strategies. Decisions use completed candles only.
+    """
+    a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
+    if min(len(a), len(b), len(c)) < 5:
+        raise ValueError("Not enough indicator-ready candles for trend confirmation.")
+
+    x, prev = a.iloc[-2], a.iloc[-3]
     one, four = b.iloc[-2], c.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    closed_structure_candles = a.iloc[:-1].copy()
-    smart_structure = analyze_smart_structure(closed_structure_candles)
 
-    # Intraday retains the original seven checks. Scalping and Swing use a
-    # separate ten-factor model with profile-specific weights. Every score is
-    # normalized to 0..100 and a signal is allowed at or above the selected threshold (>=).
-    if profile == "Intraday":
-        long_checks = {
-            f"{trend_label} bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
-            f"{confirm_label} bullish trend": four.ema20 > four.ema50,
-            f"{entry_label} EMA alignment": x.ema20 > x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bullish momentum": 50 <= x.rsi <= 72,
-            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
-            f"Price above {entry_label} EMA20": x.close > x.ema20,
-        }
-        short_checks = {
-            f"{trend_label} bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
-            f"{confirm_label} bearish trend": four.ema20 < four.ema50,
-            f"{entry_label} EMA alignment": x.ema20 < x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bearish momentum": 28 <= x.rsi <= 50,
-            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
-            f"Price below {entry_label} EMA20": x.close < x.ema20,
-        }
-        # Intraday score weights reflect the relative value of each independent
-        # confirmation; the displayed score is setup quality, not win probability.
-        weights = {
-            list(long_checks)[0]: 2.0,  # higher-timeframe trend
-            list(long_checks)[1]: 2.0,  # confirmation timeframe
-            list(long_checks)[2]: 1.0,  # entry timeframe alignment
-            list(long_checks)[3]: 1.5,  # ADX strength
-            list(long_checks)[4]: 1.0,  # RSI momentum
-            list(long_checks)[5]: 1.5,  # closed-candle confirmation
-            list(long_checks)[6]: 1.0,  # price vs EMA20
-        }
-    else:
-        # Different weighting by holding horizon: fast momentum matters more
-        # for Scalping; higher-timeframe structure matters more for Swing.
-        base_rules_long = {
-            f"{trend_label} EMA20 > EMA50": one.ema20 > one.ema50,
-            f"{trend_label} price > EMA200": one.close > one.ema200,
-            f"{confirm_label} EMA20 > EMA50": four.ema20 > four.ema50,
-            f"{entry_label} EMA20 > EMA50": x.ema20 > x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bullish momentum": 50 <= x.rsi <= 72,
-            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
-            "Price above EMA20": x.close > x.ema20,
-            "MACD bullish confirmation": x.macd > x.macd_signal,
-            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
-        }
-        base_rules_short = {
-            f"{trend_label} EMA20 < EMA50": one.ema20 < one.ema50,
-            f"{trend_label} price < EMA200": one.close < one.ema200,
-            f"{confirm_label} EMA20 < EMA50": four.ema20 < four.ema50,
-            f"{entry_label} EMA20 < EMA50": x.ema20 < x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bearish momentum": 28 <= x.rsi <= 50,
-            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
-            "Price below EMA20": x.close < x.ema20,
-            "MACD bearish confirmation": x.macd < x.macd_signal,
-            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
-        }
-        if profile == "Scalping":
-            weights = {k: w for k, w in zip(base_rules_long, (1.0, 0.5, 0.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.0))}
-        else:  # Swing
-            weights = {k: w for k, w in zip(base_rules_long, (1.5, 2.0, 2.0, 0.75, 0.75, 0.75, 0.5, 0.75, 0.75, 0.75))}
-        long_checks, short_checks = base_rules_long, base_rules_short
+    long_checks = {
+        f"{trend_label} bullish trend (EMA20 > EMA50)": one.ema20 > one.ema50,
+        f"{trend_label} price above EMA200": one.close > one.ema200,
+        f"{confirm_label} bullish trend (EMA20 > EMA50)": four.ema20 > four.ema50,
+        f"{entry_label} bullish EMA alignment": x.ema9 > x.ema20 > x.ema50,
+        "ADX confirms trend strength": x.adx >= min_adx,
+        "RSI bullish momentum": 50 <= x.rsi <= 72,
+        "MACD bullish momentum": x.macd > x.macd_signal,
+        "Closed bullish continuation candle": x.close > x.open and x.close > prev.high,
+        "Price holds above EMA20": x.close > x.ema20,
+    }
+    short_checks = {
+        f"{trend_label} bearish trend (EMA20 < EMA50)": one.ema20 < one.ema50,
+        f"{trend_label} price below EMA200": one.close < one.ema200,
+        f"{confirm_label} bearish trend (EMA20 < EMA50)": four.ema20 < four.ema50,
+        f"{entry_label} bearish EMA alignment": x.ema9 < x.ema20 < x.ema50,
+        "ADX confirms trend strength": x.adx >= min_adx,
+        "RSI bearish momentum": 28 <= x.rsi <= 50,
+        "MACD bearish momentum": x.macd < x.macd_signal,
+        "Closed bearish continuation candle": x.close < x.open and x.close < prev.low,
+        "Price holds below EMA20": x.close < x.ema20,
+    }
+    # One fixed scoring model for Scalping, Intraday and Swing.
+    weights = (1.5, 1.5, 1.5, 1.25, 1.5, 1.0, 1.0, 1.25, 1.0)
+    def score_rules(rules):
+        values = list(rules.values())
+        return int(round(100 * sum(w for w, passed in zip(weights, values) if passed) / sum(weights)))
 
-    def weighted_score(rules):
-        # Rule names differ by direction; pair weights and booleans by their
-        # stable insertion order rather than dictionary key text.
-        weight_values = list(weights.values())
-        passed_values = list(rules.values())
-        total = sum(weight_values)
-        return (sum(w for w, passed in zip(weight_values, passed_values) if passed) / total * 100) if total else 0
-
-    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
+    long_score, short_score = score_rules(long_checks), score_rules(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
+    score = max(long_score, short_score) if side != "WAIT" else 0
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-
-    # A reversal setup is allowed alongside trend-following setups, but it
-    # must pass a separate strict confirmation on CLOSED candles. This lets
-    # the system catch an early structural turn without accepting a lone wick.
-    reversal_confirmed_for = None
-    reversal_score = 0
-    reversal_checks = {}
-    if min(len(a), len(b), len(c)) >= 12:
-        closed_entry = a.iloc[:-1]
-        closed_trend = b.iloc[:-1]
-        closed_confirm = c.iloc[:-1]
-        if min(len(closed_entry), len(closed_trend), len(closed_confirm)) >= 10:
-            e1, e2 = closed_entry.iloc[-1], closed_entry.iloc[-2]
-            t1, c1 = closed_trend.iloc[-1], closed_confirm.iloc[-1]
-            reversal_window = closed_entry.iloc[-10:-2]
-            bullish_htf_support = (
-                (t1.ema20 > t1.ema50 or t1.close > t1.ema200)
-                or (c1.ema20 > c1.ema50)
-            )
-            bearish_htf_support = (
-                (t1.ema20 < t1.ema50 or t1.close < t1.ema200)
-                or (c1.ema20 < c1.ema50)
-            )
-            bullish_not_fully_opposed = not (
-                t1.ema20 < t1.ema50 and t1.close < t1.ema200
-                and c1.ema20 < c1.ema50
-            )
-            bearish_not_fully_opposed = not (
-                t1.ema20 > t1.ema50 and t1.close > t1.ema200
-                and c1.ema20 > c1.ema50
-            )
-            bullish_rules = {
-                "Two closed candles above EMA50": e1.close > e1.ema50 and e2.close > e2.ema50,
-                "Bullish structure break": e1.close > float(reversal_window["high"].max()),
-                "Bullish momentum confirmation": e1.macd > e1.macd_signal and e1.rsi >= 50,
-                "Higher-timeframe support": bullish_htf_support and bullish_not_fully_opposed,
-            }
-            bearish_rules = {
-                "Two closed candles below EMA50": e1.close < e1.ema50 and e2.close < e2.ema50,
-                "Bearish structure break": e1.close < float(reversal_window["low"].min()),
-                "Bearish momentum confirmation": e1.macd < e1.macd_signal and e1.rsi <= 50,
-                "Higher-timeframe support": bearish_htf_support and bearish_not_fully_opposed,
-            }
-            bull_rev_score = int(round(100 * sum(bullish_rules.values()) / len(bullish_rules)))
-            bear_rev_score = int(round(100 * sum(bearish_rules.values()) / len(bearish_rules)))
-            if bull_rev_score >= 75 and bull_rev_score > bear_rev_score:
-                reversal_confirmed_for, reversal_score, reversal_checks = "BUY", bull_rev_score, bullish_rules
-            elif bear_rev_score >= 75 and bear_rev_score > bull_rev_score:
-                reversal_confirmed_for, reversal_score, reversal_checks = "SELL", bear_rev_score, bearish_rules
-
-    score = int(round(min(100, max(long_score, short_score)))) if side != "WAIT" else 0
-    setup_type = "TREND"
-    # A confirmed reversal may override the ordinary trend vote. The reversal
-    # score is based on four explicit confirmations, not a win-probability claim.
-    if reversal_confirmed_for and reversal_score >= min_score:
-        side = reversal_confirmed_for
-        score = reversal_score
-        checks = reversal_checks
-        setup_type = "REVERSAL"
-
-    # SMART HYBRID: combine the existing multi-timeframe technical score with
-    # closed-candle market structure. Structure contributes 30%; indicators
-    # and multi-timeframe trend retain 70% of the score.
-    technical_score = int(score)
-    structure_score = smart_structure_score(smart_structure, side)
-    if side in ("BUY", "SELL"):
-        candidate_side = side
-        candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
-        score = int(round(0.70 * technical_score + 0.30 * structure_score))
-        structure_direction = "BUY" if (
-            smart_structure.get("bos") == "BULLISH" or
-            smart_structure.get("choch") == "BULLISH" or
-            smart_structure.get("sweep") == "BULLISH"
-        ) else "SELL" if (
-            smart_structure.get("bos") == "BEARISH" or
-            smart_structure.get("choch") == "BEARISH" or
-            smart_structure.get("sweep") == "BEARISH"
-        ) else None
-        # A confirmed opposite break/sweep blocks chasing the old direction.
-        if structure_direction and structure_direction != candidate_side and structure_score >= 40:
-            side = "WAIT"
-        checks = dict(checks)
-        checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
-        checks["BOS / CHoCH confirmation"] = smart_structure.get("bos") == candidate_direction or smart_structure.get("choch") == candidate_direction
-        checks["Liquidity sweep confirmation"] = smart_structure.get("sweep") == candidate_direction
-        checks["FVG / Order Block confluence"] = any(
-            z and z.get("direction") == candidate_direction
-            for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
-        )
-        # Require an actual directional event (BOS/CHoCH or liquidity sweep)
-        # plus independent structural context (swing bias, FVG or Order Block).
-        # This prevents an indicator-only score such as 45/100 from publishing
-        # when market structure has not confirmed the direction.
-        has_directional_event = (
-            smart_structure.get("bos") == candidate_direction or
-            smart_structure.get("choch") == candidate_direction or
-            smart_structure.get("sweep") == candidate_direction
-        )
-        has_structural_context = (
-            smart_structure.get("bias") == candidate_direction or
-            any(z and z.get("direction") == candidate_direction
-                for z in (smart_structure.get("fvg"), smart_structure.get("order_block")))
-        )
-        if structure_score < 40 or not has_directional_event or not has_structural_context:
-            side = "WAIT"
 
     if use_session and not in_session:
         side = "WAIT"
@@ -651,43 +345,34 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     if side == "WAIT":
         score = 0
 
-    price = float(x.close)
-    volatility = float(x.atr)
+    price, volatility = float(x.close), float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated from the returned candles.")
-    # Market-entry risk uses recent candle structure plus an ATR safety buffer.
-    # Limit zones are calculated separately from completed-candle support/resistance.
-    closed_a = a.iloc[:-1]
-    risk_candles = closed_a.iloc[-20:]
+    closed = a.iloc[:-1]
+    risk_candles = closed.iloc[-20:]
     if len(risk_candles) < 5:
-        raise ValueError("Not enough completed candles to identify market structure.")
-    # Select the nearest confirmed swing support/resistance, not the farthest
-    # 20-candle extreme. This creates more genuinely reachable pullback zones.
-    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [lows[i] for i in range(2, len(lows)-2)
+        raise ValueError("Not enough completed candles to calculate risk levels.")
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [float(lows[i]) for i in range(2, len(lows)-2)
                   if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
-    pivot_highs = [highs[i] for i in range(2, len(highs)-2)
+    pivot_highs = [float(highs[i]) for i in range(2, len(highs)-2)
                    if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
     below = [v for v in pivot_lows[-30:] if v < price]
     above = [v for v in pivot_highs[-30:] if v > price]
-    support_level = max(below) if below else float(risk_candles["low"].tail(12).min())
-    resistance_level = min(above) if above else float(risk_candles["high"].tail(12).max())
+    support = max(below) if below else float(risk_candles["low"].tail(12).min())
+    resistance = min(above) if above else float(risk_candles["high"].tail(12).max())
+
     if side == "BUY":
-        swing = float(closed_a["low"].tail(8).min())
+        swing = float(closed["low"].tail(8).min())
         risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        sl = price - risk
-        entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
-        direction = 1
+        sl, direction = price - risk, 1
     elif side == "SELL":
-        swing = float(closed_a["high"].tail(8).max())
+        swing = float(closed["high"].tail(8).max())
         risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        sl = price + risk
-        entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
-        direction = -1
+        sl, direction = price + risk, -1
     else:
-        sl = risk = entry_low = entry_high = np.nan
-        direction = 0
+        sl, direction = np.nan, 0
     if side != "WAIT":
         tps = adaptive_targets(price, sl, direction, volatility,
                                [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)])
@@ -696,168 +381,34 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         invalidation = sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
-        if setup_type == "REVERSAL":
-            reason = "REVERSAL CONFIRMED — CLOSED-CANDLE STRUCTURE + MOMENTUM"
-        else:
-            reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
+        reason = "RULE-BASED TREND CONFIRMED" if score >= 80 else "TREND RULES ALIGNED"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
+
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
-        "price": price, "entry_low": entry_low, "entry_high": entry_high,
+        "price": price, "entry_low": price - 0.12 * volatility if side != "WAIT" else np.nan,
+        "entry_high": price + 0.12 * volatility if side != "WAIT" else np.nan,
         "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
         "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
-        "atr": volatility, "support_level": support_level,
-        "resistance_level": resistance_level,
-        "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
-                                    if np.isfinite(v))),
-        "structure": smart_structure,
-        "structure_score": structure_score,
-        "structure_bias": smart_structure.get("bias", "NEUTRAL"),
-        "limit_reference_buy": smart_structure.get("limit_reference_buy", np.nan),
-        "limit_reference_sell": smart_structure.get("limit_reference_sell", np.nan),
-        "limit_zone_type_buy": smart_structure.get("buy_zone_type"),
-        "limit_zone_type_sell": smart_structure.get("sell_zone_type"),
+        "atr": volatility, "support_level": support, "resistance_level": resistance,
+        "target_levels": sorted(set(pivot_lows[-30:] + pivot_highs[-30:])),
+        # Compatibility fields: pullback LIMIT zones now use ordinary swing
+        # support/resistance, never BOS/CHoCH, sweeps, FVG or order blocks.
+        "limit_reference_buy": support, "limit_reference_sell": resistance,
+        "structure": {}, "structure_score": 0, "structure_bias": "NOT USED",
+        "limit_zone_type_buy": "SWING SUPPORT", "limit_zone_type_sell": "SWING RESISTANCE",
         "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
-        "profile": profile,
-        "trend_label": trend_label, "confirm_label": confirm_label,
-        "reversal_confirmed_for": reversal_confirmed_for,
-        "setup_type": setup_type if side != "WAIT" else "WAIT",
-        "candle_time": a.index[-2],
-        "signal_number": None,
-    }
-
-
-def build_m1_signal(entry_df, trend_df, confirm_df, min_adx=18, min_score=65):
-    """Independent XAU M1 engine: 1m trigger, 5m/15m directional agreement.
-
-    Only closed candles are evaluated. Conflicting higher timeframes, weak
-    structure, excessive stop distance, and poor RR all result in WAIT.
-    """
-    a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 30:
-        raise ValueError("M1 requires at least 30 indicator-ready candles on 1m, 5m and 15m.")
-    x, prev = a.iloc[-2], a.iloc[-3]
-    t, h = b.iloc[-2], c.iloc[-2]
-    now = datetime.now(timezone.utc)
-    session, _ = market_session(now)
-    market_open, market_state = gold_market_is_open(now)
-    closed = a.iloc[:-1]
-    structure = analyze_smart_structure(closed, lookback=100)
-
-    bull5 = bool(t.ema20 > t.ema50 and t.close > t.ema200)
-    bull15 = bool(h.ema20 > h.ema50 and h.close > h.ema200)
-    bear5 = bool(t.ema20 < t.ema50 and t.close < t.ema200)
-    bear15 = bool(h.ema20 < h.ema50 and h.close < h.ema200)
-    ema_bull = bool(x.ema20 > x.ema50 and x.close > x.ema20)
-    ema_bear = bool(x.ema20 < x.ema50 and x.close < x.ema20)
-    pullback_buy = bool(x.low <= x.ema20 + 0.15*x.atr and x.close > x.ema9 if "ema9" in x.index else x.low <= x.ema20 + 0.15*x.atr and x.close > x.ema20)
-    pullback_sell = bool(x.high >= x.ema20 - 0.15*x.atr and x.close < x.ema20)
-    momentum_buy = bool(52 <= x.rsi <= 70 and x.macd > x.macd_signal)
-    momentum_sell = bool(30 <= x.rsi <= 48 and x.macd < x.macd_signal)
-    adx_ok = bool(x.adx >= max(float(min_adx), 18.0))
-    recent = closed.tail(8)
-    break_buy = bool(x.close > float(recent["high"].iloc[:-1].max()))
-    break_sell = bool(x.close < float(recent["low"].iloc[:-1].min()))
-    candle_buy = bool(x.close > x.open and x.close > prev.high)
-    candle_sell = bool(x.close < x.open and x.close < prev.low)
-
-    buy_checks = {
-        "5M bullish trend": bull5, "15M bullish trend": bull15,
-        "1M EMA 20/50 alignment": ema_bull, "1M pullback/reclaim": pullback_buy,
-        "Bullish momentum (RSI + MACD)": momentum_buy, "ADX strength": adx_ok,
-        "Closed-candle bullish trigger": candle_buy or break_buy,
-        "Structure supports BUY": structure.get("bias") == "BULLISH" or structure.get("sweep") == "BULLISH" or structure.get("bos") == "BULLISH",
-    }
-    sell_checks = {
-        "5M bearish trend": bear5, "15M bearish trend": bear15,
-        "1M EMA 20/50 alignment": ema_bear, "1M pullback/reject": pullback_sell,
-        "Bearish momentum (RSI + MACD)": momentum_sell, "ADX strength": adx_ok,
-        "Closed-candle bearish trigger": candle_sell or break_sell,
-        "Structure supports SELL": structure.get("bias") == "BEARISH" or structure.get("sweep") == "BEARISH" or structure.get("bos") == "BEARISH",
-    }
-    weights = [2.0, 2.0, 1.0, 1.0, 1.0, 0.75, 1.25, 1.5]
-    score_buy = int(round(100*sum(w for w,v in zip(weights,buy_checks.values()) if v)/sum(weights)))
-    score_sell = int(round(100*sum(w for w,v in zip(weights,sell_checks.values()) if v)/sum(weights)))
-    side = "WAIT"
-    checks = {}
-    score = 0
-    if bull5 and bull15 and score_buy >= int(min_score) and (candle_buy or break_buy) and adx_ok:
-        side, checks, score = "BUY", buy_checks, score_buy
-    elif bear5 and bear15 and score_sell >= int(min_score) and (candle_sell or break_sell) and adx_ok:
-        side, checks, score = "SELL", sell_checks, score_sell
-    # A 5m/15m disagreement is an explicit no-trade condition.
-    if not market_open:
-        side, score, checks = "WAIT", 0, {}
-
-    price, volatility = float(x.close), float(x.atr)
-    if not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("M1 ATR is unavailable.")
-    swing_low = float(closed["low"].tail(8).min())
-    swing_high = float(closed["high"].tail(8).max())
-    support = float(closed["low"].tail(30).min())
-    resistance = float(closed["high"].tail(30).max())
-    if side == "BUY":
-        sl = swing_low - 0.20*volatility
-        risk = price-sl
-        if risk < 0.45*volatility or risk > 2.25*volatility:
-            side, score, checks = "WAIT", 0, {}
-    elif side == "SELL":
-        sl = swing_high + 0.20*volatility
-        risk = sl-price
-        if risk < 0.45*volatility or risk > 2.25*volatility:
-            side, score, checks = "WAIT", 0, {}
-    else:
-        sl, risk = np.nan, np.nan
-    if side == "WAIT":
-        sl, risk = np.nan, np.nan
-    if side in ("BUY", "SELL"):
-        direction = 1 if side == "BUY" else -1
-        entry_low, entry_high = sorted((float(x.ema20 - 0.08*volatility), float(x.ema20 + 0.08*volatility)))
-        entry_price = (entry_low+entry_high)/2
-        # Do not publish a pullback zone already invalidated by the current close.
-        if (side == "BUY" and entry_price >= price) or (side == "SELL" and entry_price <= price):
-            entry_low, entry_high = price-0.05*volatility, price+0.05*volatility
-            entry_price = price
-        tps = [entry_price + direction*risk*r for r in (1.0, 1.5, 2.0)]
-        rr_values = calculate_target_rrs(entry_price, sl, tps)
-        rr_text = format_rr(rr_values[1])
-        grade = "A" if score >= 90 else "B" if score >= 85 else "C"
-        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK"
-        reason = "M1 CONFIRMED — 5M/15M TREND + CLOSED 1M TRIGGER + STRUCTURE"
-        invalidation = sl
-    else:
-        entry_low = entry_high = entry_price = np.nan
-        tps = [np.nan, np.nan, np.nan]
-        rr_text, grade, risk_label, reason, invalidation = "—", "—", "NO TRADE", (market_state if not market_open else "WAIT — M1 TREND / ENTRY CONDITIONS NOT ALIGNED"), np.nan
-    return {
-        "side": side, "score": score, "grade": grade, "risk_label": risk_label,
-        "session": session, "market_open": market_open, "market_state": market_state,
-        "price": price, "entry_low": entry_low, "entry_high": entry_high,
-        "entry_price": entry_price, "sl": sl, "tps": tps, "rr": rr_text,
-        "invalidation": invalidation, "reason": reason, "checks": checks,
-        "rsi": float(x.rsi), "adx": float(x.adx), "atr": volatility,
-        "support_level": support, "resistance_level": resistance,
-        "target_levels": [support, resistance], "structure": structure,
-        "structure_score": smart_structure_score(structure, side),
-        "structure_bias": structure.get("bias", "NEUTRAL"),
-        "limit_reference_buy": structure.get("limit_reference_buy", np.nan),
-        "limit_reference_sell": structure.get("limit_reference_sell", np.nan),
-        "limit_zone_type_buy": structure.get("buy_zone_type"),
-        "limit_zone_type_sell": structure.get("sell_zone_type"),
-        "trend_1h": "BULLISH" if bull5 else "BEARISH" if bear5 else "MIXED",
-        "trend_4h": "BULLISH" if bull15 else "BEARISH" if bear15 else "MIXED",
-        "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20),
-        "entry_label": "1M", "profile": "M1 Smart Scalping",
-        "trend_label": "5M", "confirm_label": "15M",
+        "profile": profile, "trend_label": trend_label, "confirm_label": confirm_label,
         "reversal_confirmed_for": None, "setup_type": "TREND" if side != "WAIT" else "WAIT",
         "candle_time": a.index[-2], "signal_number": None,
     }
+
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
@@ -1063,7 +614,7 @@ def supabase_get_entry_snapshot(signal_key):
     return rows[0] if rows else None
 
 def calculate_limit_snapshot(signal, signal_key, created_at=None):
-    """Build a two-price LIMIT zone from completed-candle structure; derive SL/TP from its midpoint."""
+    """Build a two-price LIMIT zone from completed-candle swing levels."""
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
@@ -1294,7 +845,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"M1 Smart Scalping": 5, "Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
+    return {"Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
 
 
 def manage_active_signal(active_row, candles, now_utc):
@@ -1623,7 +1174,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     side = signal["side"]
     label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
     profile = str(signal.get("profile", "Intraday"))
-    profile_label = {"M1 Smart Scalping": "M1 SMART SCALPING", "Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
+    profile_label = {"Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
     validity = int(signal.get("valid_minutes", profile_validity_minutes(profile)))
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
@@ -1634,7 +1185,6 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"Structure: {signal.get('structure_bias', 'PERSISTED')} | Structure score: {signal.get('structure_score', '—')}/100\n"
         f"Validity: {validity} minutes\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1645,28 +1195,27 @@ api_key = api_key_secret or st.sidebar.text_input("Twelve Data API Key", type="p
 if api_key_secret:
     st.sidebar.success("Twelve Data API key loaded from Secrets")
 st.sidebar.markdown("### STRATEGY SETTINGS")
-profile = st.sidebar.selectbox("Trading profile", ["M1 Smart Scalping", "Scalping", "Intraday", "Swing"], index=2)
+profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
 min_score = st.sidebar.slider(
     "Minimum signal score",
-    65 if profile == "M1 Smart Scalping" else 40,
+    40,
     100,
-    65 if profile == "M1 Smart Scalping" else 40,
+    40,
     1,
     key=f"afg_min_score_{profile.lower().replace(' ', '_')}"
 )
 min_adx = st.sidebar.slider(
     "Minimum ADX trend strength", 10, 35,
-    {"M1 Smart Scalping": 18, "Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
+    {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
     key=f"afg_min_adx_{profile.lower()}"
 )
 use_session = st.sidebar.checkbox(
-    "Session filter disabled for M1 (all sessions allowed)" if profile == "M1 Smart Scalping" else "London / New York session filter",
-    value=False if profile == "M1 Smart Scalping" else True,
-    disabled=(profile == "M1 Smart Scalping"),
+    "Trading session filter",
+    value=True,
 )
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("Profile timing: M1 5m · Scalping 30m · Intraday 45m · Swing 240m")
+st.sidebar.caption("One strategy: Rule-Based Trend Following · Profile timing: Scalping 30m · Intraday 45m · Swing 240m")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
@@ -1676,10 +1225,9 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
-st.sidebar.caption(f"M1 profile is XAU/USD only: 1M entry + 5M/15M trend agreement; minimum score {min_score}/100; 5-minute setup validity.")
-st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
-st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
+st.sidebar.caption("Single strategy engine: EMA trend + EMA200 + ADX + RSI + MACD + closed-candle confirmation.")
+st.sidebar.caption("Entry type uses the same trend engine; LIMIT levels come from confirmed swing support/resistance.")
+st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses swing support/resistance from completed candles.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
 st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
 refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
@@ -1705,7 +1253,7 @@ if hasattr(st, "fragment"):
 else:
     st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
-st.sidebar.caption("Signal lifecycle check: every 1 minute · candle cache: M1 45 seconds / other profiles 5 minutes")
+st.sidebar.caption("Signal lifecycle check: every 1 minute · candle cache: all profiles 5 minutes")
 _last_check_label = st.session_state.get("_afg_market_check_label")
 if _last_check_label:
     st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
@@ -1713,7 +1261,7 @@ if _last_check_label:
 # ----------------------- header -----------------------------
 
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
-st.markdown("<div class='small-muted'>SMART HYBRID TREND FOLLOWING · " + ("XAU/USD · M1 SMART SCALPING" if profile == "M1 Smart Scalping" else "XAU/USD + BTC/USD") + "</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>RULE-BASED TREND FOLLOWING · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
 st.write("")
 session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
@@ -1755,17 +1303,10 @@ try:
             "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
             "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
         }
-        if profile == "M1 Smart Scalping":
-            entry_tf, trend_tf, confirm_tf = "1min", "5min", "15min"
-            entry_label, trend_label, confirm_label = "1M", "5M", "15M"
-            entry_data = get_m1_candles(api_key, "1min", 500)
-            trend_data = get_m1_candles(api_key, "5min", 300)
-            confirm_data = get_m1_candles(api_key, "15min", 300)
-        else:
-            entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
-            entry_data = get_candles(api_key, entry_tf, 500)
-            trend_data = get_candles(api_key, trend_tf, 300)
-            confirm_data = get_candles(api_key, confirm_tf, 300)
+        entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
+        entry_data = get_candles(api_key, entry_tf, 500)
+        trend_data = get_candles(api_key, trend_tf, 300)
+        confirm_data = get_candles(api_key, confirm_tf, 300)
         # Keep the most recent successful real candles in this browser session.
         # If Twelve Data throttles a later rerun, the app can still render the
         # last verified market analysis and recover its immutable Supabase signal.
@@ -1776,11 +1317,10 @@ try:
             "confirm": confirm_data,
             "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
         }
-        signal = (build_m1_signal(entry_data, trend_data, confirm_data, min_adx, min_score)
-                  if profile == "M1 Smart Scalping" else
-                  build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
-                               use_session, entry_label, trend_label, confirm_label, profile))
-        if signal["side"] in ("BUY", "SELL") and profile != "M1 Smart Scalping":
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
+        if signal["side"] in ("BUY", "SELL"):
+
             live_quote, live_quote_time = get_live_quote(api_key, "XAU/USD")
             signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
         m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
@@ -1792,10 +1332,8 @@ except Exception as exc:
         confirm_data = last_good["confirm"]
         _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
         m15 = entry_data
-        signal = (build_m1_signal(entry_data, trend_data, confirm_data, min_adx, min_score)
-                  if profile == "M1 Smart Scalping" else
-                  build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
-                               use_session, entry_label, trend_label, confirm_label, profile))
+        signal = build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
+                              use_session, entry_label, trend_label, confirm_label, profile)
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
         st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
         st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
@@ -1817,7 +1355,7 @@ _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
 _decision_due = (
     _last_decision is None
-    or (_now_for_decision - _last_decision).total_seconds() >= (60 if profile == "M1 Smart Scalping" else valid_minutes * 60)
+    or (_now_for_decision - _last_decision).total_seconds() >= valid_minutes * 60
 )
 if _decision_due:
     st.session_state["_afg_last_decision_review"] = _now_for_decision
@@ -1975,7 +1513,7 @@ _validity_caption = (
     if _active_trade_open and remaining == 0 else f"{valid_minutes}-MINUTE SETUP VALIDITY"
 )
 if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
-    signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
+    signal["reason"] = "VALIDITY REVIEW DUE — RECHECK TREND RULES BEFORE ANY EXTENSION"
 
 side = signal["side"]
 is_buy = side == "BUY"
@@ -2234,195 +1772,193 @@ else:
 
 
 # ----------------------- independent BTC/USD panel --------------------
-if profile != "M1 Smart Scalping":
+st.markdown("---")
+st.markdown("## ₿ BTC/USD — INDEPENDENT MARKET")
+st.caption("Separate BTC/USD candles, signal key, Supabase snapshot and lifecycle. Bitcoin trades 24/7; Gold market closure does not block BTC.")
 
-    st.markdown("---")
-    st.markdown("## ₿ BTC/USD — INDEPENDENT MARKET")
-    st.caption("Separate BTC/USD candles, signal key, Supabase snapshot and lifecycle. Bitcoin trades 24/7; Gold market closure does not block BTC.")
+_btc_profile_timeframes = {
+    "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
+    "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
+    "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
+}
+_btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_label, _btc_confirm_label = _btc_profile_timeframes[profile]
 
-    _btc_profile_timeframes = {
-        "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
-        "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
-        "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
-    }
-    _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_label, _btc_confirm_label = _btc_profile_timeframes[profile]
-
-    try:
-        with st.spinner("Loading independent BTC/USD candles..."):
-            _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
-            _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
-            _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
-            btc_signal = build_signal(
-                _btc_entry_data, _btc_trend_data, _btc_confirm_data,
-                min_adx, min_score, use_session,
-                _btc_entry_label, _btc_trend_label, _btc_confirm_label,
-                profile, asset="BTC/USD"
-            )
-    except Exception as btc_data_exc:
-        st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
-        st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
-        btc_signal = None
-
-    if btc_signal is not None:
-        _btc_now = datetime.now(timezone.utc)
-        _btc_last_decision = st.session_state.get("_afg_btc_last_decision_review")
-        _btc_decision_due = (
-            _btc_last_decision is None
-            or (_btc_now - _btc_last_decision).total_seconds() >= valid_minutes * 60
+try:
+    with st.spinner("Loading independent BTC/USD candles..."):
+        _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
+        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
+        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
+        btc_signal = build_signal(
+            _btc_entry_data, _btc_trend_data, _btc_confirm_data,
+            min_adx, min_score, use_session,
+            _btc_entry_label, _btc_trend_label, _btc_confirm_label,
+            profile, asset="BTC/USD"
         )
-        if _btc_decision_due:
-            st.session_state["_afg_btc_last_decision_review"] = _btc_now
+except Exception as btc_data_exc:
+    st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
+    st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
+    btc_signal = None
 
-        _btc_recovered = None
-        if supabase_ready():
-            try:
-                _btc_active_row = supabase_load_latest_active_signal(profile, asset="BTC/USD")
-                if _btc_active_row:
-                    _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_entry_data, _btc_now)
-                    if _btc_managed is None:
-                        _btc_decision_due = True
-                        st.session_state["_afg_btc_last_decision_review"] = _btc_now
-                        st.session_state.pop("_afg_btc_signal_signature", None)
-                        _btc_recovered = None
-                    else:
-                        _btc_recovered = _btc_managed
-            except Exception as _btc_lifecycle_exc:
-                st.error("BTC lifecycle check failed; new BTC publication is blocked: " + html.escape(str(_btc_lifecycle_exc)))
-                btc_signal["side"] = "WAIT"
-                btc_signal["reason"] = "BTC SIGNAL BLOCKED — ACTIVE STATE COULD NOT BE VERIFIED"
-                btc_signal["score"] = 0
-                btc_signal["grade"] = "—"
-                btc_signal["risk_label"] = "NO TRADE"
-                btc_signal["checks"] = {}
+if btc_signal is not None:
+    _btc_now = datetime.now(timezone.utc)
+    _btc_last_decision = st.session_state.get("_afg_btc_last_decision_review")
+    _btc_decision_due = (
+        _btc_last_decision is None
+        or (_btc_now - _btc_last_decision).total_seconds() >= valid_minutes * 60
+    )
+    if _btc_decision_due:
+        st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
-        if not _btc_recovered and not _btc_decision_due and btc_signal["side"] in ("BUY", "SELL"):
+    _btc_recovered = None
+    if supabase_ready():
+        try:
+            _btc_active_row = supabase_load_latest_active_signal(profile, asset="BTC/USD")
+            if _btc_active_row:
+                _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_entry_data, _btc_now)
+                if _btc_managed is None:
+                    _btc_decision_due = True
+                    st.session_state["_afg_btc_last_decision_review"] = _btc_now
+                    st.session_state.pop("_afg_btc_signal_signature", None)
+                    _btc_recovered = None
+                else:
+                    _btc_recovered = _btc_managed
+        except Exception as _btc_lifecycle_exc:
+            st.error("BTC lifecycle check failed; new BTC publication is blocked: " + html.escape(str(_btc_lifecycle_exc)))
             btc_signal["side"] = "WAIT"
-            btc_signal["reason"] = f"BTC MARKET CHECK ONLY — NEXT {valid_minutes}-MINUTE {profile.upper()} REVIEW"
+            btc_signal["reason"] = "BTC SIGNAL BLOCKED — ACTIVE STATE COULD NOT BE VERIFIED"
             btc_signal["score"] = 0
             btc_signal["grade"] = "—"
             btc_signal["risk_label"] = "NO TRADE"
             btc_signal["checks"] = {}
 
-        if _btc_recovered:
-            restore_signal_snapshot(btc_signal, _btc_recovered)
+    if not _btc_recovered and not _btc_decision_due and btc_signal["side"] in ("BUY", "SELL"):
+        btc_signal["side"] = "WAIT"
+        btc_signal["reason"] = f"BTC MARKET CHECK ONLY — NEXT {valid_minutes}-MINUTE {profile.upper()} REVIEW"
+        btc_signal["score"] = 0
+        btc_signal["grade"] = "—"
+        btc_signal["risk_label"] = "NO TRADE"
+        btc_signal["checks"] = {}
+
+    if _btc_recovered:
+        restore_signal_snapshot(btc_signal, _btc_recovered)
+        try:
+            _btc_fixed_entry = supabase_get_entry_snapshot(_btc_recovered["signal_key"])
+            if not _btc_fixed_entry:
+                raise RuntimeError("BTC fixed entry snapshot is missing.")
+            apply_entry_snapshot(btc_signal, _btc_fixed_entry)
+        except Exception as _btc_entry_exc:
+            st.error("BTC entry snapshot could not be verified: " + html.escape(str(_btc_entry_exc)))
+            btc_signal["side"] = "WAIT"
+            btc_signal["reason"] = "BTC SIGNAL BLOCKED — ENTRY SNAPSHOT NOT VERIFIED"
+            btc_signal["score"] = 0
+            btc_signal["grade"] = "—"
+            btc_signal["risk_label"] = "NO TRADE"
+            btc_signal["checks"] = {}
+
+    _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), btc_signal["price"], profile, "BTC/USD")
+    if st.session_state.get("_afg_btc_signal_signature") != _btc_signature:
+        st.session_state["_afg_btc_signal_signature"] = _btc_signature
+        _btc_persisted = None
+        if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
             try:
-                _btc_fixed_entry = supabase_get_entry_snapshot(_btc_recovered["signal_key"])
-                if not _btc_fixed_entry:
-                    raise RuntimeError("BTC fixed entry snapshot is missing.")
-                apply_entry_snapshot(btc_signal, _btc_fixed_entry)
-            except Exception as _btc_entry_exc:
-                st.error("BTC entry snapshot could not be verified: " + html.escape(str(_btc_entry_exc)))
+                if not supabase_ready():
+                    raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
+                _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
+                if not _btc_persisted:
+                    raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+            except Exception as _btc_db_exc:
+                st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
                 btc_signal["side"] = "WAIT"
-                btc_signal["reason"] = "BTC SIGNAL BLOCKED — ENTRY SNAPSHOT NOT VERIFIED"
+                btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
                 btc_signal["score"] = 0
                 btc_signal["grade"] = "—"
                 btc_signal["risk_label"] = "NO TRADE"
                 btc_signal["checks"] = {}
+        if _btc_persisted:
+            btc_signal["profile"] = profile
+            btc_signal["valid_minutes"] = valid_minutes
+            st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_persisted["generated_at"]).to_pydatetime()
+            st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_persisted["expires_at"]).to_pydatetime()
+            st.session_state["_afg_btc_active_signal_key"] = _btc_persisted["signal_key"]
+            st.session_state["_afg_btc_trade_opened_at"] = _btc_persisted.get("trade_opened_at")
+        elif _btc_recovered:
+            st.session_state["_afg_btc_active_signal_key"] = _btc_recovered["signal_key"]
+            st.session_state["_afg_btc_trade_opened_at"] = _btc_recovered.get("trade_opened_at")
+            st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_recovered["generated_at"]).to_pydatetime()
+            st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_recovered["expires_at"]).to_pydatetime()
+        else:
+            st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
+            st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=valid_minutes)
+            st.session_state["_afg_btc_active_signal_key"] = None
 
-        _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), btc_signal["price"], profile, "BTC/USD")
-        if st.session_state.get("_afg_btc_signal_signature") != _btc_signature:
-            st.session_state["_afg_btc_signal_signature"] = _btc_signature
-            _btc_persisted = None
-            if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
-                try:
-                    if not supabase_ready():
-                        raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
-                    _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
-                    if not _btc_persisted:
-                        raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
-                except Exception as _btc_db_exc:
-                    st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
-                    btc_signal["side"] = "WAIT"
-                    btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
-                    btc_signal["score"] = 0
-                    btc_signal["grade"] = "—"
-                    btc_signal["risk_label"] = "NO TRADE"
-                    btc_signal["checks"] = {}
-            if _btc_persisted:
-                btc_signal["profile"] = profile
-                btc_signal["valid_minutes"] = valid_minutes
-                st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_persisted["generated_at"]).to_pydatetime()
-                st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_persisted["expires_at"]).to_pydatetime()
-                st.session_state["_afg_btc_active_signal_key"] = _btc_persisted["signal_key"]
-                st.session_state["_afg_btc_trade_opened_at"] = _btc_persisted.get("trade_opened_at")
-            elif _btc_recovered:
-                st.session_state["_afg_btc_active_signal_key"] = _btc_recovered["signal_key"]
-                st.session_state["_afg_btc_trade_opened_at"] = _btc_recovered.get("trade_opened_at")
-                st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_recovered["generated_at"]).to_pydatetime()
-                st.session_state["_afg_btc_signal_expires_at"] = pd.Timestamp(_btc_recovered["expires_at"]).to_pydatetime()
-            else:
-                st.session_state["_afg_btc_signal_generated_at"] = datetime.now(timezone.utc)
-                st.session_state["_afg_btc_signal_expires_at"] = st.session_state["_afg_btc_signal_generated_at"] + timedelta(minutes=valid_minutes)
-                st.session_state["_afg_btc_active_signal_key"] = None
+        _btc_key = st.session_state.get("_afg_btc_active_signal_key")
+        if TEST_TELEGRAM_ENABLED and btc_signal["side"] in ("BUY", "SELL") and _btc_key:
+            btc_signal["profile"] = profile
+            btc_signal["valid_minutes"] = valid_minutes
+            _btc_type = btc_signal.get("entry_type", "MARKET")
+            _btc_entry = float(btc_signal.get("entry_price", btc_signal["price"]))
+            _btc_note = (f"LIMIT ZONE: {fmt(btc_signal['entry_low'])} — {fmt(btc_signal['entry_high'])}" if _btc_type == "LIMIT"
+                         else f"Live MARKET quote: {fmt(_btc_entry)}")
+            _btc_message = telegram_signal_message(btc_signal, _btc_type, _btc_entry,
+                                                    float(btc_signal["sl"]), btc_signal["tps"], _btc_note)
+            _btc_message = _btc_message.replace("XAU/USD", "BTC/USD").replace("AFG GOLD", "AFG GOLD / BTC")
+            _btc_ok, _btc_msg_result = telegram_outbox_send(_btc_key, _btc_message)
+            st.session_state["_afg_btc_telegram_status"] = (_btc_ok, _btc_msg_result)
+        elif btc_signal["side"] not in ("BUY", "SELL"):
+            st.session_state["_afg_btc_telegram_status"] = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
 
-            _btc_key = st.session_state.get("_afg_btc_active_signal_key")
-            if TEST_TELEGRAM_ENABLED and btc_signal["side"] in ("BUY", "SELL") and _btc_key:
-                btc_signal["profile"] = profile
-                btc_signal["valid_minutes"] = valid_minutes
-                _btc_type = btc_signal.get("entry_type", "MARKET")
-                _btc_entry = float(btc_signal.get("entry_price", btc_signal["price"]))
-                _btc_note = (f"LIMIT ZONE: {fmt(btc_signal['entry_low'])} — {fmt(btc_signal['entry_high'])}" if _btc_type == "LIMIT"
-                             else f"Live MARKET quote: {fmt(_btc_entry)}")
-                _btc_message = telegram_signal_message(btc_signal, _btc_type, _btc_entry,
-                                                        float(btc_signal["sl"]), btc_signal["tps"], _btc_note)
-                _btc_message = _btc_message.replace("XAU/USD", "BTC/USD").replace("AFG GOLD", "AFG GOLD / BTC")
-                _btc_ok, _btc_msg_result = telegram_outbox_send(_btc_key, _btc_message)
-                st.session_state["_afg_btc_telegram_status"] = (_btc_ok, _btc_msg_result)
-            elif btc_signal["side"] not in ("BUY", "SELL"):
-                st.session_state["_afg_btc_telegram_status"] = (False, "No new BTC BUY/SELL signal; no Telegram alert sent.")
-
-        _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
-        _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
-        _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
-        _btc_trade_open = bool((_btc_recovered and _btc_recovered.get("trade_opened_at"))
-                               or st.session_state.get("_afg_btc_trade_opened_at"))
-        _btc_generated_local = _btc_generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
-        _btc_side = btc_signal["side"]
-        _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
-        _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
-        _btc_symbol = "🟢" if _btc_side == "BUY" else "🔴" if _btc_side == "SELL" else "🟡"
-        _btc_cols = st.columns(2)
-        with _btc_cols[0]:
-            st.markdown(
-                f"""<div style="border:2px solid {_btc_accent};border-radius:18px;background:#0b0713;overflow:hidden;padding:18px;text-align:center">
-                <div style="background:{_btc_bg};padding:14px;border-radius:12px">
-                <div style="font-size:42px;font-weight:900;color:{_btc_accent}">{_btc_side}</div>
-                <div style="color:#bba7d7;font-family:monospace">BTC/USD · {html.escape(btc_signal['session'])} · SIGNAL #{btc_signal.get('signal_number') if btc_signal.get('signal_number') is not None else '—'}</div>
-                <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
-                </div>
-                <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
-                <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
-                TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
-                GENERATED (KABUL): {_btc_generated_local}<br>
-                f'{valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
-                </div>""",
-                unsafe_allow_html=True,
-            )
-            st.caption("BTC market: OPEN 24/7 · Signal lifecycle is stored separately from XAU/USD.")
-        with _btc_cols[1]:
-            _b1, _b2, _b3 = st.columns(3)
-            _b1.metric("BTC/USD LIVE", fmt(btc_signal["price"]))
-            _b2.metric(f"{_btc_entry_label} ADX", f"{btc_signal['adx']:.1f}")
-            _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
-            st.metric("BTC ATR", fmt(btc_signal["atr"]))
-            st.write("**Trend checks**")
-            st.write(f"{_btc_trend_label}: {btc_signal['trend_1h']} · {_btc_confirm_label}: {btc_signal['trend_4h']}")
-            st.write(btc_signal["reason"])
-        with st.expander("Recent BTC/USD candles"):
-            st.line_chart(_btc_entry_data.tail(120)["close"], height=220)
-        render_directional_zones(btc_signal, "BTC/USD")
-        with st.expander("BTC rule-by-rule checklist"):
-            if btc_signal["checks"]:
-                for _btc_rule, _btc_passed in btc_signal["checks"].items():
-                    st.write(("✅ " if _btc_passed else "❌ ") + _btc_rule)
-            else:
-                st.write("No BTC trade: waiting for valid trend conditions.")
-        with st.expander("BTC Telegram status"):
-            _btc_tg_status = st.session_state.get("_afg_btc_telegram_status")
-            if _btc_tg_status:
-                st.write(f"BTC signal alert: {'SENT' if _btc_tg_status[0] else 'NOT SENT'} — {_btc_tg_status[1]}")
-            if not telegram_token or not telegram_chat_id:
-                st.warning("Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets.")
+    _btc_generated = st.session_state.get("_afg_btc_signal_generated_at", datetime.now(timezone.utc))
+    _btc_expires = st.session_state.get("_afg_btc_signal_expires_at", _btc_generated + timedelta(minutes=valid_minutes))
+    _btc_remaining = max(0, int((_btc_expires - datetime.now(timezone.utc)).total_seconds()))
+    _btc_trade_open = bool((_btc_recovered and _btc_recovered.get("trade_opened_at"))
+                           or st.session_state.get("_afg_btc_trade_opened_at"))
+    _btc_generated_local = _btc_generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
+    _btc_side = btc_signal["side"]
+    _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
+    _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
+    _btc_symbol = "🟢" if _btc_side == "BUY" else "🔴" if _btc_side == "SELL" else "🟡"
+    _btc_cols = st.columns(2)
+    with _btc_cols[0]:
+        st.markdown(
+            f"""<div style="border:2px solid {_btc_accent};border-radius:18px;background:#0b0713;overflow:hidden;padding:18px;text-align:center">
+            <div style="background:{_btc_bg};padding:14px;border-radius:12px">
+            <div style="font-size:42px;font-weight:900;color:{_btc_accent}">{_btc_side}</div>
+            <div style="color:#bba7d7;font-family:monospace">BTC/USD · {html.escape(btc_signal['session'])} · SIGNAL #{btc_signal.get('signal_number') if btc_signal.get('signal_number') is not None else '—'}</div>
+            <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
+            </div>
+            <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
+            <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
+            TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
+            GENERATED (KABUL): {_btc_generated_local}<br>
+            f'{valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
+            </div>""",
+            unsafe_allow_html=True,
+        )
+        st.caption("BTC market: OPEN 24/7 · Signal lifecycle is stored separately from XAU/USD.")
+    with _btc_cols[1]:
+        _b1, _b2, _b3 = st.columns(3)
+        _b1.metric("BTC/USD LIVE", fmt(btc_signal["price"]))
+        _b2.metric(f"{_btc_entry_label} ADX", f"{btc_signal['adx']:.1f}")
+        _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
+        st.metric("BTC ATR", fmt(btc_signal["atr"]))
+        st.write("**Trend checks**")
+        st.write(f"{_btc_trend_label}: {btc_signal['trend_1h']} · {_btc_confirm_label}: {btc_signal['trend_4h']}")
+        st.write(btc_signal["reason"])
+    with st.expander("Recent BTC/USD candles"):
+        st.line_chart(_btc_entry_data.tail(120)["close"], height=220)
+    render_directional_zones(btc_signal, "BTC/USD")
+    with st.expander("BTC rule-by-rule checklist"):
+        if btc_signal["checks"]:
+            for _btc_rule, _btc_passed in btc_signal["checks"].items():
+                st.write(("✅ " if _btc_passed else "❌ ") + _btc_rule)
+        else:
+            st.write("No BTC trade: waiting for valid trend conditions.")
+    with st.expander("BTC Telegram status"):
+        _btc_tg_status = st.session_state.get("_afg_btc_telegram_status")
+        if _btc_tg_status:
+            st.write(f"BTC signal alert: {'SENT' if _btc_tg_status[0] else 'NOT SENT'} — {_btc_tg_status[1]}")
+        if not telegram_token or not telegram_chat_id:
+            st.warning("Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets.")
 
 
-    st.caption("Educational decision-support tool. Backtest and forward-test before risking capital. Market data availability and API limits depend on your Twelve Data account.")
+st.caption("Educational decision-support tool. Backtest and forward-test before risking capital. Market data availability and API limits depend on your Twelve Data account.")
