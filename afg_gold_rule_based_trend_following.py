@@ -84,7 +84,13 @@ def add_indicators(df):
     return df.dropna().copy()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
+    """Cache each real symbol/timeframe candle response for five minutes.
+
+    Streamlit reruns every minute for signal lifecycle timers. The cache keeps
+    those UI reruns from consuming another Twelve Data request each time.
+    """
     url = "https://api.twelvedata.com/time_series"
     params = {
         "symbol": symbol,
@@ -94,25 +100,12 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
         "format": "JSON",
         "timezone": "UTC",
     }
-    # Retry temporary Twelve Data throttling instead of immediately failing.
-    # Cached results are kept for 5 minutes to balance freshness and API usage
-    # when Streamlit reruns after widget changes or scheduled market checks.
-    response = None
-    for attempt in range(3):
-        response = requests.get(url, params=params, timeout=25)
-        if response.status_code != 429:
-            break
-        retry_after = response.headers.get("Retry-After")
-        try:
-            wait_seconds = float(retry_after) if retry_after else (20 * (attempt + 1))
-        except (TypeError, ValueError):
-            wait_seconds = 20 * (attempt + 1)
-        if attempt < 2:
-            time.sleep(min(max(wait_seconds, 5), 60))
-    if response is None:
-        raise RuntimeError("Twelve Data did not return a response")
+    # Do not retry 429 immediately: retries spend more API requests while
+    # the provider is already throttling this account. A successful response
+    # is cached above and reused across Streamlit timer/widget reruns.
+    response = requests.get(url, params=params, timeout=25)
     if response.status_code == 429:
-        raise RuntimeError("Twelve Data rate limit (429). Cached data will be reused; please wait before retrying.")
+        raise RuntimeError("Twelve Data rate limit (429). Waiting for the five-minute candle cache / provider reset; no immediate retry was sent.")
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
@@ -124,7 +117,7 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
 
-@st.cache_data(ttl=15, show_spinner=False)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_live_quote(api_key, symbol="XAU/USD"):
     """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
     response = requests.get(
@@ -1383,8 +1376,8 @@ try:
         }
         entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
         entry_data = get_candles(api_key, entry_tf, 500)
-        trend_data = get_candles(api_key, trend_tf, 300)
-        confirm_data = get_candles(api_key, confirm_tf, 300)
+        trend_data = get_candles(api_key, trend_tf, 500)
+        confirm_data = get_candles(api_key, confirm_tf, 500)
         # Keep the most recent successful real candles in this browser session.
         # If Twelve Data throttles a later rerun, the app can still render the
         # last verified market analysis and recover its immutable Supabase signal.
@@ -1860,8 +1853,8 @@ _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_labe
 try:
     with st.spinner("Loading independent BTC/USD candles..."):
         _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
-        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
-        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
+        _btc_trend_data = get_candles(api_key, _btc_trend_tf, 500, symbol="BTC/USD")
+        _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 500, symbol="BTC/USD")
         btc_signal = build_signal(
             _btc_entry_data, _btc_trend_data, _btc_confirm_data,
             min_adx, min_score, use_session,
