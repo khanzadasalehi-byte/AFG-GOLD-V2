@@ -368,11 +368,6 @@ def market_session_statuses(now_utc):
         "London–New York Overlap": overlap,}
     
 def market_session(now_utc):
-    """Return the visible session and whether the session filter permits trading.
-
-    Asia, London, New York, and the London–New York overlap are all eligible
-    trading sessions. The session filter only blocks times outside these sessions.
-    """
     statuses = market_session_statuses(now_utc)
 
     if statuses["London–New York Overlap"]:
@@ -384,7 +379,7 @@ def market_session(now_utc):
     if statuses["Asia"]:
         return "Asia", True
 
-    return "OFF SESSION", False
+    return "Asia", False
 def gold_market_is_open(now_utc):
     """Conservative spot-gold schedule in New York time; not a holiday feed."""
     ny = now_utc.astimezone(ZoneInfo("America/New_York"))
@@ -864,40 +859,6 @@ def supabase_get_signal(signal_key):
     rows = response.json()
     return rows[0] if rows else None
 
-def supabase_get_publication_cooldown(asset="XAU/USD", cooldown_minutes=45):
-    """Return remaining publication cooldown for an asset, across all profiles.
-
-    The timestamp is read from Supabase, so Refreshes and app restarts cannot
-    reset the cooldown. A database read failure is raised and must fail closed.
-    """
-    if not supabase_ready():
-        raise RuntimeError("Supabase is required to verify the publication cooldown.")
-    if not supabase_service_role_key:
-        raise RuntimeError("Supabase service role key is required to verify the publication cooldown.")
-    response = requests.get(
-        f"{supabase_url}/rest/v1/signals",
-        params={
-            "select": "generated_at",
-            "asset": f"eq.{asset}",
-            "order": "generated_at.desc",
-            "limit": "1",
-        },
-        headers=supabase_service_headers(),
-        timeout=15,
-    )
-    response.raise_for_status()
-    rows = response.json()
-    if not rows or not rows[0].get("generated_at"):
-        return 0
-    published_at = pd.Timestamp(rows[0]["generated_at"])
-    if published_at.tzinfo is None:
-        published_at = published_at.tz_localize("UTC")
-    else:
-        published_at = published_at.tz_convert("UTC")
-    elapsed = (datetime.now(timezone.utc) - published_at.to_pydatetime()).total_seconds()
-    return max(0, int(cooldown_minutes * 60 - elapsed + 0.999))
-
-
 def supabase_load_latest_active_signal(profile, asset="XAU/USD"):
     """Recover ACTIVE signal by BOTH asset and profile; never mix XAU with BTC."""
     if not supabase_ready():
@@ -1176,7 +1137,14 @@ def profile_validity_minutes(profile):
 
 
 def manage_active_signal(active_row, candles, now_utc):
-    """Every signal ends at its profile-specific validity, entered or not."""
+    """Expire unfilled setups on time, but manage entered trades until SL or TP3.
+
+    Signal validity controls how long an unfilled LIMIT setup may wait for entry.
+    Once a MARKET or LIMIT entry is activated, its trade lifecycle is independent
+    of that countdown: never publish an opposite setup merely because the timer
+    reached zero. The active trade remains locked until a completed candle confirms
+    its stop loss or TP3.
+    """
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
     validity = profile_validity_minutes(active_row.get("profile", "Intraday"))
@@ -1188,7 +1156,8 @@ def manage_active_signal(active_row, candles, now_utc):
         expiry = expiry.replace(tzinfo=timezone.utc)
     valid_candles = candles.loc[candles.index <= pd.Timestamp(expiry)]
 
-    # Mark MARKET entries immediately; LIMIT entries become open only after a real touch.
+    # MARKET entries are active immediately; LIMIT entries activate only on a
+    # real price touch that occurred before the setup's expiry.
     if not opened_at and entry_type == "MARKET":
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
@@ -1205,9 +1174,10 @@ def manage_active_signal(active_row, candles, now_utc):
             active_row = supabase_mark_trade_open(active_row["signal_key"], touch_time)
             opened_at = active_row.get("trade_opened_at") or touch_time
 
-    # Only count SL/TP3 candles that occurred within this profile's signal life.
+    # After entry, inspect all available completed candles, including candles
+    # after the original signal-validity deadline.
     if opened_at:
-        event = terminal_trade_event(active_row, valid_candles)
+        event = terminal_trade_event(active_row, candles)
         if event:
             supabase_update_signal(active_row["signal_key"], {
                 "status": event["status"], "closed_at": event["time"],
@@ -1215,40 +1185,22 @@ def manage_active_signal(active_row, candles, now_utc):
                 "last_review_reason": event["reason"] + "; READY FOR A NEW SETUP",
             })
             return None, event
+        if expiry <= now_utc:
+            # Keep the existing direction and immutable trade levels active.
+            # Do not expire an entered trade or allow an opposite signal here.
+            return active_row, {"state": "OPEN_TRADE_VALIDITY_ENDED"}
+        return active_row, {"state": "OPEN"}
 
+    # An unfilled LIMIT setup expires normally; it is safe to review a new setup.
     if expiry <= now_utc:
         supabase_update_signal(active_row["signal_key"], {
             "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
             "last_review_at": now_utc.isoformat(),
-            "last_review_reason": f"{validity}-MINUTE {active_row.get('profile', 'Intraday')} SIGNAL VALIDITY ENDED; MARKET REVIEWED FOR A NEW SIGNAL",
+            "last_review_reason": f"{validity}-MINUTE {active_row.get('profile', 'Intraday')} LIMIT SETUP EXPIRED WITHOUT ENTRY; NO OPEN TRADE",
         })
         return None, {"state": f"EXPIRED_{validity}_MINUTES"}
 
-    return active_row, {"state": "OPEN" if opened_at else "PENDING_LIMIT"}
-
-
-def is_confirmed_early_reversal(candidate, active_row, minimum_score=40):
-    """Allow early replacement only for a confirmed opposite BOS/CHoCH.
-
-    analyze_smart_structure() receives completed candles only, so this check
-    cannot react to an unfinished candle or an ordinary intrabar price spike.
-    """
-    if not isinstance(candidate, dict) or not isinstance(active_row, dict):
-        return False
-    old_side = str(active_row.get("direction", "")).upper()
-    new_side = str(candidate.get("side", "")).upper()
-    if old_side not in ("BUY", "SELL") or new_side not in ("BUY", "SELL") or new_side == old_side:
-        return False
-    if int(candidate.get("score", 0) or 0) < int(minimum_score):
-        return False
-    structure = candidate.get("structure") or {}
-    target = "BULLISH" if new_side == "BUY" else "BEARISH"
-    confirmed_choch = structure.get("choch") == target
-    confirmed_bos_with_bias = (
-        structure.get("bos") == target and structure.get("bias") == target
-    )
-    return bool((confirmed_choch or confirmed_bos_with_bias)
-                and int(candidate.get("structure_score", 0) or 0) >= 40)
+    return active_row, {"state": "PENDING_LIMIT"}
 
 
 def restore_signal_snapshot(signal, snapshot):
@@ -1539,7 +1491,7 @@ min_adx = st.sidebar.slider(
     {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
     key=f"afg_min_adx_{profile.lower()}"
 )
-use_session = st.sidebar.checkbox("Enable session filter (Asia / London / New York)", value=True)
+use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
 st.sidebar.caption("Profile timing: Scalping 30m · Intraday 60m · Swing 240m")
@@ -1553,7 +1505,6 @@ news_event_name = st.sidebar.text_input("News name", value="High-impact economic
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
 st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
-st.sidebar.caption("Early replacement: a confirmed opposite BOS/CHoCH on a closed candle can replace an active signal before its countdown ends.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1676,8 +1627,8 @@ except Exception as exc:
 else:
     st.session_state["_afg_data_is_fallback"] = False
 
-# Profile validity controls lifecycle review. New publications have a separate,
-# persistent 45-minute per-asset cooldown checked against Supabase below.
+# The first run may make the initial decision. Later publication/lifecycle decisions
+# are rate-limited to the selected profile's validity interval.
 _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
 _decision_due = (
@@ -1690,7 +1641,6 @@ if _decision_due:
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
 recovered_snapshot = None
-_early_reversal_replaced = False
 if supabase_ready():
     try:
         active_row = supabase_load_latest_active_signal(profile)
@@ -1698,21 +1648,6 @@ if supabase_ready():
             now_utc = datetime.now(timezone.utc)
             market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc)
-            if (managed_row is not None and signal.get("side") in ("BUY", "SELL")
-                    and is_confirmed_early_reversal(signal, managed_row, min_score)):
-                supabase_update_signal(managed_row["signal_key"], {
-                    "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
-                    "last_review_at": now_utc.isoformat(),
-                    "last_review_reason": (
-                        "EARLY REPLACEMENT — OPPOSITE BOS/CHoCH CONFIRMED ON A CLOSED CANDLE; "
-                        "OLD SIGNAL CLOSED BEFORE EXPIRY"
-                    ),
-                })
-                managed_row = None
-                _early_reversal_replaced = True
-                _decision_due = True
-                st.session_state["_afg_last_decision_review"] = now_utc
-                st.session_state.pop("signal_signature", None)
             if managed_row is None:
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
@@ -1770,21 +1705,13 @@ if st.session_state.get("signal_signature") != signature:
         try:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
-            _publication_wait = supabase_get_publication_cooldown("XAU/USD", 45)
-            if _publication_wait > 0 and not _early_reversal_replaced:
-                raise RuntimeError(
-                    f"PUBLICATION COOLDOWN — wait {_publication_wait // 60:02d}:{_publication_wait % 60:02d}; "
-                    "the 45-minute limit applies across all trading profiles."
-                )
             persisted = persist_market_snapshot(signal, profile, valid_minutes)
             if not persisted:
                 raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
         except Exception as db_exc:
             st.session_state["supabase_error"] = str(db_exc)
-            # Allow the same valid market setup to be reconsidered after cooldown.
-            st.session_state.pop("signal_signature", None)
             signal["side"] = "WAIT"
-            signal["reason"] = str(db_exc) if "COOLDOWN" in str(db_exc) else "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+            signal["reason"] = "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
             signal["score"] = 0
             signal["grade"] = "—"
             signal["risk_label"] = "NO TRADE"
@@ -1859,6 +1786,10 @@ remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
 _active_trade_open = bool((recovered_snapshot and recovered_snapshot.get("trade_opened_at"))
                           or st.session_state.get("signal_trade_opened_at"))
 _countdown_display = f"{remaining//60:02d}:{remaining%60:02d}"
+_validity_caption = (
+    "TRADE OPEN · MANAGED UNTIL SL / TP3"
+    if _active_trade_open and remaining == 0 else f"{valid_minutes}-MINUTE SETUP VALIDITY"
+)
 if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
     signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
 
@@ -1868,10 +1799,6 @@ accent = "#22d879" if is_buy else "#ff596d" if side == "SELL" else "#d6a944"
 bg = "#041b0d" if is_buy else "#250911" if side == "SELL" else "#211b0b"
 symbol = "🟢" if is_buy else "🔴" if side == "SELL" else "🟡"
 rr_display = signal["rr"] if side != "WAIT" else "—"
-# Never present calculated risk levels as an actionable trade while waiting.
-_display_sl = signal["sl"] if side != "WAIT" else np.nan
-_display_tps = signal["tps"] if side != "WAIT" else [np.nan, np.nan, np.nan]
-_display_invalidation = signal["invalidation"] if side != "WAIT" else np.nan
 local_generated = generated.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
 
 # ----------------------- main signal card -------------------
@@ -1893,15 +1820,15 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else f'SIGNAL VALID UNTIL {valid_minutes}-MINUTE REVIEW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else f'MARKET ENTRY — {valid_minutes}-MINUTE VALIDITY'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'OPEN TRADE — MANAGING UNTIL SL / TP3' if _active_trade_open and remaining == 0 else f'SIGNAL VALID UNTIL {valid_minutes}-MINUTE REVIEW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else f'MARKET ENTRY — {valid_minutes}-MINUTE VALIDITY'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
     <div><div style="font-size:28px;color:{accent};font-family:monospace">{_countdown_display}</div>
-      <div class="small-muted">{valid_minutes}-MINUTE VALIDITY</div></div>
+      <div class="small-muted">{_validity_caption}</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">ENDS AFTER {valid_minutes} MINUTES</div></div>
+      <div class="small-muted">{'TRADE MANAGEMENT ACTIVE' if _active_trade_open and remaining == 0 else f'ENDS AFTER {valid_minutes} MINUTES'}</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -1910,7 +1837,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
   </div>
   <div style="padding:18px;text-align:center;background:#120914;border-bottom:1px solid #30243b">
     <div class="small-muted">STOP LOSS</div>
-    <div style="font-size:24px;color:#ff6677;font-family:monospace;margin-top:8px">{fmt(_display_sl)}</div>
+    <div style="font-size:24px;color:#ff6677;font-family:monospace;margin-top:8px">{fmt(signal['sl'])}</div>
   </div>
   <div style="padding:18px 14px;background:#0b0713">
     <div class="small-muted" style="text-align:center;margin-bottom:15px">🎯 3-TARGET PROFIT SYSTEM</div>
@@ -1918,21 +1845,19 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
 
 tp_alloc = [50, 30, 20]
 _display_entry = float(signal.get("entry_price", signal.get("price", np.nan)))
-_display_rrs = (calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
-                 if side != "WAIT" else [None, None, None])
-for i, (tp, alloc, rr) in enumerate(zip(_display_tps, tp_alloc, _display_rrs), start=1):
+_display_rrs = calculate_target_rrs(_display_entry, signal["sl"], signal["tps"])
+for i, (tp, alloc, rr) in enumerate(zip(signal["tps"], tp_alloc, _display_rrs), start=1):
     if side == "WAIT":
-        hit_label, tp_value, rr_value = "NO ACTIVE TRADE", "—", "—"
+        hit_label, tp_value = "HIT-RATE: NOT YET MEASURED", "—"
     else:
         tp_value = fmt(tp)
-        rr_value = format_rr(rr)
         hit_label = "HISTORICAL HIT-RATE: NOT ENOUGH DATA"
     st.markdown(f"""
     <div style="background:#10101a;border:1px solid #26313b;border-left:4px solid #26d987;
       border-radius:14px;padding:13px 15px;margin:10px 0">
       <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
         <span style="color:#67e6a5;font-family:monospace;font-weight:bold">TP{i} &nbsp; <span style="border:1px solid #299c68;border-radius:20px;padding:3px 8px">{alloc}%</span></span>
-        <span style="color:#ad9acb;font-family:monospace">R:R {rr_value}</span>
+        <span style="color:#ad9acb;font-family:monospace">R:R {format_rr(rr)}</span>
         <span style="color:#65e6a4;font-family:monospace;font-size:19px">{tp_value}</span>
       </div>
       <div style="height:5px;background:#24172f;border-radius:8px;margin-top:13px"></div>
@@ -1944,7 +1869,7 @@ st.markdown(f"""
   </div>
   <div style="padding:17px;background:#100b1b;border-top:1px solid #30243b">
     <div class="small-muted">INVALIDATION</div>
-    <div style="font-size:20px;color:#ff7787;font-family:monospace;margin-top:8px">{fmt(_display_invalidation)}</div>
+    <div style="font-size:20px;color:#ff7787;font-family:monospace;margin-top:8px">{fmt(signal['invalidation'])}</div>
   </div>
 </div>
 """, unsafe_allow_html=True)
@@ -2028,7 +1953,7 @@ with st.expander("Telegram notification status"):
     if not telegram_token or not telegram_chat_id:
         st.warning("Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in Streamlit Cloud → Settings → Secrets.")
 
-# Outcome buttons write to a dedicated table; lifecycle status in signals is untouched.
+# Marking WIN/LOSS confirms the user has manually closed the position; close the active lifecycle too.
 active_signal_key = st.session_state.get("active_signal_key")
 recorded_outcome = None
 outcome_table_ready = False
@@ -2044,6 +1969,12 @@ c1, c2 = st.columns(2)
 with c1:
     if st.button("✓  MARK WIN", type="primary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
         try:
+            _closed_at = datetime.now(timezone.utc).isoformat()
+            supabase_update_signal(active_signal_key, {
+                "status": "INVALIDATED", "closed_at": _closed_at,
+                "last_review_at": _closed_at,
+                "last_review_reason": "POSITION MANUALLY CLOSED BY USER — WIN RECORDED; READY FOR A NEW SETUP",
+            })
             saved = supabase_record_outcome(active_signal_key, "WIN")
             st.session_state["signal_outcome"] = saved["outcome"]
             st.session_state.pop("outcome_storage_error", None)
@@ -2053,6 +1984,12 @@ with c1:
 with c2:
     if st.button("✕  MARK LOSS", type="secondary", disabled=(side == "WAIT" or not active_signal_key or not outcome_table_ready or bool(recorded_outcome))):
         try:
+            _closed_at = datetime.now(timezone.utc).isoformat()
+            supabase_update_signal(active_signal_key, {
+                "status": "INVALIDATED", "closed_at": _closed_at,
+                "last_review_at": _closed_at,
+                "last_review_reason": "POSITION MANUALLY CLOSED BY USER — LOSS RECORDED; READY FOR A NEW SETUP",
+            })
             saved = supabase_record_outcome(active_signal_key, "LOSS")
             st.session_state["signal_outcome"] = saved["outcome"]
             st.session_state.pop("outcome_storage_error", None)
@@ -2152,27 +2089,11 @@ if btc_signal is not None:
         st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
     _btc_recovered = None
-    _btc_early_reversal_replaced = False
     if supabase_ready():
         try:
             _btc_active_row = supabase_load_latest_active_signal(profile, asset="BTC/USD")
             if _btc_active_row:
                 _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_entry_data, _btc_now)
-                if (_btc_managed is not None and btc_signal.get("side") in ("BUY", "SELL")
-                        and is_confirmed_early_reversal(btc_signal, _btc_managed, min_score)):
-                    supabase_update_signal(_btc_managed["signal_key"], {
-                        "status": "INVALIDATED", "closed_at": _btc_now.isoformat(),
-                        "last_review_at": _btc_now.isoformat(),
-                        "last_review_reason": (
-                            "EARLY REPLACEMENT — OPPOSITE BOS/CHoCH CONFIRMED ON A CLOSED CANDLE; "
-                            "OLD SIGNAL CLOSED BEFORE EXPIRY"
-                        ),
-                    })
-                    _btc_managed = None
-                    _btc_early_reversal_replaced = True
-                    _btc_decision_due = True
-                    st.session_state["_afg_btc_last_decision_review"] = _btc_now
-                    st.session_state.pop("_afg_btc_signal_signature", None)
                 if _btc_managed is None:
                     _btc_decision_due = True
                     st.session_state["_afg_btc_last_decision_review"] = _btc_now
@@ -2221,20 +2142,13 @@ if btc_signal is not None:
             try:
                 if not supabase_ready():
                     raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
-                _btc_publication_wait = supabase_get_publication_cooldown("BTC/USD", 45)
-                if _btc_publication_wait > 0 and not _btc_early_reversal_replaced:
-                    raise RuntimeError(
-                        f"BTC PUBLICATION COOLDOWN — wait {_btc_publication_wait // 60:02d}:{_btc_publication_wait % 60:02d}; "
-                        "the 45-minute limit applies across all trading profiles."
-                    )
                 _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
                 if not _btc_persisted:
                     raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
             except Exception as _btc_db_exc:
                 st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
-                st.session_state.pop("_afg_btc_signal_signature", None)
                 btc_signal["side"] = "WAIT"
-                btc_signal["reason"] = str(_btc_db_exc) if "COOLDOWN" in str(_btc_db_exc) else "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
+                btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
                 btc_signal["score"] = 0
                 btc_signal["grade"] = "—"
                 btc_signal["risk_label"] = "NO TRADE"
@@ -2282,8 +2196,6 @@ if btc_signal is not None:
     _btc_accent = "#22d879" if _btc_side == "BUY" else "#ff596d" if _btc_side == "SELL" else "#d6a944"
     _btc_bg = "#041b0d" if _btc_side == "BUY" else "#250911" if _btc_side == "SELL" else "#211b0b"
     _btc_symbol = "🟢" if _btc_side == "BUY" else "🔴" if _btc_side == "SELL" else "🟡"
-    _btc_sl_display = btc_signal["sl"] if _btc_side in ("BUY", "SELL") else np.nan
-    _btc_tps_display = btc_signal["tps"] if _btc_side in ("BUY", "SELL") else [np.nan, np.nan, np.nan]
     _btc_cols = st.columns(2)
     with _btc_cols[0]:
         st.markdown(
@@ -2294,10 +2206,10 @@ if btc_signal is not None:
             <div style="color:{_btc_accent};margin-top:8px">{_btc_symbol} SCORE {btc_signal['score']}/100 · {btc_signal['grade']}</div>
             </div>
             <div style="padding:14px;color:#c9b1ee;font-family:monospace">ENTRY: {(fmt(btc_signal['entry_low']) + ' — ' + fmt(btc_signal['entry_high'])) if btc_signal.get('entry_type') == 'LIMIT' and pd.notna(btc_signal.get('entry_low')) and pd.notna(btc_signal.get('entry_high')) else fmt(btc_signal['price'])}<br>
-            <span style="color:#ff6677">STOP LOSS: {fmt(_btc_sl_display)}</span><br>
-            TP1: {fmt(_btc_tps_display[0])} · TP2: {fmt(_btc_tps_display[1])} · TP3: {fmt(_btc_tps_display[2])}<br>
+            <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
+            TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
             GENERATED (KABUL): {_btc_generated_local}<br>
-            {valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}</div>
+            f'{valid_minutes}-MINUTE {profile.upper()} VALIDITY — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
             </div>""",
             unsafe_allow_html=True,
         )
