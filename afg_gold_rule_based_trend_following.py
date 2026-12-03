@@ -591,10 +591,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             z and z.get("direction") == candidate_direction
             for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
         )
-        # Require an actual directional event (BOS/CHoCH or liquidity sweep)
-        # plus independent structural context (swing bias, FVG or Order Block).
-        # This prevents an indicator-only score such as 45/100 from publishing
-        # when market structure has not confirmed the direction.
+        # Scalping/Swing retain the strict event-plus-context structure gate.
+        # Intraday has two independent valid paths: (1) a confirmed impulse
+        # break, or (2) a trend pullback/reclaim. The latter must not be blocked
+        # merely because no fresh BOS/CHoCH or liquidity sweep occurred.
         has_directional_event = (
             smart_structure.get("bos") == candidate_direction or
             smart_structure.get("choch") == candidate_direction or
@@ -605,7 +605,12 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             any(z and z.get("direction") == candidate_direction
                 for z in (smart_structure.get("fvg"), smart_structure.get("order_block")))
         )
-        if structure_score < 40 or not has_directional_event or not has_structural_context:
+        if profile == "Intraday":
+            # Keep a minimum structural contribution, but defer the final
+            # permission to the explicit impulse/continuation confirmation below.
+            if structure_score < 15 and not has_structural_context:
+                side = "WAIT"
+        elif structure_score < 40 or not has_directional_event or not has_structural_context:
             side = "WAIT"
 
     # INTRADAY REAL-MOVE FILTER (15M entry, 1H trend, 4H confirmation).
@@ -628,9 +633,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             impulse_close = close_location >= 0.75
             htf_aligned = (one.ema20 > one.ema50 and one.close > one.ema200
                            and four.ema20 > four.ema50)
-            pullback_seen = bool((recent_closed.iloc[:-1].low <= recent_closed.iloc[:-1].ema20 + 0.15 * atr_now).any()) if len(recent_closed) > 1 else False
+            pullback_seen = bool((recent_closed.iloc[:-1].low <= recent_closed.iloc[:-1].ema20 + 0.35 * atr_now).any()) if len(recent_closed) > 1 else False
             continuation_reclaim = (pullback_seen and x.close > x.open
-                                    and x.close > p.high and x.close > x.ema20
+                                    and x.close > p.close and x.close > x.ema20
+                                    and close_location >= 0.55
                                     and x.macd > x.macd_signal and x.rsi >= 50)
             impulse_valid = impulse_break and impulse_close and impulse_size_ok and htf_aligned and x.macd > x.macd_signal and x.rsi >= 52
             continuation_valid = continuation_reclaim and htf_aligned
@@ -639,9 +645,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             impulse_close = close_location <= 0.25
             htf_aligned = (one.ema20 < one.ema50 and one.close < one.ema200
                            and four.ema20 < four.ema50)
-            pullback_seen = bool((recent_closed.iloc[:-1].high >= recent_closed.iloc[:-1].ema20 - 0.15 * atr_now).any()) if len(recent_closed) > 1 else False
+            pullback_seen = bool((recent_closed.iloc[:-1].high >= recent_closed.iloc[:-1].ema20 - 0.35 * atr_now).any()) if len(recent_closed) > 1 else False
             continuation_reclaim = (pullback_seen and x.close < x.open
-                                    and x.close < p.low and x.close < x.ema20
+                                    and x.close < p.close and x.close < x.ema20
+                                    and close_location <= 0.45
                                     and x.macd < x.macd_signal and x.rsi <= 50)
             impulse_valid = impulse_break and impulse_close and impulse_size_ok and htf_aligned and x.macd < x.macd_signal and x.rsi <= 48
             continuation_valid = continuation_reclaim and htf_aligned
@@ -652,9 +659,18 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             "15M closed-candle impulse breakout": bool(impulse_break),
             "Impulse candle body/range strength": bool(impulse_size_ok),
             "Impulse closes near directional extreme": bool(impulse_close),
-            "Valid EMA20 pullback and continuation reclaim": bool(continuation_valid),
-            "Impulse or continuation setup confirmed": bool(impulse_valid or continuation_valid),
+            "EMA20 pullback and directional reclaim": bool(continuation_valid),
+            "Impulse OR continuation entry confirmed": bool(impulse_valid or continuation_valid),
         }
+        checks["Structure: BOS / CHoCH"] = bool(
+            smart_structure.get("bos") == candidate_direction or
+            smart_structure.get("choch") == candidate_direction
+        )
+        checks["Structure: liquidity sweep"] = smart_structure.get("sweep") == candidate_direction
+        checks["Structure: FVG / Order Block"] = bool(has_structural_context)
+        checks["Structure event required for this entry"] = bool(
+            impulse_valid or continuation_valid
+        )
         checks = dict(checks)
         checks.update(intraday_entry_checks)
         if not (impulse_valid or continuation_valid):
@@ -1540,7 +1556,7 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
+st.sidebar.caption("SMART HYBRID: multi-timeframe trend + confirmed impulse breaks OR pullback continuation; BOS/CHoCH, liquidity sweeps and FVG/Order Blocks add structural confirmation.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -2050,7 +2066,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("The selected direction is scored from the trend filters. A signal is allowed when the score meets or exceeds the selected minimum; higher-timeframe alignment and the optional session filter remain important context.")
+    st.caption("Intraday accepts either a confirmed 15M impulse breakout OR a confirmed EMA20 pullback/reclaim with aligned 1H + 4H trend. A fresh BOS/CHoCH or liquidity sweep is not mandatory for the continuation path; opposing confirmed structure, weak entry quality, insufficient score, or session/market filters can still keep the setup at WAIT. The score measures setup strength, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
