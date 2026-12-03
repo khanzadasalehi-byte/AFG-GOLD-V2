@@ -1686,6 +1686,10 @@ _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
 _decision_due = True
 
+# Use the market-open state already calculated from the latest signal analysis.
+# This keeps lifecycle recovery aligned with the same market schedule as build_signal.
+market_is_open_now = bool(signal.get("market_open", False))
+
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
 recovered_snapshot = None
