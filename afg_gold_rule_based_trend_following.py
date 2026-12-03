@@ -1133,7 +1133,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"Scalping": 30, "Intraday": 60, "Swing": 240}.get(str(profile), 60)
+    return {"Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
 
 
 def manage_active_signal(active_row, candles, now_utc):
@@ -1494,7 +1494,7 @@ min_adx = st.sidebar.slider(
 use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("Profile timing: Scalping 30m · Intraday 60m · Swing 240m")
+st.sidebar.caption("Profile timing: Scalping 30m · Intraday 45m · Swing 240m")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
