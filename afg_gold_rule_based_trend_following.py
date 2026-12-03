@@ -8,8 +8,6 @@ import html
 import json
 import hashlib
 import time
-import sqlite3
-from pathlib import Path
 
 # ============================================================
 # AFG GOLD | RULE-BASED TREND FOLLOWING
@@ -86,136 +84,110 @@ def add_indicators(df):
     return df.dropna().copy()
 
 
-def _market_cache_path():
-    """Local durable cache for Streamlit reruns/reconnects on the same app volume."""
-    try:
-        base = Path(__file__).resolve().parent
-        base.mkdir(parents=True, exist_ok=True)
-        return str(base / ".afg_market_cache.sqlite3")
-    except Exception:
-        import tempfile
-        return str(Path(tempfile.gettempdir()) / ".afg_market_cache.sqlite3")
-
-
-def _market_db():
-    con = sqlite3.connect(_market_cache_path(), timeout=20)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("CREATE TABLE IF NOT EXISTS candles (cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, saved_at REAL NOT NULL)")
-    con.execute("CREATE TABLE IF NOT EXISTS app_state (state_key TEXT PRIMARY KEY, state_value TEXT NOT NULL)")
-    con.commit()
-    return con
-
-
-def _load_candle_cache(api_key, symbol, interval, allow_stale=False):
-    key = hashlib.sha256(f"{api_key}|{symbol}|{interval}|500".encode()).hexdigest()
-    try:
-        with _market_db() as con:
-            row = con.execute("SELECT payload,saved_at FROM candles WHERE cache_key=?", (key,)).fetchone()
-        if not row:
-            return None
-        age = max(0, time.time() - float(row[1]))
-        if not allow_stale and age > 300:
-            return None
-        df = pd.read_json(row[0], orient="split")
-        df.index = pd.to_datetime(df.index, utc=True)
-        df.index.name = "datetime"
-        return df.sort_index(), age
-    except Exception:
-        return None
-
-
-def _save_candle_cache(api_key, symbol, interval, df):
-    key = hashlib.sha256(f"{api_key}|{symbol}|{interval}|500".encode()).hexdigest()
-    payload = df.to_json(orient="split", date_format="iso")
-    with _market_db() as con:
-        con.execute("INSERT INTO candles(cache_key,payload,saved_at) VALUES(?,?,?) ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload,saved_at=excluded.saved_at", (key, payload, time.time()))
-        con.commit()
-
-
 @st.cache_resource(show_spinner=False)
-def _twelve_data_throttle_state():
+def _twelve_data_local_state():
+    # Local fallback only. Supabase RPC provides the cross-session/cross-instance guard.
     import threading
-    return {"lock": threading.Lock()}
-
-
-def _persisted_cooldown_until():
-    try:
-        with _market_db() as con:
-            row = con.execute("SELECT state_value FROM app_state WHERE state_key='twelve_data_cooldown_until'").fetchone()
-        return float(row[0]) if row else 0.0
-    except Exception:
-        return 0.0
-
-
-def _set_persisted_cooldown(until):
-    with _market_db() as con:
-        con.execute("INSERT INTO app_state(state_key,state_value) VALUES('twelve_data_cooldown_until',?) ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value", (str(float(until)),))
-        con.commit()
+    return {"lock": threading.Lock(), "minute": 0, "minute_count": 0, "cooldown_until": 0.0}
 
 
 def _twelve_data_request(url, params, timeout):
-    state = _twelve_data_throttle_state()
-    with state["lock"]:
-        now = time.time()
-        until = _persisted_cooldown_until()
-        remaining = until - now
-        if remaining > 0:
-            raise RuntimeError(f"Twelve Data cooldown is active ({int(remaining) + 1}s remaining). No API request was sent; verified cached candles may be displayed, but no fresh signal is allowed.")
-        # Unknown plan: enforce a conservative Basic-compatible ceiling of 7
-        # requests/minute (one credit reserved for provider/account overhead).
-        minute_bucket = str(int(now // 60))
-        with _market_db() as con:
-            row = con.execute("SELECT state_value FROM app_state WHERE state_key='api_request_minute'").fetchone()
-            count_row = con.execute("SELECT state_value FROM app_state WHERE state_key='api_request_count'").fetchone()
-            current_bucket = row[0] if row else ""
-            current_count = int(count_row[0]) if count_row else 0
-            if current_bucket != minute_bucket:
-                current_bucket, current_count = minute_bucket, 0
-            if current_count >= 7:
-                wait_seconds = max(2, 61 - int(now % 60))
-                raise RuntimeError(f"Local Twelve Data safety limit reached (7 requests/minute for unknown plan). No request sent; retry in about {wait_seconds}s.")
-            con.execute("INSERT INTO app_state(state_key,state_value) VALUES('api_request_minute',?) ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value", (current_bucket,))
-            con.execute("INSERT INTO app_state(state_key,state_value) VALUES('api_request_count',?) ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value", (str(current_count + 1),))
-            con.commit()
-        response = requests.get(url, params=params, timeout=timeout)
-        if response.status_code == 429:
+    # Reserve a shared API credit in Supabase before every Twelve Data request.
+    reserved = False
+    if globals().get("supabase_market_cache_ready", lambda: False)():
+        try:
+            reservation = supabase_reserve_twelve_data_request()
+            st.session_state.pop("market_quota_warning", None)
+            if not reservation.get("allowed", False):
+                wait_seconds = max(1, int(reservation.get("wait_seconds", 60)))
+                reason = reservation.get("reason", "shared API quota guard")
+                raise RuntimeError(
+                    f"Twelve Data cooldown is active ({wait_seconds}s remaining). "
+                    f"Reason: {reason}. No API request was sent."
+                )
+            reserved = True
+        except RuntimeError:
+            raise
+        except Exception as quota_exc:
+            # SQL migration may not have been applied yet. Use a conservative local guard,
+            # but expose the issue so the owner knows shared protection is not active.
+            st.session_state["market_quota_warning"] = str(quota_exc)
+
+    if not reserved:
+        state = _twelve_data_local_state()
+        with state["lock"]:
+            now = time.time()
+            remaining = state["cooldown_until"] - now
+            if remaining > 0:
+                raise RuntimeError(
+                    f"Twelve Data cooldown is active ({int(remaining) + 1}s remaining). "
+                    "No API request was sent."
+                )
+            minute = int(now // 60)
+            if state["minute"] != minute:
+                state["minute"] = minute
+                state["minute_count"] = 0
+            if state["minute_count"] >= 7:
+                raise RuntimeError("Local safety limit reached (7 Twelve Data requests/minute). Wait for the next minute.")
+            state["minute_count"] += 1
+
+    response = requests.get(url, params=params, timeout=timeout)
+    if response.status_code == 429:
+        body = (response.text or "").lower()
+        retry_after = response.headers.get("Retry-After")
+        daily_limit = any(term in body for term in ("per day", "daily", "800 requests", "daily limit", "daily quota"))
+        if daily_limit:
+            now_utc = datetime.now(timezone.utc)
+            until = (now_utc.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1, seconds=20))
+            wait_seconds = max(60, int((until - now_utc).total_seconds()))
+            reason = "Twelve Data daily quota reported by provider"
+        else:
             try:
-                error_payload = response.json()
-                detail = str(error_payload.get("message", error_payload.get("code", ""))).lower()
-            except Exception:
-                detail = response.text.lower()
-            retry_after = response.headers.get("Retry-After")
-            if any(term in detail for term in ("daily", "per day", "daily limit", "800")):
-                # Basic daily allowance resets at 00:00 UTC; do not retry every five minutes.
-                now_utc = datetime.now(timezone.utc)
-                next_midnight = (now_utc + timedelta(days=1)).replace(hour=0, minute=0, second=15, microsecond=0)
-                wait_seconds = max(60, int((next_midnight - now_utc).total_seconds()))
-                reason = "daily Basic-plan quota appears exhausted"
-            else:
+                wait_seconds = max(65, min(int(float(retry_after)), 3600)) if retry_after else 65
+            except (TypeError, ValueError):
                 wait_seconds = 65
-                reason = "per-minute API credit limit or provider throttling"
-                if retry_after:
-                    try:
-                        wait_seconds = max(60, min(int(float(retry_after)) + 2, 3600))
-                    except (TypeError, ValueError):
-                        pass
-            _set_persisted_cooldown(time.time() + wait_seconds)
-            raise RuntimeError(f"Twelve Data rate limit (429): {reason}. Requests paused for about {wait_seconds}s; cooldown is saved across sessions. No immediate retry was sent.")
-        response.raise_for_status()
-        return response
+            until = datetime.now(timezone.utc) + timedelta(seconds=wait_seconds)
+            reason = "Twelve Data HTTP 429 rate limit"
+        try:
+            if globals().get("supabase_market_cache_ready", lambda: False)():
+                supabase_set_twelve_data_cooldown(until, reason)
+            else:
+                _twelve_data_local_state()["cooldown_until"] = time.time() + wait_seconds
+        except Exception:
+            _twelve_data_local_state()["cooldown_until"] = time.time() + wait_seconds
+        raise RuntimeError(
+            f"Twelve Data rate limit (429). Requests paused for about {wait_seconds}s. {reason}."
+        )
+    response.raise_for_status()
+    return response
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def _get_candles_cached(api_key, interval, symbol):
-    """One canonical 500-candle request per asset/timeframe, shared across profiles."""
-    cached = _load_candle_cache(api_key, symbol, interval, allow_stale=False)
-    if cached:
-        return cached[0]
-    url = "https://api.twelvedata.com/time_series"
-    params = {"symbol": symbol, "interval": interval, "outputsize": 500,
-              "apikey": api_key, "format": "JSON", "timezone": "UTC"}
-    response = _twelve_data_request(url, params, 25)
-    payload = response.json()
+def _raise_if_twelve_data_error_payload(payload):
+    if isinstance(payload, dict) and "values" not in payload and "price" not in payload:
+        code = str(payload.get("code", "")).strip()
+        message = str(payload.get("message", payload.get("status", "Twelve Data returned an error")))
+        lower = message.lower()
+        if code == "429" or "rate limit" in lower or "api credits" in lower or "too many requests" in lower:
+            daily_limit = any(term in lower for term in ("per day", "daily", "800 requests", "daily quota"))
+            now_utc = datetime.now(timezone.utc)
+            if daily_limit:
+                until = now_utc.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1, seconds=20)
+                reason = "Twelve Data daily quota reported in API response"
+            else:
+                until = now_utc + timedelta(seconds=65)
+                reason = "Twelve Data rate limit reported in API response"
+            try:
+                if globals().get("supabase_market_cache_ready", lambda: False)():
+                    supabase_set_twelve_data_cooldown(until, reason)
+                else:
+                    _twelve_data_local_state()["cooldown_until"] = time.time() + max(1, int((until-now_utc).total_seconds()))
+            except Exception:
+                _twelve_data_local_state()["cooldown_until"] = time.time() + max(1, int((until-now_utc).total_seconds()))
+            wait = max(1, int((until - now_utc).total_seconds()))
+            raise RuntimeError(f"Twelve Data limit detected ({code or 'API error'}): {message}. Requests paused for {wait}s.")
+
+
+def _candles_from_payload(payload):
     if "values" not in payload:
         raise ValueError(payload.get("message", payload.get("code", "No candle data returned")))
     df = pd.DataFrame(payload["values"])
@@ -223,31 +195,61 @@ def _get_candles_cached(api_key, interval, symbol):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
-    df = df.sort_values("datetime").set_index("datetime")
     if len(df) < 210:
-        raise ValueError(f"Insufficient verified candles for {symbol} {interval}: {len(df)} received; at least 210 required.")
-    _save_candle_cache(api_key, symbol, interval, df)
+        raise ValueError(f"Twelve Data returned only {len(df)} valid candles; at least 210 are required.")
+    return df.sort_values("datetime").set_index("datetime")
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _get_candles_cached(api_key, interval, symbol):
+    # Reuse the same key for all profiles; outputsize differences must not cause duplicate API calls.
+    cached = None
+    try:
+        cached = supabase_get_market_candles(symbol, interval)
+        if cached is not None:
+            age = (datetime.now(timezone.utc) - cached["fetched_at"]).total_seconds()
+            if age <= 300:
+                return cached["data"]
+    except Exception:
+        pass
+
+    response = _twelve_data_request(
+        "https://api.twelvedata.com/time_series",
+        {"symbol": symbol, "interval": interval, "outputsize": 500,
+         "apikey": api_key, "format": "JSON", "timezone": "UTC"},
+        25,
+    )
+    candle_payload = response.json()
+    _raise_if_twelve_data_error_payload(candle_payload)
+    df = _candles_from_payload(candle_payload)
+    try:
+        supabase_save_market_candles(symbol, interval, df)
+    except Exception as cache_exc:
+        # A cache write failure must not invalidate genuine live market data.
+        st.session_state["market_cache_warning"] = str(cache_exc)
     return df
 
 
 def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
-    # outputsize is intentionally normalized: profiles share the same underlying cache key.
+    """Return canonical cached candles; outputsize is retained for call compatibility."""
     return _get_candles_cached(api_key, interval, symbol)
 
 
-def get_persisted_candles(api_key, interval, symbol):
-    return _load_candle_cache(api_key, symbol, interval, allow_stale=True)
+def get_persisted_candles(symbol, interval):
+    """Load last real candles from Supabase for display-only fallback after API failure."""
+    cached = supabase_get_market_candles(symbol, interval)
+    return cached["data"] if cached else None
 
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_live_quote(api_key, symbol="XAU/USD"):
-    """Cache the live quote briefly; never substitute a candle close."""
+    """Fetch a real spot quote; never substitute a candle close."""
     response = _twelve_data_request(
         "https://api.twelvedata.com/price",
-        {"symbol": symbol, "apikey": api_key},
-        15,
+        {"symbol": symbol, "apikey": api_key}, 15,
     )
     payload = response.json()
+    _raise_if_twelve_data_error_payload(payload)
     if "price" not in payload:
         raise ValueError(payload.get("message", payload.get("code", "Live quote unavailable")))
     value = float(payload["price"])
@@ -680,6 +682,97 @@ def supabase_ready():
     
     
     return bool(supabase_url and supabase_key)
+
+
+# ---------------- Twelve Data shared cache / quota persistence ----------------
+def supabase_market_cache_ready():
+    return bool(supabase_url and supabase_service_role_key)
+
+
+def _supabase_market_headers(prefer=None):
+    if not supabase_market_cache_ready():
+        raise RuntimeError("Add SUPABASE_SERVICE_ROLE_KEY to Streamlit Secrets to enable shared market-data storage.")
+    headers = supabase_service_headers(prefer)
+    return headers
+
+
+def supabase_get_market_candles(symbol, interval):
+    if not supabase_market_cache_ready():
+        return None
+    cache_key = f"{symbol}|{interval}"
+    response = requests.get(
+        f"{supabase_url}/rest/v1/afg_market_candles",
+        params={"cache_key": f"eq.{cache_key}", "select": "candles,fetched_at", "limit": "1"},
+        headers=_supabase_market_headers(), timeout=15,
+    )
+    if response.status_code in (404, 406):
+        return None
+    response.raise_for_status()
+    rows = response.json()
+    if not rows:
+        return None
+    fetched_at = pd.Timestamp(rows[0]["fetched_at"]).to_pydatetime()
+    if fetched_at.tzinfo is None:
+        fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+    frame = pd.DataFrame(rows[0]["candles"])
+    if frame.empty:
+        return None
+    frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
+    for col in ("open", "high", "low", "close"):
+        frame[col] = pd.to_numeric(frame[col], errors="coerce")
+    frame = frame.dropna(subset=["datetime", "open", "high", "low", "close"])
+    if len(frame) < 210:
+        return None
+    frame = frame.sort_values("datetime").set_index("datetime")
+    return {"data": frame, "fetched_at": fetched_at}
+
+
+def supabase_save_market_candles(symbol, interval, df):
+    if not supabase_market_cache_ready():
+        return False
+    records = df.reset_index().copy()
+    records["datetime"] = pd.to_datetime(records["datetime"], utc=True).map(lambda x: x.isoformat())
+    for col in ("open", "high", "low", "close"):
+        records[col] = pd.to_numeric(records[col], errors="coerce")
+    payload = {
+        "cache_key": f"{symbol}|{interval}",
+        "asset": symbol,
+        "interval": interval,
+        "candles": records[["datetime", "open", "high", "low", "close"]].to_dict(orient="records"),
+        "latest_candle_at": records["datetime"].iloc[-1],
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    response = requests.post(
+        f"{supabase_url}/rest/v1/afg_market_candles",
+        json=payload,
+        headers=_supabase_market_headers("resolution=merge-duplicates,return=minimal"),
+        timeout=20,
+    )
+    response.raise_for_status()
+    return True
+
+
+def supabase_reserve_twelve_data_request():
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/afg_reserve_twelve_data_request",
+        json={"p_minute_limit": 7, "p_daily_limit": 780},
+        headers=_supabase_market_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    result = response.json()
+    if isinstance(result, list) and result:
+        result = result[0]
+    return result if isinstance(result, dict) else {"allowed": False, "wait_seconds": 60, "reason": "Invalid Supabase quota response"}
+
+
+def supabase_set_twelve_data_cooldown(until, reason):
+    response = requests.post(
+        f"{supabase_url}/rest/v1/rpc/afg_set_twelve_data_cooldown",
+        json={"p_cooldown_until": until.isoformat(), "p_reason": str(reason)[:300]},
+        headers=_supabase_market_headers(), timeout=15,
+    )
+    response.raise_for_status()
+    return True
 
 def supabase_get_outcome(signal_key):
     """Return the user-confirmed outcome for one immutable signal, if recorded."""
@@ -1467,12 +1560,18 @@ except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
     if not (last_good and last_good.get("profile") == profile):
         try:
-            _persisted_parts = [get_persisted_candles(api_key, tf, "XAU/USD") for tf in (entry_tf, trend_tf, confirm_tf)]
-            if all(part is not None for part in _persisted_parts):
-                last_good = {"profile": profile, "entry": _persisted_parts[0][0], "trend": _persisted_parts[1][0], "confirm": _persisted_parts[2][0], "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label)}
-                _persisted_age = max(part[1] for part in _persisted_parts)
+            _cached_entry = get_persisted_candles("XAU/USD", entry_tf)
+            _cached_trend = get_persisted_candles("XAU/USD", trend_tf)
+            _cached_confirm = get_persisted_candles("XAU/USD", confirm_tf)
+            if all(x is not None for x in (_cached_entry, _cached_trend, _cached_confirm)):
+                last_good = {
+                    "profile": profile, "entry": _cached_entry, "trend": _cached_trend,
+                    "confirm": _cached_confirm,
+                    "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
+                }
+                st.session_state["_afg_last_good_candles"] = last_good
         except Exception:
-            last_good = None
+            pass
     if last_good and last_good.get("profile") == profile:
         entry_data = last_good["entry"]
         trend_data = last_good["trend"]
@@ -1483,8 +1582,7 @@ except Exception as exc:
                               use_session, entry_label, trend_label, confirm_label, profile)
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
         st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
-        _age_text = f" Persisted candle age: {int(_persisted_age // 60)} minutes." if "_persisted_age" in locals() else ""
-        st.caption("Showing last successfully received real candles from the persistent local cache." + _age_text + " The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
+        st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
         st.session_state["_afg_data_is_fallback"] = True
     else:
         st.error(f"Market data error: {html.escape(str(exc))}")
@@ -1805,6 +1903,12 @@ else:
 
 if supabase_ready():
     st.sidebar.success("Supabase credentials loaded")
+    if not supabase_market_cache_ready():
+        st.sidebar.warning("Persistent market cache is not active: add SUPABASE_SERVICE_ROLE_KEY to Streamlit Secrets.")
+    if st.session_state.get("market_quota_warning"):
+        st.sidebar.warning("Shared Twelve Data quota guard is not active yet: " + html.escape(st.session_state["market_quota_warning"]))
+    if st.session_state.get("market_cache_warning"):
+        st.sidebar.warning("Market candle cache save issue: " + html.escape(st.session_state["market_cache_warning"]))
 else:
     st.sidebar.warning("Supabase not connected: add SUPABASE_URL and SUPABASE_KEY in Streamlit Secrets.")
 if st.session_state.get("supabase_error"):
@@ -1940,19 +2044,28 @@ try:
             profile, asset="BTC/USD"
         )
 except Exception as btc_data_exc:
-    _btc_cached_parts = [get_persisted_candles(api_key, tf, "BTC/USD") for tf in (_btc_entry_tf, _btc_trend_tf, _btc_confirm_tf)]
-    if all(part is not None for part in _btc_cached_parts):
-        _btc_entry_data, _btc_trend_data, _btc_confirm_data = [part[0] for part in _btc_cached_parts]
-        btc_signal = build_signal(_btc_entry_data, _btc_trend_data, _btc_confirm_data, min_adx, min_score, use_session, _btc_entry_label, _btc_trend_label, _btc_confirm_label, profile, asset="BTC/USD")
-        btc_signal["side"] = "WAIT"
-        btc_signal["score"] = 0
-        btc_signal["reason"] = "STALE CACHED BTC CANDLES — NEW SIGNAL BLOCKED UNTIL LIVE DATA RECOVERS"
-        st.warning("BTC/USD live data unavailable: " + html.escape(str(btc_data_exc)))
-        st.caption("Persisted real candles are displayed for reference only. No fresh BTC signal or Telegram alert is permitted from stale data.")
-    else:
-        st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
-        st.caption("Gold remains independent. No verified BTC candles are available in persistent cache.")
+    st.warning("BTC/USD live data temporarily unavailable: " + html.escape(str(btc_data_exc)))
+    try:
+        _btc_entry_data = get_persisted_candles("BTC/USD", _btc_entry_tf)
+        _btc_trend_data = get_persisted_candles("BTC/USD", _btc_trend_tf)
+        _btc_confirm_data = get_persisted_candles("BTC/USD", _btc_confirm_tf)
+        if all(x is not None for x in (_btc_entry_data, _btc_trend_data, _btc_confirm_data)):
+            btc_signal = build_signal(
+                _btc_entry_data, _btc_trend_data, _btc_confirm_data,
+                min_adx, min_score, use_session,
+                _btc_entry_label, _btc_trend_label, _btc_confirm_label,
+                profile, asset="BTC/USD"
+            )
+            btc_signal["side"] = "WAIT"
+            btc_signal["score"] = 0
+            btc_signal["reason"] = "STALE SUPABASE CANDLES — BTC NEW SIGNAL BLOCKED"
+            st.caption("Showing previously verified BTC/USD candles from Supabase for display only. No new signal is allowed from cached data.")
+        else:
+            btc_signal = None
+            st.caption("No previously verified BTC/USD candles are stored in Supabase yet.")
+    except Exception as _btc_cache_exc:
         btc_signal = None
+        st.caption("Supabase BTC candle cache is unavailable: " + html.escape(str(_btc_cache_exc)))
 
 if btc_signal is not None:
     _btc_now = datetime.now(timezone.utc)
