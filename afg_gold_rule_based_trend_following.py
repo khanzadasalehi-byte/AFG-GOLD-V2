@@ -608,6 +608,58 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         if structure_score < 40 or not has_directional_event or not has_structural_context:
             side = "WAIT"
 
+    # INTRADAY REAL-MOVE FILTER (15M entry, 1H trend, 4H confirmation).
+    # Accept either a confirmed initial impulse or a pullback continuation;
+    # never treat a wick-only break as an entry trigger.
+    intraday_setup_mode = "WAIT"
+    intraday_entry_checks = {}
+    if profile == "Intraday" and side in ("BUY", "SELL"):
+        closed_entry = a.iloc[:-1]
+        recent_closed = closed_entry.tail(9)
+        prior_bars = closed_entry.iloc[-9:-1]
+        candle_range = max(float(x.high - x.low), 1e-12)
+        candle_body = abs(float(x.close - x.open))
+        body_ratio = candle_body / candle_range
+        close_location = (float(x.close - x.low) / candle_range)
+        atr_now = max(float(x.atr), 1e-12)
+        impulse_size_ok = candle_range >= 0.75 * atr_now and body_ratio >= 0.55
+        if side == "BUY":
+            impulse_break = len(prior_bars) >= 6 and float(x.close) > float(prior_bars.high.max())
+            impulse_close = close_location >= 0.75
+            htf_aligned = (one.ema20 > one.ema50 and one.close > one.ema200
+                           and four.ema20 > four.ema50)
+            pullback_seen = bool((recent_closed.iloc[:-1].low <= recent_closed.iloc[:-1].ema20 + 0.15 * atr_now).any()) if len(recent_closed) > 1 else False
+            continuation_reclaim = (pullback_seen and x.close > x.open
+                                    and x.close > p.high and x.close > x.ema20
+                                    and x.macd > x.macd_signal and x.rsi >= 50)
+            impulse_valid = impulse_break and impulse_close and impulse_size_ok and htf_aligned and x.macd > x.macd_signal and x.rsi >= 52
+            continuation_valid = continuation_reclaim and htf_aligned
+        else:
+            impulse_break = len(prior_bars) >= 6 and float(x.close) < float(prior_bars.low.min())
+            impulse_close = close_location <= 0.25
+            htf_aligned = (one.ema20 < one.ema50 and one.close < one.ema200
+                           and four.ema20 < four.ema50)
+            pullback_seen = bool((recent_closed.iloc[:-1].high >= recent_closed.iloc[:-1].ema20 - 0.15 * atr_now).any()) if len(recent_closed) > 1 else False
+            continuation_reclaim = (pullback_seen and x.close < x.open
+                                    and x.close < p.low and x.close < x.ema20
+                                    and x.macd < x.macd_signal and x.rsi <= 50)
+            impulse_valid = impulse_break and impulse_close and impulse_size_ok and htf_aligned and x.macd < x.macd_signal and x.rsi <= 48
+            continuation_valid = continuation_reclaim and htf_aligned
+        intraday_setup_mode = ("EARLY IMPULSE" if impulse_valid else
+                               "TREND CONTINUATION" if continuation_valid else "WAIT")
+        intraday_entry_checks = {
+            "1H + 4H trend aligned": bool(htf_aligned),
+            "15M closed-candle impulse breakout": bool(impulse_break),
+            "Impulse candle body/range strength": bool(impulse_size_ok),
+            "Impulse closes near directional extreme": bool(impulse_close),
+            "Valid EMA20 pullback and continuation reclaim": bool(continuation_valid),
+            "Impulse or continuation setup confirmed": bool(impulse_valid or continuation_valid),
+        }
+        checks = dict(checks)
+        checks.update(intraday_entry_checks)
+        if not (impulse_valid or continuation_valid):
+            side = "WAIT"
+
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
@@ -669,7 +721,13 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
+        if not market_open:
+            reason = market_state
+        elif profile == "Intraday" and intraday_entry_checks:
+            missing = [name for name, passed in intraday_entry_checks.items() if not passed]
+            reason = "WAIT — INTRADAY CONFIRMATION MISSING: " + ", ".join(missing[:3])
+        else:
+            reason = "WAIT FOR A VALID TREND SETUP"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
@@ -693,7 +751,9 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "profile": profile,
         "trend_label": trend_label, "confirm_label": confirm_label,
         "reversal_confirmed_for": reversal_confirmed_for,
-        "setup_type": setup_type if side != "WAIT" else "WAIT",
+        "setup_type": (intraday_setup_mode if profile == "Intraday" and side != "WAIT" else setup_type if side != "WAIT" else "WAIT"),
+        "intraday_setup_mode": intraday_setup_mode if profile == "Intraday" else None,
+        "intraday_entry_checks": intraday_entry_checks if profile == "Intraday" else {},
         "candle_time": a.index[-2],
         "signal_number": None,
     }
@@ -1137,16 +1197,14 @@ def profile_validity_minutes(profile):
 
 
 def manage_active_signal(active_row, candles, now_utc):
-    """Expire unfilled setups on time, but manage entered trades until SL or TP3.
+    """Manage a published signal snapshot, not a broker position.
 
-    Signal validity controls how long an unfilled LIMIT setup may wait for entry.
-    Once a MARKET or LIMIT entry is activated, its trade lifecycle is independent
-    of that countdown: never publish an opposite setup merely because the timer
-    reached zero. The active trade remains locked until a completed candle confirms
-    its stop loss or TP3.
+    AFG GOLD cannot know whether the user actually entered at a broker. MARKET
+    publication or a LIMIT-zone touch must therefore never lock future signals
+    until SL/TP3. The signal remains immutable for its configured validity, while
+    completed candles may close it early on SL/TP3. At expiry it is closed and a
+    fresh market evaluation is allowed.
     """
-    entry_type = str(active_row.get("entry_type", "MARKET")).upper()
-    opened_at = active_row.get("trade_opened_at")
     validity = profile_validity_minutes(active_row.get("profile", "Intraday"))
     expiry_value = active_row.get("expires_at")
     expiry = pd.Timestamp(expiry_value).to_pydatetime() if expiry_value else (
@@ -1154,53 +1212,31 @@ def manage_active_signal(active_row, candles, now_utc):
     )
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
-    valid_candles = candles.loc[candles.index <= pd.Timestamp(expiry)]
 
-    # MARKET entries are active immediately; LIMIT entries activate only on a
-    # real price touch that occurred before the setup's expiry.
-    if not opened_at and entry_type == "MARKET":
-        active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
-        opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
-    if not opened_at and entry_type == "LIMIT":
-        touch_time = find_limit_entry_touch(active_row, valid_candles)
-        if touch_time:
-            if limit_entry_candle_stop_hit(active_row, valid_candles, touch_time):
-                supabase_update_signal(active_row["signal_key"], {
-                    "status": "INVALIDATED", "closed_at": touch_time,
-                    "last_review_at": now_utc.isoformat(),
-                    "last_review_reason": "STOP LOSS ALSO TOUCHED IN LIMIT ENTRY CANDLE; CONSERVATIVE CLOSE",
-                })
-                return None, {"state": "STOPPED_ON_ENTRY_CANDLE"}
-            active_row = supabase_mark_trade_open(active_row["signal_key"], touch_time)
-            opened_at = active_row.get("trade_opened_at") or touch_time
-
-    # After entry, inspect all available completed candles, including candles
-    # after the original signal-validity deadline.
-    if opened_at:
+    # If a signal entry was reached, inspect completed candles for terminal
+    # outcomes, but this is signal tracking only—not confirmation of a broker trade.
+    if active_row.get("trade_opened_at"):
         event = terminal_trade_event(active_row, candles)
         if event:
             supabase_update_signal(active_row["signal_key"], {
                 "status": event["status"], "closed_at": event["time"],
                 "last_review_at": now_utc.isoformat(),
-                "last_review_reason": event["reason"] + "; READY FOR A NEW SETUP",
+                "last_review_reason": event["reason"] + "; READY FOR A NEW SIGNAL REVIEW",
             })
             return None, event
-        if expiry <= now_utc:
-            # Keep the existing direction and immutable trade levels active.
-            # Do not expire an entered trade or allow an opposite signal here.
-            return active_row, {"state": "OPEN_TRADE_VALIDITY_ENDED"}
-        return active_row, {"state": "OPEN"}
 
-    # An unfilled LIMIT setup expires normally; it is safe to review a new setup.
     if expiry <= now_utc:
         supabase_update_signal(active_row["signal_key"], {
             "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
             "last_review_at": now_utc.isoformat(),
-            "last_review_reason": f"{validity}-MINUTE {active_row.get('profile', 'Intraday')} LIMIT SETUP EXPIRED WITHOUT ENTRY; NO OPEN TRADE",
+            "last_review_reason": (
+                f"{validity}-MINUTE SIGNAL VALIDITY EXPIRED; SNAPSHOT CLOSED; "
+                "BROKER POSITION IS NOT VERIFIED; READY FOR A NEW SETUP"
+            ),
         })
         return None, {"state": f"EXPIRED_{validity}_MINUTES"}
 
-    return active_row, {"state": "PENDING_LIMIT"}
+    return active_row, {"state": "ACTIVE_SIGNAL_SNAPSHOT"}
 
 
 def restore_signal_snapshot(signal, snapshot):
@@ -1494,7 +1530,7 @@ min_adx = st.sidebar.slider(
 use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("Profile timing: Scalping 30m · Intraday 45m · Swing 240m")
+st.sidebar.caption("Intraday focus: 15M entry · 1H trend · 4H confirmation | Validity 45m. Other profiles remain available.")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
@@ -1532,7 +1568,7 @@ if hasattr(st, "fragment"):
 else:
     st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
-st.sidebar.caption("Signal expiry/lifecycle check: every 1 minute · market candle cache: 5 minutes")
+st.sidebar.caption("Signal lifecycle timer refresh: every 1 minute (not a 1M trading profile) · market candle cache: 5 minutes")
 _last_check_label = st.session_state.get("_afg_market_check_label")
 if _last_check_label:
     st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
@@ -1627,16 +1663,12 @@ except Exception as exc:
 else:
     st.session_state["_afg_data_is_fallback"] = False
 
-# The first run may make the initial decision. Later publication/lifecycle decisions
-# are rate-limited to the selected profile's validity interval.
+# Evaluate the market on each scheduled refresh. A published signal snapshot is
+# preserved until its own expiry; when no active snapshot exists, a fresh setup
+# may be published immediately (without waiting another full validity interval).
 _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
-_decision_due = (
-    _last_decision is None
-    or (_now_for_decision - _last_decision).total_seconds() >= valid_minutes * 60
-)
-if _decision_due:
-    st.session_state["_afg_last_decision_review"] = _now_for_decision
+_decision_due = True
 
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
@@ -1646,7 +1678,6 @@ if supabase_ready():
         active_row = supabase_load_latest_active_signal(profile)
         if active_row:
             now_utc = datetime.now(timezone.utc)
-            market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc)
             if managed_row is None:
                 _decision_due = True
@@ -1783,13 +1814,10 @@ if st.session_state.get("signal_signature") != signature:
 generated = st.session_state["signal_generated_at"]
 expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=valid_minutes))
 remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
-_active_trade_open = bool((recovered_snapshot and recovered_snapshot.get("trade_opened_at"))
-                          or st.session_state.get("signal_trade_opened_at"))
+# The app has no broker connection, so it must not label a signal as an open trade.
+_active_trade_open = False
 _countdown_display = f"{remaining//60:02d}:{remaining%60:02d}"
-_validity_caption = (
-    "TRADE OPEN · MANAGED UNTIL SL / TP3"
-    if _active_trade_open and remaining == 0 else f"{valid_minutes}-MINUTE SETUP VALIDITY"
-)
+_validity_caption = f"{valid_minutes}-MINUTE SIGNAL VALIDITY"
 if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
     signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
 
@@ -1820,7 +1848,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'OPEN TRADE — MANAGING UNTIL SL / TP3' if _active_trade_open and remaining == 0 else f'SIGNAL VALID UNTIL {valid_minutes}-MINUTE REVIEW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else f'MARKET ENTRY — {valid_minutes}-MINUTE VALIDITY'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'BROKER TRADE STATUS UNVERIFIED' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else f'SIGNAL VALID FOR {valid_minutes} MINUTES'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
@@ -1828,7 +1856,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">{_validity_caption}</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">{'TRADE MANAGEMENT ACTIVE' if _active_trade_open and remaining == 0 else f'ENDS AFTER {valid_minutes} MINUTES'}</div></div>
+      <div class="small-muted">{'BROKER STATUS NOT CONNECTED' if _active_trade_open else f'ENDS AFTER {valid_minutes} MINUTES'}</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -2081,12 +2109,8 @@ except Exception as btc_data_exc:
 if btc_signal is not None:
     _btc_now = datetime.now(timezone.utc)
     _btc_last_decision = st.session_state.get("_afg_btc_last_decision_review")
-    _btc_decision_due = (
-        _btc_last_decision is None
-        or (_btc_now - _btc_last_decision).total_seconds() >= valid_minutes * 60
-    )
-    if _btc_decision_due:
-        st.session_state["_afg_btc_last_decision_review"] = _btc_now
+    _btc_decision_due = True
+    st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
     _btc_recovered = None
     if supabase_ready():
