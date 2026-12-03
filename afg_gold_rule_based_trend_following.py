@@ -84,6 +84,39 @@ def add_indicators(df):
     return df.dropna().copy()
 
 
+@st.cache_resource(show_spinner=False)
+def _twelve_data_throttle_state():
+    # Shared across Streamlit reruns and browser sessions in this app process.
+    import threading
+    return {"cooldown_until": 0.0, "lock": threading.Lock(), "reason": ""}
+
+def _twelve_data_check_cooldown():
+    state = _twelve_data_throttle_state()
+    with state["lock"]:
+        remaining = state["cooldown_until"] - time.time()
+        reason = state.get("reason", "")
+    if remaining > 0:
+        raise RuntimeError(
+            f"Twelve Data rate limit cooldown is active ({int(remaining) + 1}s remaining). "
+            "No API request was sent; cached market data may be displayed, but do not create a fresh signal from stale data."
+        )
+
+def _twelve_data_start_cooldown(response):
+    # Respect Retry-After when supplied; otherwise pause all Twelve Data calls
+    # for five minutes so six symbol/timeframe calls do not immediately repeat 429.
+    wait_seconds = 300
+    retry_after = response.headers.get("Retry-After") if response is not None else None
+    if retry_after:
+        try:
+            wait_seconds = max(60, min(int(float(retry_after)), 3600))
+        except (TypeError, ValueError):
+            pass
+    state = _twelve_data_throttle_state()
+    with state["lock"]:
+        state["cooldown_until"] = max(state["cooldown_until"], time.time() + wait_seconds)
+        state["reason"] = "HTTP 429"
+    return wait_seconds
+
 @st.cache_data(ttl=300, show_spinner=False)
 def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     """Cache each real symbol/timeframe candle response for five minutes.
@@ -103,9 +136,13 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     # Do not retry 429 immediately: retries spend more API requests while
     # the provider is already throttling this account. A successful response
     # is cached above and reused across Streamlit timer/widget reruns.
+    _twelve_data_check_cooldown()
     response = requests.get(url, params=params, timeout=25)
     if response.status_code == 429:
-        raise RuntimeError("Twelve Data rate limit (429). Waiting for the five-minute candle cache / provider reset; no immediate retry was sent.")
+        wait_seconds = _twelve_data_start_cooldown(response)
+        raise RuntimeError(
+            f"Twelve Data rate limit (429). All Twelve Data requests are paused for about {wait_seconds} seconds; no immediate retry was sent."
+        )
     response.raise_for_status()
     payload = response.json()
     if "values" not in payload:
@@ -120,11 +157,17 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
 @st.cache_data(ttl=60, show_spinner=False)
 def get_live_quote(api_key, symbol="XAU/USD"):
     """Fetch the latest Twelve Data spot quote; never substitute a candle close."""
+    _twelve_data_check_cooldown()
     response = requests.get(
         "https://api.twelvedata.com/price",
         params={"symbol": symbol, "apikey": api_key},
         timeout=15,
     )
+    if response.status_code == 429:
+        wait_seconds = _twelve_data_start_cooldown(response)
+        raise RuntimeError(
+            f"Twelve Data rate limit (429). All Twelve Data requests are paused for about {wait_seconds} seconds; no immediate retry was sent."
+        )
     response.raise_for_status()
     payload = response.json()
     if "price" not in payload:
