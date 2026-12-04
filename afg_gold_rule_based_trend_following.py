@@ -75,18 +75,15 @@ def adx(df, n=14):
 
 def add_indicators(df):
     df = df.copy()
-    for n in (9, 20, 50, 200):
+    for n in (20, 50, 200):
         df[f"ema{n}"] = ema(df["close"], n)
     df["rsi"] = rsi(df["close"])
     df["atr"] = atr(df)
     df["adx"] = adx(df)
-    # MACD is included as an additional momentum confirmation.
-    macd_fast = ema(df["close"], 12)
-    macd_slow = ema(df["close"], 26)
-    df["macd"] = macd_fast - macd_slow
-    df["macd_signal"] = ema(df["macd"], 9)
-    required = ["open", "high", "low", "close", "ema9", "ema20", "ema50", "ema200",
-                "rsi", "atr", "adx", "macd", "macd_signal"]
+    # Only indicators required by the single Rule-Based Trend engine and
+    # its ATR-based trade levels are calculated. No MACD/alternate strategy.
+    required = ["open", "high", "low", "close", "ema20", "ema50", "ema200",
+                "rsi", "atr", "adx"]
     # Provider volume is optional; missing volume must not erase valid OHLC candles.
     return df.dropna(subset=required).copy()
 
@@ -333,7 +330,7 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
                  entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD",
                  use_live_confirm=False):
-    """Profile-independent rule engine; preserves the original 7-rule Intraday logic."""
+    """The only signal-generation engine: seven Rule-Based Trend checks."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
     c = add_indicators(confirm_df)
@@ -344,84 +341,41 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # The newest row from Twelve Data may still be forming.
     x, p = a.iloc[-2], a.iloc[-3]
     one = b.iloc[-2]
-    # Rule-Based Trend checks use completed 1M/15M candles and the current
-    # available 4H trend confirmation; no separate structure or M1 trigger runs.
+    # The single strategy uses completed 1M/15M candles and the latest
+    # available 4H trend confirmation. No secondary signal engine is called.
     four = c.iloc[-1] if use_live_confirm else c.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    smart_structure = {
-        "bias": "NEUTRAL", "bos": None, "choch": None, "sweep": None,
-        "fvg": None, "order_block": None,
-        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
-        "buy_zone_type": None, "sell_zone_type": None,
+    # ONE strategy for every profile: the same seven Rule-Based Trend checks.
+    # Profiles retain their UI/validity settings but do not switch strategy rules.
+    long_checks = {
+        f"{trend_label} bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
+        f"{confirm_label} bullish trend": four.ema20 > four.ema50,
+        f"{entry_label} EMA alignment": x.ema20 > x.ema50,
+        "ADX trend strength": x.adx >= min_adx,
+        "RSI bullish momentum": 50 <= x.rsi <= 72,
+        "Bullish candle confirmation": x.close > x.open and x.close > p.high,
+        f"Price above {entry_label} EMA20": x.close > x.ema20,
     }
-
-    # Intraday retains the original seven checks. Scalping and Swing use a
-    # separate ten-factor model with profile-specific weights. Every score is
-    # normalized to 0..100 and a signal is allowed at or above the selected threshold (>=).
-    if profile == "Intraday":
-        long_checks = {
-            f"{trend_label} bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
-            f"{confirm_label} bullish trend": four.ema20 > four.ema50,
-            f"{entry_label} EMA alignment": x.ema20 > x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bullish momentum": 50 <= x.rsi <= 72,
-            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
-            f"Price above {entry_label} EMA20": x.close > x.ema20,
-        }
-        short_checks = {
-            f"{trend_label} bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
-            f"{confirm_label} bearish trend": four.ema20 < four.ema50,
-            f"{entry_label} EMA alignment": x.ema20 < x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bearish momentum": 28 <= x.rsi <= 50,
-            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
-            f"Price below {entry_label} EMA20": x.close < x.ema20,
-        }
-        # Intraday score weights reflect the relative value of each independent
-        # confirmation; the displayed score is setup quality, not win probability.
-        weights = {
-            list(long_checks)[0]: 2.0,  # higher-timeframe trend
-            list(long_checks)[1]: 2.0,  # confirmation timeframe
-            list(long_checks)[2]: 1.0,  # entry timeframe alignment
-            list(long_checks)[3]: 1.5,  # ADX strength
-            list(long_checks)[4]: 1.0,  # RSI momentum
-            list(long_checks)[5]: 1.5,  # closed-candle confirmation
-            list(long_checks)[6]: 1.0,  # price vs EMA20
-        }
-    else:
-        # Different weighting by holding horizon: fast momentum matters more
-        # for Scalping; higher-timeframe structure matters more for Swing.
-        base_rules_long = {
-            f"{trend_label} EMA20 > EMA50": one.ema20 > one.ema50,
-            f"{trend_label} price > EMA200": one.close > one.ema200,
-            f"{confirm_label} EMA20 > EMA50": four.ema20 > four.ema50,
-            f"{entry_label} EMA20 > EMA50": x.ema20 > x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bullish momentum": 50 <= x.rsi <= 72,
-            "Bullish candle confirmation": x.close > x.open and x.close > p.high,
-            "Price above EMA20": x.close > x.ema20,
-            "MACD bullish confirmation": x.macd > x.macd_signal,
-            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
-        }
-        base_rules_short = {
-            f"{trend_label} EMA20 < EMA50": one.ema20 < one.ema50,
-            f"{trend_label} price < EMA200": one.close < one.ema200,
-            f"{confirm_label} EMA20 < EMA50": four.ema20 < four.ema50,
-            f"{entry_label} EMA20 < EMA50": x.ema20 < x.ema50,
-            "ADX trend strength": x.adx >= min_adx,
-            "RSI bearish momentum": 28 <= x.rsi <= 50,
-            "Bearish candle confirmation": x.close < x.open and x.close < p.low,
-            "Price below EMA20": x.close < x.ema20,
-            "MACD bearish confirmation": x.macd < x.macd_signal,
-            "Volatility acceptable": 0.05 <= (x.atr / x.close * 100) <= 3.5,
-        }
-        if profile == "Scalping":
-            weights = {k: w for k, w in zip(base_rules_long, (1.0, 0.5, 0.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.0))}
-        else:  # Swing
-            weights = {k: w for k, w in zip(base_rules_long, (1.5, 2.0, 2.0, 0.75, 0.75, 0.75, 0.5, 0.75, 0.75, 0.75))}
-        long_checks, short_checks = base_rules_long, base_rules_short
+    short_checks = {
+        f"{trend_label} bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
+        f"{confirm_label} bearish trend": four.ema20 < four.ema50,
+        f"{entry_label} EMA alignment": x.ema20 < x.ema50,
+        "ADX trend strength": x.adx >= min_adx,
+        "RSI bearish momentum": 28 <= x.rsi <= 50,
+        "Bearish candle confirmation": x.close < x.open and x.close < p.low,
+        f"Price below {entry_label} EMA20": x.close < x.ema20,
+    }
+    weights = {
+        list(long_checks)[0]: 2.0,  # higher-timeframe trend
+        list(long_checks)[1]: 2.0,  # confirmation timeframe
+        list(long_checks)[2]: 1.0,  # entry timeframe alignment
+        list(long_checks)[3]: 1.5,  # ADX strength
+        list(long_checks)[4]: 1.0,  # RSI momentum
+        list(long_checks)[5]: 1.5,  # closed-candle confirmation
+        list(long_checks)[6]: 1.0,  # price vs EMA20
+    }
 
     def weighted_score(rules):
         # Rule names differ by direction; pair weights and booleans by their
@@ -437,13 +391,6 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
 
     score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
     setup_type = "TREND"
-    reversal_confirmed_for = None
-
-    # Only the Rule-Based Trend Following checklist determines direction and score.
-    # Structure fields remain available to existing dashboard/entry-analysis features,
-    # but they never add points, block a trend signal, or create another signal type.
-    technical_score = int(score)
-    structure_score = 0
 
     if use_session and not in_session:
         side = "WAIT"
@@ -514,229 +461,24 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "resistance_level": resistance_level,
         "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
                                     if np.isfinite(v))),
-        "structure": smart_structure,
-        "structure_score": structure_score,
-        "structure_bias": smart_structure.get("bias", "NEUTRAL"),
-        "limit_reference_buy": smart_structure.get("limit_reference_buy", np.nan),
-        "limit_reference_sell": smart_structure.get("limit_reference_sell", np.nan),
-        "limit_zone_type_buy": smart_structure.get("buy_zone_type"),
-        "limit_zone_type_sell": smart_structure.get("sell_zone_type"),
         "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
         "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
         "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile,
         "trend_label": trend_label, "confirm_label": confirm_label,
-        "reversal_confirmed_for": reversal_confirmed_for,
         "setup_type": setup_type if side != "WAIT" else "WAIT",
         "candle_time": a.index[-2],
         "signal_number": None,
     }
 
 
-def build_m1_signal(entry_df, trend_df, confirm_df, min_adx=18, min_score=65):
-    """Compatibility wrapper: use the same Rule-Based Trend Following engine."""
-    return build_signal(
-        entry_df, trend_df, confirm_df, min_adx, min_score, False,
-        "1M", "5M", "15M", "Scalping", "XAU/USD", use_live_confirm=False
-    )
 
+# No separate M1 trigger, BOS/CHoCH, supply/demand, FVG, order-block,
+# live-candle momentum, or alternate strategy engines are used.
 
-def detect_supply_demand_4h(candles, lookback=120):
-    """Find evidence-based 4H supply/demand zones from base -> displacement -> structure break.
-
-    Only completed 4H candles are used. A zone is accepted only when a compact
-    1-3 candle base is followed by an ATR-sized displacement that closes beyond
-    nearby structure. Zones are invalidated by a later candle CLOSE through the
-    distal boundary; wick touches are counted separately as retests.
-    """
-    empty_zone = {"valid": False, "low": np.nan, "high": np.nan, "mid": np.nan,
-                  "strength": 0, "touches": 0, "fresh": False,
-                  "age_bars": None, "source": "4H BASE + DISPLACEMENT + BOS"}
-    result = {"demand": dict(empty_zone), "supply": dict(empty_zone),
-              "method": "4H BASE → DISPLACEMENT → STRUCTURE BREAK"}
-    if candles is None or len(candles) < 35:
-        return result
-    # Exclude the still-forming 4H candle to avoid moving zone boundaries.
-    d = candles.iloc[:-1].tail(lookback).copy()
-    if len(d) < 30:
-        return result
-    for col in ("open", "high", "low", "close"):
-        d[col] = pd.to_numeric(d[col], errors="coerce")
-    d = d.dropna(subset=["open", "high", "low", "close"])
-    if len(d) < 30:
-        return result
-    d["atr_zone"] = atr(d, 14)
-    rows = list(d.itertuples())
-    candidates = {"demand": [], "supply": []}
-    n = len(rows)
-    # Search recent impulses; the base is the 1-3 compact candles immediately before it.
-    for impulse_i in range(max(20, n - 75), n):
-        imp = rows[impulse_i]
-        av = float(getattr(imp, "atr_zone", np.nan))
-        if not np.isfinite(av) or av <= 0:
-            continue
-        imp_range = max(float(imp.high) - float(imp.low), 1e-9)
-        body = abs(float(imp.close) - float(imp.open))
-        body_ratio = body / imp_range
-        close_loc = (float(imp.close) - float(imp.low)) / imp_range
-        prior = rows[max(0, impulse_i - 20):impulse_i - 2]
-        if len(prior) < 10:
-            continue
-        prior_high = max(float(x.high) for x in prior)
-        prior_low = min(float(x.low) for x in prior)
-        bullish_break = (float(imp.close) > prior_high + 0.05 * av
-                         and float(imp.close) > float(imp.open)
-                         and body / av >= 0.85 and body_ratio >= 0.58 and close_loc >= 0.70)
-        bearish_break = (float(imp.close) < prior_low - 0.05 * av
-                         and float(imp.close) < float(imp.open)
-                         and body / av >= 0.85 and body_ratio >= 0.58 and close_loc <= 0.30)
-        if not (bullish_break or bearish_break):
-            continue
-        for base_len in (1, 2, 3):
-            start = impulse_i - base_len
-            if start < 2:
-                continue
-            base = rows[start:impulse_i]
-            base_ranges = [(float(x.high) - float(x.low)) / av for x in base]
-            if not base_ranges or max(base_ranges) > 1.15:
-                continue
-            base_hi = max(float(x.high) for x in base)
-            base_lo = min(float(x.low) for x in base)
-            base_mid_body_hi = max(max(float(x.open), float(x.close)) for x in base)
-            base_mid_body_lo = min(min(float(x.open), float(x.close)) for x in base)
-            if bullish_break:
-                side = "demand"
-                zone_low, zone_high = base_lo, base_mid_body_hi
-            else:
-                side = "supply"
-                zone_low, zone_high = base_mid_body_lo, base_hi
-            if not np.isfinite(zone_low + zone_high) or zone_high <= zone_low:
-                continue
-            later = rows[impulse_i + 1:]
-            invalidated = any((float(x.close) < zone_low if side == "demand" else float(x.close) > zone_high)
-                              for x in later)
-            if invalidated:
-                continue
-            touches = 0
-            for x in later:
-                if float(x.low) <= zone_high and float(x.high) >= zone_low:
-                    touches += 1
-            age = n - 1 - impulse_i
-            # Stronger displacement and fresher/untested zones rank higher.
-            strength = int(max(0, min(100, 55 + min(25, (body / av - 0.85) * 22)
-                                   + (10 if body_ratio >= 0.70 else 0)
-                                   - min(30, touches * 12) - min(20, age * 0.35))))
-            candidates[side].append({"valid": True, "low": float(zone_low),
-                "high": float(zone_high), "mid": float((zone_low + zone_high) / 2),
-                "strength": strength, "touches": int(touches), "fresh": touches == 0,
-                "age_bars": int(age), "source": "4H BASE + DISPLACEMENT + BOS"})
-            break
-    for side in ("demand", "supply"):
-        if candidates[side]:
-            result[side] = max(candidates[side], key=lambda z: (z["strength"], -z["age_bars"]))
-    return result
-
-
-def analyze_live_4h_bias(candles):
-    """Score the developing 4H candle's direction, body, path, speed and provider volume."""
-    neutral = {"bias": "NEUTRAL", "score": 0, "bull_score": 0, "bear_score": 0,
-               "is_range": False, "body_atr": 0.0, "body_ratio": 0.0,
-               "speed_ratio": 0.0, "volume_ratio": None, "volume_label": "NOT AVAILABLE",
-               "reason": "INSUFFICIENT 4H DATA"}
-    if candles is None or len(candles) < 35:
-        return neutral
-    d = add_indicators(candles)
-    if len(d) < 30:
-        return neutral
-    live, prev = d.iloc[-1], d.iloc[-2]
-    atr_value = float(live.atr)
-    if not np.isfinite(atr_value) or atr_value <= 0:
-        return neutral
-    op, hi, lo, cl = map(float, (live.open, live.high, live.low, live.close))
-    candle_range = max(hi - lo, 1e-9)
-    body = cl - op
-    body_ratio = abs(body) / candle_range
-    close_location = (cl - lo) / candle_range
-    body_atr = abs(body) / atr_value
-
-    # Estimate how much of the 4H candle's time window has elapsed. This is
-    # used only to interpret movement speed, never to invent future volume.
-    try:
-        candle_open_time = pd.Timestamp(d.index[-1]).to_pydatetime()
-        if candle_open_time.tzinfo is None:
-            candle_open_time = candle_open_time.replace(tzinfo=timezone.utc)
-        elapsed = (datetime.now(timezone.utc) - candle_open_time).total_seconds()
-        elapsed_fraction = min(1.0, max(0.08, elapsed / (4 * 60 * 60)))
-    except Exception:
-        elapsed_fraction = 1.0
-    speed_ratio = body_atr / elapsed_fraction
-
-    completed = d.iloc[:-1].tail(4)
-    up_path = int((completed["close"].diff().dropna() > 0).sum())
-    down_path = int((completed["close"].diff().dropna() < 0).sum())
-    ema_gap = abs(float(live.ema20) - float(live.ema50)) / atr_value
-
-    volume_ratio = None
-    volume_label = "NOT AVAILABLE"
-    if "volume" in d.columns:
-        vol = pd.to_numeric(d["volume"], errors="coerce")
-        baseline = float(vol.iloc[:-1].tail(20).mean()) if len(vol.iloc[:-1].dropna()) >= 8 else np.nan
-        current_volume = float(vol.iloc[-1]) if pd.notna(vol.iloc[-1]) else np.nan
-        if np.isfinite(baseline) and baseline > 0 and np.isfinite(current_volume):
-            # Current volume is compared with completed-candle average. The
-            # ratio is descriptive because partial-candle volume is incomplete.
-            volume_ratio = current_volume / max(baseline * elapsed_fraction, 1e-9)
-            volume_label = "PROVIDER VOLUME PACE (TICK VOLUME IF SUPPLIED)"
-
-    bull = 0
-    bear = 0
-    bull += 20 if live.ema20 > live.ema50 and cl > live.ema20 else 0
-    bear += 20 if live.ema20 < live.ema50 and cl < live.ema20 else 0
-    bull += 15 if body > 0 else 0
-    bear += 15 if body < 0 else 0
-    bull += 15 if close_location >= 0.68 else 0
-    bear += 15 if close_location <= 0.32 else 0
-    bull += 15 if body_atr >= 0.35 and body > 0 else 0
-    bear += 15 if body_atr >= 0.35 and body < 0 else 0
-    bull += 10 if cl > float(prev.close) else 0
-    bear += 10 if cl < float(prev.close) else 0
-    bull += 10 if up_path >= 2 else 0
-    bear += 10 if down_path >= 2 else 0
-    bull += 10 if speed_ratio >= 0.55 and body > 0 else 0
-    bear += 10 if speed_ratio >= 0.55 and body < 0 else 0
-    if volume_ratio is not None:
-        if volume_ratio >= 1.0 and body > 0:
-            bull += 5
-        elif volume_ratio >= 1.0 and body < 0:
-            bear += 5
-
-    # Range is flagged only when both directional strength and EMA separation
-    # are weak; a low ADX reading alone does not veto an early trend.
-    adx_value = float(live.adx) if np.isfinite(live.adx) else 0.0
-    recent_range = float(d.iloc[-7:]["high"].max() - d.iloc[-7:]["low"].min())
-    compressed = recent_range / atr_value < 3.2
-    is_range = bool(adx_value < 15 and ema_gap < 0.14 and compressed)
-    difference = bull - bear
-    bias = "BULLISH" if bull >= 55 and difference >= 12 else "BEARISH" if bear >= 55 and difference <= -12 else "NEUTRAL"
-    if is_range:
-        bias = "NEUTRAL"
-    reason = "RANGING / LOW DIRECTIONAL ENERGY" if is_range else (
-        "4H DEVELOPING CANDLE BULLISH" if bias == "BULLISH" else
-        "4H DEVELOPING CANDLE BEARISH" if bias == "BEARISH" else
-        "4H MOVEMENT NOT STRONG ENOUGH"
-    )
-    return {"bias": bias, "score": max(bull, bear), "bull_score": bull, "bear_score": bear,
-            "is_range": is_range, "body_atr": round(body_atr, 3),
-            "body_ratio": round(body_ratio, 3), "speed_ratio": round(speed_ratio, 3),
-            "volume_ratio": round(volume_ratio, 3) if volume_ratio is not None else None,
-            "volume_label": volume_label, "path_up_count": int(up_path),
-            "path_down_count": int(down_path), "elapsed_fraction": round(float(elapsed_fraction), 3),
-            "adx": round(adx_value, 2), "ema_gap_atr": round(ema_gap, 3), "reason": reason}
-
-
-def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
+def build_rule_based_trend_signal(m1_df, m15_df, h4_df, min_adx, min_score,
                                  use_session, profile="Intraday", asset="XAU/USD"):
-    """Compatibility adapter; only Rule-Based Trend Following can issue signals."""
+    """The sole signal engine. No secondary strategy or auxiliary signal filters."""
     if min(len(m1_df), len(m15_df), len(h4_df)) < 40:
         raise ValueError("Rule-Based Trend Following needs sufficient 1M, 15M and 4H candles.")
     base_profile = "Scalping" if profile == "M1 Smart Scalping" else profile
@@ -745,26 +487,8 @@ def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
         "1M", "15M", "4H", base_profile, asset,
         use_live_confirm=True
     )
-    # Keep the existing UI data contract; these context panels do not issue signals.
-    signal["m15_structure"] = {
-        "validation": "NOT USED — SINGLE RULE-BASED TREND STRATEGY",
-        "bias": signal.get("trend_1h", "NEUTRAL"),
-        "bos": None, "choch": None, "sweep": None,
-        "fvg": None, "order_block": None, "confirmed": False,
-    }
-    signal["m1_trigger"] = {
-        "side": "NOT REQUIRED", "valid": True,
-        "reason": "NO SEPARATE M1 STRATEGY — RULE-BASED TREND CHECKLIST ONLY",
-    }
-    # Preserve the existing 4H movement and supply/demand dashboard analytics.
-    # These are informational only; the Rule-Based Trend checklist remains the
-    # sole authority for BUY/SELL direction and signal score.
-    signal["h4_analysis"] = analyze_live_4h_bias(h4_df)
-    signal["h4_supply_demand"] = detect_supply_demand_4h(h4_df)
-    signal["supply_demand_confluence"] = "ANALYSIS ONLY — DOES NOT CREATE OR BLOCK A SIGNAL"
+    # Minimal UI compatibility values. No auxiliary strategy/structure analytics.
     signal["trend_15m"] = signal.get("trend_1h", "NEUTRAL")
-    # Keep FVG/OB diagnostics out of the entry engine; LIMIT zones fall back to
-    # completed-candle swing support/resistance from the Rule-Based setup.
     signal["limit_reference_buy"] = np.nan
     signal["limit_reference_sell"] = np.nan
     signal["entry_label"] = "1M"
@@ -773,10 +497,8 @@ def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
     signal["profile"] = profile
     signal["asset"] = asset
     signal["setup_type"] = "TREND" if signal.get("side") in ("BUY", "SELL") else "WAIT"
-    signal["reversal_confirmed_for"] = None
     signal["checks"] = dict(signal.get("checks") or {})
     signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
-    signal["checks"]["No separate reversal / M1 strategy"] = True
     return signal
 
 
@@ -879,28 +601,6 @@ def supabase_ready():
     return bool(supabase_url and supabase_key)
 
 
-def supabase_count_signals_today_kabul():
-    """Count today's published signals across XAU/USD, BTC/USD and all profiles."""
-    if not supabase_ready() or not supabase_service_role_key:
-        raise RuntimeError("Supabase service role key is required to verify the daily signal cap.")
-    local_now = datetime.now(ZoneInfo("Asia/Kabul"))
-    local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
-    local_end = local_start + timedelta(days=1)
-    start_utc = local_start.astimezone(timezone.utc).isoformat()
-    end_utc = local_end.astimezone(timezone.utc).isoformat()
-    headers = supabase_service_headers("count=exact")
-    headers["Range"] = "0-0"
-    response = requests.get(
-        f"{supabase_url}/rest/v1/signals",
-        headers=headers,
-        params={"select": "id", "and": f"(generated_at.gte.{start_utc},generated_at.lt.{end_utc})"},
-        timeout=20,
-    )
-    response.raise_for_status()
-    content_range = response.headers.get("Content-Range", "")
-    if "/" not in content_range or content_range.rsplit("/", 1)[-1] == "*":
-        raise RuntimeError("Supabase did not return an exact daily signal count.")
-    return int(content_range.rsplit("/", 1)[-1])
 
 def supabase_get_outcome(signal_key):
     """Return the user-confirmed outcome for one immutable signal, if recorded."""
@@ -1245,8 +945,8 @@ def profile_validity_minutes(profile):
 def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
     """Manage Rule-Based Trend signal entry, SL/TP and normal validity lifecycle.
 
-    Signals are advisory snapshots, not broker orders. No separate CHoCH/BOS
-    reversal engine can replace an active signal.
+    Signals are advisory snapshots, not broker orders. Only the Rule-Based
+    Trend engine creates new candidates; this function manages trade lifecycle.
     """
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
@@ -1258,7 +958,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
 
-    # No alternate reversal engine is active. Existing signals are managed by
+    # Existing signals are managed by
     # their entry, SL/TP and normal validity lifecycle only.
 
     # MARKET entries activate immediately; LIMIT entries only on a real touch
@@ -1640,9 +1340,9 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Signal evaluation: every 1 minute · daily maximum: 4 valid signals across both assets")
+st.sidebar.caption("Market conditions are re-evaluated every 1 minute; signals are published only when the full Rule-Based Trend setup is valid.")
 st.sidebar.caption("All profiles use the same Rule-Based Trend Following strategy; 45-minute signal validity is retained")
-st.sidebar.caption("Daily target: 1–4 valid signals; this is a maximum, never a forced quota. Scores measure checklist alignment, not win probability.")
+st.sidebar.caption("No daily signal target or quota. The system may publish zero or multiple signals, depending only on valid market opportunities.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
     help="زمان خبر را خودت به وقت کابل وارد کن؛ هیچ تقویم پولی یا خبر ساختگی استفاده نمی‌شود.")
@@ -1651,8 +1351,8 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("AFG RULE-BASED TREND: trend continuation by Rule-Based rules; 15M CHoCH is used only to confirm reversals.")
-st.sidebar.caption(f"All XAU/USD profiles use the same 4H / 15M / 1M sequence; minimum score {min_score}/100.")
+st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. No CHoCH/BOS, MACD, or separate profile strategy generates or confirms signals.")
+st.sidebar.caption(f"All profiles use the same Rule-Based Trend rules and 4H / 15M / 1M sequence; minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1740,7 +1440,7 @@ try:
             "confirm": confirm_data,
             "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
         }
-        signal = build_hybrid_4h_15m_1m_signal(
+        signal = build_rule_based_trend_signal(
             entry_data, trend_data, confirm_data, min_adx, min_score,
             use_session, profile=profile, asset="XAU/USD"
         )
@@ -1762,7 +1462,7 @@ except Exception as exc:
         confirm_data = last_good["confirm"]
         _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
         m15 = trend_data
-        signal = build_hybrid_4h_15m_1m_signal(
+        signal = build_rule_based_trend_signal(
             entry_data, trend_data, confirm_data, min_adx, min_score,
             use_session, profile=profile, asset="XAU/USD"
         )
@@ -1782,7 +1482,7 @@ else:
     st.session_state["_afg_data_is_fallback"] = False
 
 # Evaluate the sole Rule-Based Trend checklist on every scheduled market check.
-# The daily publication cap limits quantity; there is no fixed 45-minute signal schedule.
+# No daily quota or fixed signal schedule: publish only when the Rule-Based Trend setup is valid.
 _now_for_decision = datetime.now(timezone.utc)
 _decision_due = True
 st.session_state["_afg_last_decision_review"] = _now_for_decision
@@ -1856,21 +1556,9 @@ if st.session_state.get("signal_signature") != signature:
         try:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
-            daily_count = supabase_count_signals_today_kabul()
-            if daily_count is None:
-                raise RuntimeError("Could not verify today's signal count; publication is blocked safely.")
-            if daily_count >= 4:
-                signal["side"] = "WAIT"
-                signal["score"] = 0
-                signal["reason"] = "DAILY LIMIT REACHED — MAXIMUM 4 VALID SIGNALS ACROSS XAU/USD AND BTC/USD"
-                signal["grade"] = "—"
-                signal["risk_label"] = "NO TRADE"
-                signal["checks"] = {}
-                st.session_state["signal_signature"] = None
-            else:
-                persisted = persist_market_snapshot(signal, profile, valid_minutes)
-                if not persisted:
-                    raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+            persisted = persist_market_snapshot(signal, profile, valid_minutes)
+            if not persisted:
+                raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
         except Exception as db_exc:
             st.session_state["supabase_error"] = str(db_exc)
             st.session_state["signal_signature"] = None
@@ -2180,20 +1868,6 @@ t1, t2 = st.columns(2)
 t1.metric("15M STRUCTURE", signal.get("trend_15m", signal["trend_1h"]))
 t2.metric("LIVE 4H BIAS", signal.get("trend_4h", "NEUTRAL"))
 
-with st.expander("Show 4H / 15M / 1M confirmation details"):
-    _h4 = signal.get("h4_analysis", {})
-    _s15 = signal.get("m15_structure", {})
-    _m1 = signal.get("m1_trigger", {})
-    st.write(f"**4H live movement:** {_h4.get('reason', '—')} · bias: {_h4.get('bias', '—')} · strength: {_h4.get('score', '—')}/100")
-    st.write(f"Body / ATR: {_h4.get('body_atr', '—')} · Body ratio: {_h4.get('body_ratio', '—')} · Speed: {_h4.get('speed_ratio', '—')} · Path up/down: {_h4.get('path_up_count', '—')}/{_h4.get('path_down_count', '—')}")
-    st.write(f"Volume pace: {_h4.get('volume_ratio', 'NOT AVAILABLE')} · Source: {_h4.get('volume_label', 'NOT AVAILABLE')}")
-    st.write(f"**15M trend context:** {_s15.get('validation', '—')} · bias: {_s15.get('bias', '—')} · BOS/CHoCH are not signal triggers")
-    st.write(f"**Entry logic:** {_m1.get('reason', '—')}")
-    _zones = signal.get("h4_supply_demand", {})
-    _demand, _supply = _zones.get("demand", {}), _zones.get("supply", {})
-    st.write("**4H Demand:** " + (f"{fmt(_demand.get('low'))} – {fmt(_demand.get('high'))} · strength {_demand.get('strength')}/100 · touches {_demand.get('touches')} · {'FRESH' if _demand.get('fresh') else 'RETESTED'}" if _demand.get("valid") else "No confirmed active demand zone"))
-    st.write("**4H Supply:** " + (f"{fmt(_supply.get('low'))} – {fmt(_supply.get('high'))} · strength {_supply.get('strength')}/100 · touches {_supply.get('touches')} · {'FRESH' if _supply.get('fresh') else 'RETESTED'}" if _supply.get("valid") else "No confirmed active supply zone"))
-    st.write("**Zone confluence:** " + str(signal.get("supply_demand_confluence", "ANALYSIS ONLY")))
 
 with st.expander("Show rule-by-rule signal checklist"):
     if signal["checks"]:
@@ -2201,7 +1875,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("Rule-Based Trend Following handles continuation entries. A confirmed closed-candle 15M CHoCH is used only for trend reversals. Scores measure setup quality, not win probability.")
+    st.caption("Only the Rule-Based Trend Following checklist determines BUY / SELL / WAIT. Scores measure checklist alignment, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -2243,7 +1917,7 @@ if profile != "M1 Smart Scalping":
             _btc_entry_data = get_m1_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
             _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
             _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
-            btc_signal = build_hybrid_4h_15m_1m_signal(
+            btc_signal = build_rule_based_trend_signal(
                 _btc_entry_data, _btc_trend_data, _btc_confirm_data,
                 min_adx, min_score, use_session,
                 profile=profile, asset="BTC/USD"
@@ -2305,21 +1979,11 @@ if profile != "M1 Smart Scalping":
                 try:
                     if not supabase_ready():
                         raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
-                    daily_count = supabase_count_signals_today_kabul()
-                    if daily_count is None:
-                        raise RuntimeError("Could not verify today's signal count; BTC publication is blocked safely.")
-                    if daily_count >= 4:
-                        btc_signal["side"] = "WAIT"
-                        btc_signal["score"] = 0
-                        btc_signal["reason"] = "DAILY LIMIT REACHED — MAXIMUM 4 VALID SIGNALS ACROSS XAU/USD AND BTC/USD"
-                        btc_signal["grade"] = "—"
-                        btc_signal["risk_label"] = "NO TRADE"
-                        btc_signal["checks"] = {}
-                        st.session_state["_afg_btc_signal_signature"] = None
-                    else:
-                        _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
-                        if not _btc_persisted:
-                            raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+                    _btc_persisted = persist_market_snapshot(
+                        btc_signal, profile, valid_minutes, asset="BTC/USD"
+                    )
+                    if not _btc_persisted:
+                        raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
                 except Exception as _btc_db_exc:
                     st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
                     st.session_state["_afg_btc_signal_signature"] = None
@@ -2402,13 +2066,6 @@ if profile != "M1 Smart Scalping":
         with st.expander("Recent BTC/USD candles"):
             st.line_chart(_btc_trend_data.tail(120)["close"], height=220)
         render_directional_zones(btc_signal, "BTC/USD")
-        with st.expander("BTC 4H / 15M / 1M confirmation details"):
-            _bh4 = btc_signal.get("h4_analysis", {})
-            _bs15 = btc_signal.get("m15_structure", {})
-            _bm1 = btc_signal.get("m1_trigger", {})
-            st.write(f"4H: {_bh4.get('reason', '—')} · strength: {_bh4.get('score', '—')}/100 · volume ratio: {_bh4.get('volume_ratio', 'NOT AVAILABLE')}")
-            st.write(f"15M trend context: {_bs15.get('validation', '—')} · BOS/CHoCH are not signal triggers")
-            st.write(f"Entry logic: {_bm1.get('reason', '—')}")
         with st.expander("BTC rule-by-rule checklist"):
             if btc_signal["checks"]:
                 for _btc_rule, _btc_passed in btc_signal["checks"].items():
