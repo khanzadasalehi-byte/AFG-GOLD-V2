@@ -559,7 +559,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     reversal_confirmed_for = None
     reversal_score = 0
     reversal_checks = {}
-    if min(len(a), len(b), len(c)) >= 12:
+    if not use_live_confirm and min(len(a), len(b), len(c)) >= 12:
         closed_entry = a.iloc[:-1]
         closed_trend = b.iloc[:-1]
         closed_confirm = c.iloc[:-1]
@@ -617,43 +617,32 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # and multi-timeframe trend retain 70% of the score.
     technical_score = int(score)
     structure_score = smart_structure_score(smart_structure, side)
-    if side in ("BUY", "SELL"):
+    if side in ("BUY", "SELL") and require_bos_choch:
         candidate_side = side
         candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
         score = int(round(0.70 * technical_score + 0.30 * structure_score))
         structure_direction = "BUY" if (
-            smart_structure.get("bos") == "BULLISH" or
-            smart_structure.get("choch") == "BULLISH" or
-            (not require_bos_choch and smart_structure.get("sweep") == "BULLISH")
+            smart_structure.get("bos") == "BULLISH" or smart_structure.get("choch") == "BULLISH"
         ) else "SELL" if (
-            smart_structure.get("bos") == "BEARISH" or
-            smart_structure.get("choch") == "BEARISH" or
-            (not require_bos_choch and smart_structure.get("sweep") == "BEARISH")
+            smart_structure.get("bos") == "BEARISH" or smart_structure.get("choch") == "BEARISH"
         ) else None
-        # A confirmed opposite break/sweep blocks chasing the old direction.
         if structure_direction and structure_direction != candidate_side and structure_score >= 40:
             side = "WAIT"
         checks = dict(checks)
         checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
         checks["BOS / CHoCH confirmation"] = smart_structure.get("bos") == candidate_direction or smart_structure.get("choch") == candidate_direction
         checks["Liquidity sweep confirmation"] = smart_structure.get("sweep") == candidate_direction
-        if require_bos_choch:
-            checks["15M closed-candle BOS / CHoCH"] = (
-                smart_structure.get("bos") == candidate_direction or
-                smart_structure.get("choch") == candidate_direction
-            )
+        checks["15M closed-candle BOS / CHoCH"] = (
+            smart_structure.get("bos") == candidate_direction or
+            smart_structure.get("choch") == candidate_direction
+        )
         checks["FVG / Order Block confluence"] = any(
             z and z.get("direction") == candidate_direction
             for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
         )
-        # Require an actual directional event (BOS/CHoCH or liquidity sweep)
-        # plus independent structural context (swing bias, FVG or Order Block).
-        # This prevents an indicator-only score such as 45/100 from publishing
-        # when market structure has not confirmed the direction.
         has_directional_event = (
             smart_structure.get("bos") == candidate_direction or
-            smart_structure.get("choch") == candidate_direction or
-            (not require_bos_choch and smart_structure.get("sweep") == candidate_direction)
+            smart_structure.get("choch") == candidate_direction
         )
         has_structural_context = (
             smart_structure.get("bias") == candidate_direction or
@@ -1075,13 +1064,13 @@ def analyze_live_4h_bias(candles):
 
 
 def validate_15m_bos_choch(closed_15m):
-    """Keep only a completed 15M BOS/CHoCH with displacement and a strong close."""
+    """Validate a genuine CHoCH on a completed 15M candle; BOS is not a reversal."""
     structure = analyze_smart_structure(closed_15m, lookback=100)
     structure = dict(structure)
-    event = structure.get("choch") or structure.get("bos")
+    event = structure.get("choch")
     if not event or closed_15m is None or len(closed_15m) < 20:
         structure["bos"] = structure["choch"] = None
-        structure["validation"] = "NO CONFIRMED 15M BREAK"
+        structure["validation"] = "NO 15M CHoCH — TREND RULES REMAIN ACTIVE"
         return structure
     d = add_indicators(closed_15m)
     if len(d) < 20:
@@ -1109,7 +1098,7 @@ def validate_15m_bos_choch(closed_15m):
         structure["bos"] = structure["choch"] = None
         structure["validation"] = "REJECTED — WEAK / POSSIBLE FALSE BREAK"
     else:
-        structure["validation"] = "CONFIRMED CLOSED-CANDLE BOS/CHoCH"
+        structure["validation"] = "CONFIRMED CLOSED-CANDLE 15M CHoCH"
         structure["break_clearance_atr"] = round(float(clearance), 3)
         structure["break_body_ratio"] = round(float(body_ratio), 3)
     return structure
@@ -1148,106 +1137,94 @@ def evaluate_m1_entry_trigger(candles, side):
 
 def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
                                  use_session, profile="Intraday", asset="XAU/USD"):
-    """Unified AFG flow: developing 4H bias -> closed 15M BOS/CHoCH -> closed 1M entry."""
+    """Rule-Based Trend signals in-trend; confirmed closed 15M CHoCH only for reversals."""
     if min(len(m1_df), len(m15_df), len(h4_df)) < 40:
-        raise ValueError("Hybrid strategy needs sufficient 1M, 15M and 4H candles.")
-    # Exclude the still-forming 15M candle from structural break detection.
-    m15_closed = m15_df.iloc[:-1].copy()
-    structure_15m = validate_15m_bos_choch(m15_closed)
-    h4_state = analyze_live_4h_bias(h4_df)
-    h4_zones = detect_supply_demand_4h(h4_df)
+        raise ValueError("Trend strategy needs sufficient 1M, 15M and 4H candles.")
+
+    # A normal trend continuation is decided by the existing Rule-Based engine.
+    # CHoCH is deliberately NOT a mandatory entry condition.
     base_profile = "Scalping" if profile == "M1 Smart Scalping" else profile
     signal = build_signal(
         m1_df, m15_df, h4_df, min_adx, min_score, use_session,
         "1M", "15M", "4H", base_profile, asset,
-        structure_override=structure_15m, use_live_confirm=True, require_bos_choch=True
+        structure_override=None, use_live_confirm=True, require_bos_choch=False
     )
-    candidate = signal.get("side", "WAIT")
-    trigger = evaluate_m1_entry_trigger(m1_df, candidate)
-    direction = "BULLISH" if candidate == "BUY" else "BEARISH" if candidate == "SELL" else None
-    m15_event = structure_15m.get("choch") or structure_15m.get("bos")
-    aligned = bool(candidate in ("BUY", "SELL") and direction == h4_state.get("bias")
-                   and direction == m15_event and trigger.get("valid"))
-    signal["h4_analysis"] = h4_state
-    signal["h4_supply_demand"] = h4_zones
+
+    # Reversal detection is separate: only a confirmed CHoCH on a fully closed
+    # 15-minute candle may reverse the current Rule-Based trend direction.
+    m15_closed = m15_df.iloc[:-1].copy()
+    structure_15m = validate_15m_bos_choch(m15_closed)
+    choch_event = structure_15m.get("choch")
+    choch_confirmed = (
+        choch_event in ("BULLISH", "BEARISH")
+        and str(structure_15m.get("validation", "")).startswith("CONFIRMED CLOSED-CANDLE 15M CHoCH")
+    )
+    _session_name, _in_session = market_session(datetime.now(timezone.utc))
+    can_publish_reversal = bool(signal.get("market_open", True)) and (not use_session or _in_session)
+    choch_confirmed = bool(choch_confirmed and can_publish_reversal)
+
+    trend_side = str(signal.get("side", "WAIT")).upper()
+    if choch_confirmed:
+        reversal_side = "BUY" if choch_event == "BULLISH" else "SELL"
+        # Use the 15M CHoCH direction as the reversal direction. Risk levels
+        # remain calculated from completed entry candles and ATR by build_signal.
+        if trend_side != reversal_side:
+            signal["side"] = reversal_side
+            signal["setup_type"] = "CHoCH REVERSAL"
+            signal["score"] = max(int(signal.get("score", 0) or 0), int(min_score))
+            signal["grade"] = "A" if signal["score"] >= 90 else "B" if signal["score"] >= 80 else "C"
+            signal["risk_label"] = "CHoCH CONFIRMED — MANAGE RISK"
+            signal["reason"] = "CONFIRMED 15M CHoCH — TREND DIRECTION REVERSED"
+            # Recalculate direction-specific stop/targets using the existing ATR risk model.
+            d = add_indicators(m1_df)
+            closed = d.iloc[:-1]
+            x = closed.iloc[-1]
+            price = float(x.close)
+            atr_value = float(x.atr)
+            if reversal_side == "BUY":
+                swing = float(m15_closed["low"].tail(8).min())
+                sl = min(swing, price - 1.35 * atr_value)
+                direction = 1
+            else:
+                swing = float(m15_closed["high"].tail(8).max())
+                sl = max(swing, price + 1.35 * atr_value)
+                direction = -1
+            signal["price"] = price
+            signal["atr"] = atr_value
+            signal["entry_low"] = price - 0.12 * atr_value
+            signal["entry_high"] = price + 0.12 * atr_value
+            signal["sl"] = sl
+            signal["invalidation"] = sl
+            signal["tps"] = adaptive_targets(price, sl, direction, atr_value, [])
+            signal["rr"] = format_rr(calculate_target_rrs(price, sl, signal["tps"])[1])
+            signal["candle_time"] = m15_closed.index[-1]
+            signal["reversal_confirmed_for"] = reversal_side
+
+    # A weak/failed opposite CHoCH must not flip a Rule-Based continuation.
+    # It is shown diagnostically, but it is not an entry or reversal trigger.
     signal["m15_structure"] = structure_15m
-    signal["m1_trigger"] = trigger
-    signal["trend_1h"] = h4_state.get("bias", "NEUTRAL")
-    signal["trend_4h"] = h4_state.get("bias", "NEUTRAL")
+    signal["m1_trigger"] = {"side": "NOT REQUIRED", "valid": True,
+                             "reason": "RULE-BASED TREND ENTRY — 1M TRIGGER NOT REQUIRED"}
+    signal["h4_analysis"] = {"bias": signal.get("trend_4h", "NEUTRAL"), "is_range": False,
+                             "score": 0, "reason": "4H CONTEXT ONLY — NOT A SIGNAL GATE"}
+    signal["h4_supply_demand"] = {"demand": {}, "supply": {}, "reason": "NOT USED AS A SIGNAL GATE"}
+    signal["trend_1h"] = signal.get("trend_1h", "NEUTRAL")
+    signal["trend_4h"] = signal.get("trend_4h", "NEUTRAL")
     signal["trend_15m"] = structure_15m.get("bias", "NEUTRAL")
     signal["entry_label"] = "1M"
     signal["trend_label"] = "15M"
-    signal["confirm_label"] = "4H"
+    signal["confirm_label"] = "4H CONTEXT"
     signal["profile"] = profile
     signal["asset"] = asset
     signal["checks"] = dict(signal.get("checks") or {})
-    signal["checks"].update({
-        "4H developing-candle direction / strength": bool(direction and direction == h4_state.get("bias") and not h4_state.get("is_range")),
-        "15M validated BOS / CHoCH (closed candle)": bool(direction and direction == m15_event and structure_15m.get("validation", "").startswith("CONFIRMED")),
-        "1M closed-candle entry trigger": bool(trigger.get("valid")),
-        "4H range filter passed": not bool(h4_state.get("is_range")),
-        "4H supply/demand zone analysis available": bool(h4_zones.get("demand", {}).get("valid") or h4_zones.get("supply", {}).get("valid")),
-    })
-    if not aligned:
-        signal["side"] = "WAIT"
-        signal["score"] = 0
-        signal["grade"] = "—"
-        signal["risk_label"] = "NO TRADE"
-        signal["sl"] = np.nan
-        signal["tps"] = [np.nan, np.nan, np.nan]
-        signal["rr"] = "—"
-        signal["invalidation"] = np.nan
-        signal["setup_type"] = "WAIT"
-        if h4_state.get("is_range"):
-            signal["reason"] = "WAIT — 4H MARKET IS RANGING"
-        elif h4_state.get("bias") not in ("BULLISH", "BEARISH"):
-            signal["reason"] = "WAIT — 4H DEVELOPING CANDLE HAS NO CLEAR DIRECTION"
-        elif not m15_event or structure_15m.get("validation", "").startswith("REJECTED"):
-            signal["reason"] = "WAIT — 15M BOS/CHoCH IS MISSING OR FILTERED AS FALSE BREAK"
-        elif direction != m15_event:
-            signal["reason"] = "WAIT — 15M STRUCTURE CONFLICTS WITH 4H DIRECTION"
-        else:
-            signal["reason"] = "WAIT — 1M ENTRY TRIGGER NOT CONFIRMED"
+    signal["checks"]["Rule-Based Trend Following"] = bool(signal.get("side") in ("BUY", "SELL") and signal.get("setup_type") != "CHoCH REVERSAL")
+    signal["checks"]["Confirmed 15M CHoCH reversal"] = bool(choch_confirmed)
+    signal["checks"]["4H is context only"] = True
+    signal["checks"]["1M trigger not required"] = True
+    if not choch_confirmed and structure_15m.get("validation", "").startswith("REJECTED"):
+        signal["choch_note"] = "POSSIBLE FALSE CHoCH REJECTED — NORMAL TREND RULES RETAINED"
     else:
-        # Blend technical/structure and 4H movement scores, then apply 4H
-        # supply/demand confluence. Zones are evidence-based, not mandatory
-        # price-touch triggers, so a valid trend continuation is not discarded.
-        signal["score"] = int(round(0.75 * float(signal.get("score", 0)) + 0.25 * float(h4_state.get("score", 0))))
-        try:
-            h4_price = float(h4_df.iloc[-1]["close"])
-            _h4_with_indicators = add_indicators(h4_df)
-            h4_atr = float(_h4_with_indicators.iloc[-1]["atr"]) if len(_h4_with_indicators) else np.nan
-        except Exception:
-            h4_price, h4_atr = np.nan, np.nan
-        aligned_zone = h4_zones.get("demand" if candidate == "BUY" else "supply", {})
-        opposing_zone = h4_zones.get("supply" if candidate == "BUY" else "demand", {})
-        zone_note = "NO NEARBY 4H ZONE CONFLUENCE"
-        if aligned_zone.get("valid"):
-            zlo, zhi = float(aligned_zone["low"]), float(aligned_zone["high"])
-            near_aligned = zlo - (0.35 * h4_atr if np.isfinite(h4_atr) else 0) <= h4_price <= zhi + (0.35 * h4_atr if np.isfinite(h4_atr) else 0)
-            if near_aligned:
-                signal["score"] = min(100, signal["score"] + (8 if aligned_zone.get("fresh") else 4))
-                zone_note = "ALIGNED 4H SUPPLY/DEMAND CONFLUENCE"
-        if opposing_zone.get("valid") and np.isfinite(h4_price):
-            olo, ohi = float(opposing_zone["low"]), float(opposing_zone["high"])
-            buffer = 0.25 * h4_atr if np.isfinite(h4_atr) else 0
-            if olo - buffer <= h4_price <= ohi + buffer:
-                signal["score"] = max(0, signal["score"] - 10)
-                zone_note = "CAUTION — PRICE NEAR OPPOSING 4H ZONE"
-        signal["supply_demand_confluence"] = zone_note
-        if signal["score"] < int(min_score):
-            signal["side"] = "WAIT"
-            signal["score"] = 0
-            signal["grade"] = "—"
-            signal["risk_label"] = "NO TRADE"
-            signal["sl"] = np.nan
-            signal["tps"] = [np.nan, np.nan, np.nan]
-            signal["rr"] = "—"
-            signal["invalidation"] = np.nan
-            signal["reason"] = "WAIT — HYBRID CONFIRMATION SCORE BELOW MINIMUM"
-        else:
-            signal["reason"] = "4H DIRECTION + 15M BOS/CHoCH + 1M ENTRY CONFIRMED"
-            signal["grade"] = "A" if signal["score"] >= 90 else "B" if signal["score"] >= 80 else "C"
+        signal["choch_note"] = structure_15m.get("validation", "NO 15M CHoCH")
     return signal
 
 def fmt(v):
@@ -1693,7 +1670,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
 
     Signals are advisory snapshots, not broker orders. At the 45-minute review,
     the prior snapshot is closed for review so a valid fresh setup can be published.
-    A confirmed opposite 15M BOS/CHoCH can replace it sooner, including an unfilled LIMIT.
+    A confirmed opposite 15M CHoCH can replace it sooner, including an unfilled LIMIT.
     """
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
@@ -1705,28 +1682,30 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
 
-    # A genuinely confirmed opposite structure event has priority over the timer.
+    # A confirmed opposite 15M CHoCH has priority over the validity timer.
+    # This path deliberately has NO score, ADX, BOS, EMA, or 45-minute gate.
+    # The normal Rule-Based Trend score still governs ordinary continuation entries.
     try:
         old_direction = str(active_row.get("direction", "")).upper()
         new_direction = str((candidate_signal or {}).get("side", "")).upper()
-        structure = ((candidate_signal or {}).get("m15_structure")
-                     or (candidate_signal or {}).get("structure") or {})
+        structure = (candidate_signal or {}).get("m15_structure") or {}
         expected = "BULLISH" if new_direction == "BUY" else "BEARISH"
-        structural_event = (
-            structure.get("bos") == expected or structure.get("choch") == expected
-        )
+        structural_event = structure.get("choch") == expected
         validation = str(structure.get("validation", ""))
-        structure_score = int((candidate_signal or {}).get("structure_score", 0) or 0)
-        candidate_score = int((candidate_signal or {}).get("score", 0) or 0)
-        confirmed = validation.startswith("CONFIRMED") or structure.get("confirmed") is True
-        if (new_direction in ("BUY", "SELL") and new_direction != old_direction
-                and structural_event and confirmed and structure_score >= 40
-                and candidate_score >= 40
-                and bool((candidate_signal or {}).get("market_open", True))):
+        # Only the explicit closed-candle validation produced by the 15M CHoCH
+        # validator can authorize early replacement. A generic flag is not enough.
+        confirmed = validation == "CONFIRMED CLOSED-CANDLE 15M CHoCH"
+        market_open_for_reversal = bool((candidate_signal or {}).get("market_open", False))
+        if (old_direction in ("BUY", "SELL")
+                and new_direction in ("BUY", "SELL")
+                and new_direction != old_direction
+                and structural_event and confirmed
+                and market_open_for_reversal):
             event = {
                 "status": "INVALIDATED",
-                "reason": f"CONFIRMED OPPOSITE 15M BOS/CHoCH — {new_direction}",
+                "reason": f"CONFIRMED OPPOSITE 15M CHoCH — {new_direction}; IMMEDIATE REPLACEMENT",
                 "time": now_utc.isoformat(), "previous_direction": old_direction,
+                "new_direction": new_direction,
                 "state": "CONFIRMED_TREND_REVERSAL",
             }
             supabase_update_signal(active_row["signal_key"], {
@@ -2128,7 +2107,7 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("AFG HYBRID: live developing 4H movement → confirmed closed 15M BOS/CHoCH → precise closed 1M entry.")
+st.sidebar.caption("AFG RULE-BASED TREND: trend continuation by Rule-Based rules; 15M CHoCH is used only to confirm reversals.")
 st.sidebar.caption(f"All XAU/USD profiles use the same 4H / 15M / 1M sequence; minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
@@ -2165,7 +2144,7 @@ if _last_check_label:
 # ----------------------- header -----------------------------
 
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
-st.markdown("<div class='small-muted'>SMART HYBRID TREND FOLLOWING · " + ("XAU/USD · M1 SMART SCALPING" if profile == "M1 Smart Scalping" else "XAU/USD + BTC/USD") + "</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>RULE-BASED TREND FOLLOWING · " + ("XAU/USD · M1 SMART SCALPING" if profile == "M1 Smart Scalping" else "XAU/USD + BTC/USD") + "</div>", unsafe_allow_html=True)
 st.write("")
 session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
@@ -2259,7 +2238,7 @@ else:
     st.session_state["_afg_data_is_fallback"] = False
 
 # Initial decision runs immediately. Thereafter, fresh publication is reviewed every 45 minutes.
-# Confirmed opposite 15M BOS/CHoCH may replace the active snapshot sooner.
+# Confirmed opposite 15M CHoCH may replace the active snapshot sooner.
 _now_for_decision = datetime.now(timezone.utc)
 _last_decision = st.session_state.get("_afg_last_decision_review")
 _decision_due = (
@@ -2280,6 +2259,8 @@ if supabase_ready():
             market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc, live_quote=live_quote, candidate_signal=signal)
             if managed_row is None:
+                # A confirmed opposite 15M CHoCH closed the old signal.
+                # Force a fresh publication pass now; do not wait for expiry.
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
                 st.session_state.pop("signal_signature", None)
@@ -2664,7 +2645,7 @@ with st.expander("Show 4H / 15M / 1M confirmation details"):
     st.write(f"Body / ATR: {_h4.get('body_atr', '—')} · Body ratio: {_h4.get('body_ratio', '—')} · Speed: {_h4.get('speed_ratio', '—')} · Path up/down: {_h4.get('path_up_count', '—')}/{_h4.get('path_down_count', '—')}")
     st.write(f"Volume pace: {_h4.get('volume_ratio', 'NOT AVAILABLE')} · Source: {_h4.get('volume_label', 'NOT AVAILABLE')}")
     st.write(f"**15M structure:** {_s15.get('validation', '—')} · bias: {_s15.get('bias', '—')} · BOS: {_s15.get('bos', '—')} · CHoCH: {_s15.get('choch', '—')}")
-    st.write(f"**1M execution:** {_m1.get('reason', '—')}")
+    st.write(f"**Entry logic:** {_m1.get('reason', '—')}")
     _zones = signal.get("h4_supply_demand", {})
     _demand, _supply = _zones.get("demand", {}), _zones.get("supply", {})
     st.write("**4H Demand:** " + (f"{fmt(_demand.get('low'))} – {fmt(_demand.get('high'))} · strength {_demand.get('strength')}/100 · touches {_demand.get('touches')} · {'FRESH' if _demand.get('fresh') else 'RETESTED'}" if _demand.get("valid") else "No confirmed active demand zone"))
@@ -2677,7 +2658,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("AFG hybrid sequence: developing 4H movement → validated closed 15M BOS/CHoCH → closed 1M execution trigger. Scores measure setup confluence, not win probability.")
+    st.caption("Rule-Based Trend Following handles continuation entries. A confirmed closed-candle 15M CHoCH is used only for trend reversals. Scores measure setup quality, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
