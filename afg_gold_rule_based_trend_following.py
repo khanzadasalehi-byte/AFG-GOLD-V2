@@ -91,127 +91,6 @@ def add_indicators(df):
     return df.dropna(subset=required).copy()
 
 
-def analyze_smart_structure(df, lookback=80):
-    """Analyze confirmed swing structure, BOS/CHoCH, sweeps, FVG and OB.
-
-    Input must contain completed OHLC candles only. A two-candle right-side
-    confirmation is used for swing points to avoid treating unfinished pivots
-    as confirmed structure.
-    """
-    empty = {
-        "bias": "NEUTRAL", "bos": None, "choch": None,
-        "sweep": None, "fvg": None, "order_block": None,
-        "last_swing_high": np.nan, "last_swing_low": np.nan,
-        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
-    }
-    if df is None or len(df) < 12:
-        return empty
-    data = df.tail(lookback).copy().reset_index(drop=True)
-    highs = pd.to_numeric(data["high"], errors="coerce").to_numpy(dtype=float)
-    lows = pd.to_numeric(data["low"], errors="coerce").to_numpy(dtype=float)
-    opens = pd.to_numeric(data["open"], errors="coerce").to_numpy(dtype=float)
-    closes = pd.to_numeric(data["close"], errors="coerce").to_numpy(dtype=float)
-    n = len(data)
-    swing_highs, swing_lows = [], []
-    for i in range(2, n - 2):
-        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3]):
-            swing_highs.append((i, float(highs[i])))
-        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3]):
-            swing_lows.append((i, float(lows[i])))
-    if not swing_highs or not swing_lows:
-        return empty
-    last_sh_i, last_sh = swing_highs[-1]
-    last_sl_i, last_sl = swing_lows[-1]
-    last_close, last_high, last_low = float(closes[-1]), float(highs[-1]), float(lows[-1])
-
-    # Structural bias requires both sides of the swing sequence to agree.
-    bias = "NEUTRAL"
-    if len(swing_highs) >= 2 and len(swing_lows) >= 2:
-        hh = swing_highs[-1][1] > swing_highs[-2][1]
-        hl = swing_lows[-1][1] > swing_lows[-2][1]
-        lh = swing_highs[-1][1] < swing_highs[-2][1]
-        ll = swing_lows[-1][1] < swing_lows[-2][1]
-        if hh and hl:
-            bias = "BULLISH"
-        elif lh and ll:
-            bias = "BEARISH"
-
-    bos = "BULLISH" if last_close > last_sh else "BEARISH" if last_close < last_sl else None
-    choch = bos if ((bias == "BEARISH" and bos == "BULLISH") or
-                    (bias == "BULLISH" and bos == "BEARISH")) else None
-    sweep = ("BULLISH" if last_low < last_sl and last_close > last_sl else
-             "BEARISH" if last_high > last_sh and last_close < last_sh else None)
-
-    # Three-candle fair-value gap, retaining the most recent directional zone.
-    fvg = None
-    for i in range(n - 1, max(1, n - 13), -1):
-        if i < 2:
-            continue
-        if lows[i] > highs[i-2]:
-            fvg = {"direction": "BULLISH", "low": float(highs[i-2]), "high": float(lows[i])}
-            break
-        if highs[i] < lows[i-2]:
-            fvg = {"direction": "BEARISH", "low": float(highs[i]), "high": float(lows[i-2])}
-            break
-
-    # Last opposing candle before a confirmed break/sweep is the candidate OB.
-    order_block = None
-    event_direction = bos or sweep
-    if event_direction == "BULLISH":
-        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] < opens[i]]
-        if candidates:
-            j = candidates[-1]
-            order_block = {"direction": "BULLISH", "low": float(lows[j]), "high": float(highs[j])}
-    elif event_direction == "BEARISH":
-        candidates = [i for i in range(max(0, n-10), n-1) if closes[i] > opens[i]]
-        if candidates:
-            j = candidates[-1]
-            order_block = {"direction": "BEARISH", "low": float(lows[j]), "high": float(highs[j])}
-
-    buy_refs, sell_refs = [], []
-    for zone in (order_block, fvg):
-        if not zone:
-            continue
-        mid = (zone["low"] + zone["high"]) / 2.0
-        if zone["direction"] == "BULLISH" and mid < last_close:
-            buy_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
-        if zone["direction"] == "BEARISH" and mid > last_close:
-            sell_refs.append((mid, zone["low"], zone["high"], "ORDER BLOCK" if zone is order_block else "FVG"))
-
-    result = dict(empty)
-    preferred_buy = next((z for z in buy_refs if z[3] == "ORDER BLOCK"), buy_refs[-1] if buy_refs else None)
-    preferred_sell = next((z for z in sell_refs if z[3] == "ORDER BLOCK"), sell_refs[-1] if sell_refs else None)
-    result.update({
-        "bias": bias, "bos": bos, "choch": choch, "sweep": sweep,
-        "fvg": fvg, "order_block": order_block,
-        "last_swing_high": last_sh, "last_swing_low": last_sl,
-        "limit_reference_buy": preferred_buy[0] if preferred_buy else np.nan,
-        "limit_reference_sell": preferred_sell[0] if preferred_sell else np.nan,
-        "buy_zone_type": preferred_buy[3] if preferred_buy else None,
-        "sell_zone_type": preferred_sell[3] if preferred_sell else None,
-    })
-    return result
-
-
-def smart_structure_score(structure, side):
-    """Directional structure-confluence score (0..100), not a win probability.
-
-    BOS and CHoCH can describe the same break, so they share one score bucket
-    instead of being double-counted as two independent confirmations.
-    """
-    if side not in ("BUY", "SELL"):
-        return 0
-    direction = "BULLISH" if side == "BUY" else "BEARISH"
-    points = 20 if structure.get("bias") == direction else 0
-    points += 25 if (structure.get("bos") == direction or
-                     structure.get("choch") == direction) else 0
-    points += 20 if structure.get("sweep") == direction else 0
-    fvg = structure.get("fvg")
-    ob = structure.get("order_block")
-    points += 15 if fvg and fvg.get("direction") == direction else 0
-    points += 20 if ob and ob.get("direction") == direction else 0
-    return int(points)
-
 # ----------------------- market data ------------------------
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -453,7 +332,7 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
                  entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD",
-                 structure_override=None, use_live_confirm=False, require_bos_choch=False):
+                 use_live_confirm=False):
     """Profile-independent rule engine; preserves the original 7-rule Intraday logic."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
@@ -465,15 +344,18 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # The newest row from Twelve Data may still be forming.
     x, p = a.iloc[-2], a.iloc[-3]
     one = b.iloc[-2]
-    # The 4H bias may use the developing candle; all 15M structure and 1M
-    # execution triggers remain based on completed candles.
+    # Rule-Based Trend checks use completed 1M/15M candles and the current
+    # available 4H trend confirmation; no separate structure or M1 trigger runs.
     four = c.iloc[-1] if use_live_confirm else c.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    closed_structure_candles = a.iloc[:-1].copy()
-    smart_structure = (structure_override if structure_override is not None
-                       else analyze_smart_structure(closed_structure_candles))
+    smart_structure = {
+        "bias": "NEUTRAL", "bos": None, "choch": None, "sweep": None,
+        "fvg": None, "order_block": None,
+        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan,
+        "buy_zone_type": None, "sell_zone_type": None,
+    }
 
     # Intraday retains the original seven checks. Scalping and Swing use a
     # separate ten-factor model with profile-specific weights. Every score is
@@ -553,104 +435,15 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
 
-    # A reversal setup is allowed alongside trend-following setups, but it
-    # must pass a separate strict confirmation on CLOSED candles. This lets
-    # the system catch an early structural turn without accepting a lone wick.
-    reversal_confirmed_for = None
-    reversal_score = 0
-    reversal_checks = {}
-    if not use_live_confirm and min(len(a), len(b), len(c)) >= 12:
-        closed_entry = a.iloc[:-1]
-        closed_trend = b.iloc[:-1]
-        closed_confirm = c.iloc[:-1]
-        if min(len(closed_entry), len(closed_trend), len(closed_confirm)) >= 10:
-            e1, e2 = closed_entry.iloc[-1], closed_entry.iloc[-2]
-            t1, c1 = closed_trend.iloc[-1], closed_confirm.iloc[-1]
-            reversal_window = closed_entry.iloc[-10:-2]
-            bullish_htf_support = (
-                (t1.ema20 > t1.ema50 or t1.close > t1.ema200)
-                or (c1.ema20 > c1.ema50)
-            )
-            bearish_htf_support = (
-                (t1.ema20 < t1.ema50 or t1.close < t1.ema200)
-                or (c1.ema20 < c1.ema50)
-            )
-            bullish_not_fully_opposed = not (
-                t1.ema20 < t1.ema50 and t1.close < t1.ema200
-                and c1.ema20 < c1.ema50
-            )
-            bearish_not_fully_opposed = not (
-                t1.ema20 > t1.ema50 and t1.close > t1.ema200
-                and c1.ema20 > c1.ema50
-            )
-            bullish_rules = {
-                "Two closed candles above EMA50": e1.close > e1.ema50 and e2.close > e2.ema50,
-                "Bullish structure break": e1.close > float(reversal_window["high"].max()),
-                "Bullish momentum confirmation": e1.macd > e1.macd_signal and e1.rsi >= 50,
-                "Higher-timeframe support": bullish_htf_support and bullish_not_fully_opposed,
-            }
-            bearish_rules = {
-                "Two closed candles below EMA50": e1.close < e1.ema50 and e2.close < e2.ema50,
-                "Bearish structure break": e1.close < float(reversal_window["low"].min()),
-                "Bearish momentum confirmation": e1.macd < e1.macd_signal and e1.rsi <= 50,
-                "Higher-timeframe support": bearish_htf_support and bearish_not_fully_opposed,
-            }
-            bull_rev_score = int(round(100 * sum(bullish_rules.values()) / len(bullish_rules)))
-            bear_rev_score = int(round(100 * sum(bearish_rules.values()) / len(bearish_rules)))
-            if bull_rev_score >= 75 and bull_rev_score > bear_rev_score:
-                reversal_confirmed_for, reversal_score, reversal_checks = "BUY", bull_rev_score, bullish_rules
-            elif bear_rev_score >= 75 and bear_rev_score > bull_rev_score:
-                reversal_confirmed_for, reversal_score, reversal_checks = "SELL", bear_rev_score, bearish_rules
-
-    score = int(round(min(100, max(long_score, short_score)))) if side != "WAIT" else 0
+    score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
     setup_type = "TREND"
-    # A confirmed reversal may override the ordinary trend vote. The reversal
-    # score is based on four explicit confirmations, not a win-probability claim.
-    if reversal_confirmed_for and reversal_score >= min_score:
-        side = reversal_confirmed_for
-        score = reversal_score
-        checks = reversal_checks
-        setup_type = "REVERSAL"
+    reversal_confirmed_for = None
 
-    # SMART HYBRID: combine the existing multi-timeframe technical score with
-    # closed-candle market structure. Structure contributes 30%; indicators
-    # and multi-timeframe trend retain 70% of the score.
+    # Only the Rule-Based Trend Following checklist determines direction and score.
+    # Structure fields remain available to existing dashboard/entry-analysis features,
+    # but they never add points, block a trend signal, or create another signal type.
     technical_score = int(score)
-    structure_score = smart_structure_score(smart_structure, side)
-    if side in ("BUY", "SELL") and require_bos_choch:
-        candidate_side = side
-        candidate_direction = "BULLISH" if candidate_side == "BUY" else "BEARISH"
-        score = int(round(0.70 * technical_score + 0.30 * structure_score))
-        structure_direction = "BUY" if (
-            smart_structure.get("bos") == "BULLISH" or smart_structure.get("choch") == "BULLISH"
-        ) else "SELL" if (
-            smart_structure.get("bos") == "BEARISH" or smart_structure.get("choch") == "BEARISH"
-        ) else None
-        if structure_direction and structure_direction != candidate_side and structure_score >= 40:
-            side = "WAIT"
-        checks = dict(checks)
-        checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
-        checks["BOS / CHoCH confirmation"] = smart_structure.get("bos") == candidate_direction or smart_structure.get("choch") == candidate_direction
-        checks["Liquidity sweep confirmation"] = smart_structure.get("sweep") == candidate_direction
-        checks["15M closed-candle BOS / CHoCH"] = (
-            smart_structure.get("bos") == candidate_direction or
-            smart_structure.get("choch") == candidate_direction
-        )
-        checks["FVG / Order Block confluence"] = any(
-            z and z.get("direction") == candidate_direction
-            for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
-        )
-        has_directional_event = (
-            smart_structure.get("bos") == candidate_direction or
-            smart_structure.get("choch") == candidate_direction
-        )
-        has_structural_context = (
-            smart_structure.get("bias") == candidate_direction or
-            any(z and z.get("direction") == candidate_direction
-                for z in (smart_structure.get("fvg"), smart_structure.get("order_block")))
-        )
-        if structure_score < 40 or not has_directional_event or not has_structural_context:
-            side = "WAIT"
+    structure_score = 0
 
     if use_session and not in_session:
         side = "WAIT"
@@ -706,10 +499,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         invalidation = sl
         grade = "A" if score >= 90 else "B" if score >= 80 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
-        if setup_type == "REVERSAL":
-            reason = "REVERSAL CONFIRMED — CLOSED-CANDLE STRUCTURE + MOMENTUM"
-        else:
-            reason = "Trend conditions aligned" if score >= 85 else "Trend setup confirmed"
+        reason = "Rule-Based Trend conditions aligned" if score >= 85 else "Rule-Based Trend setup confirmed"
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
@@ -744,130 +534,11 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
 
 
 def build_m1_signal(entry_df, trend_df, confirm_df, min_adx=18, min_score=65):
-    """Independent XAU M1 engine: 1m trigger, 5m/15m directional agreement.
-
-    Only closed candles are evaluated. Conflicting higher timeframes, weak
-    structure, excessive stop distance, and poor RR all result in WAIT.
-    """
-    a, b, c = add_indicators(entry_df), add_indicators(trend_df), add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 30:
-        raise ValueError("M1 requires at least 30 indicator-ready candles on 1m, 5m and 15m.")
-    x, prev = a.iloc[-2], a.iloc[-3]
-    t, h = b.iloc[-2], c.iloc[-2]
-    now = datetime.now(timezone.utc)
-    session, _ = market_session(now)
-    market_open, market_state = gold_market_is_open(now)
-    closed = a.iloc[:-1]
-    structure = analyze_smart_structure(closed, lookback=100)
-
-    bull5 = bool(t.ema20 > t.ema50 and t.close > t.ema200)
-    bull15 = bool(h.ema20 > h.ema50 and h.close > h.ema200)
-    bear5 = bool(t.ema20 < t.ema50 and t.close < t.ema200)
-    bear15 = bool(h.ema20 < h.ema50 and h.close < h.ema200)
-    ema_bull = bool(x.ema20 > x.ema50 and x.close > x.ema20)
-    ema_bear = bool(x.ema20 < x.ema50 and x.close < x.ema20)
-    pullback_buy = bool(x.low <= x.ema20 + 0.15*x.atr and x.close > x.ema9 if "ema9" in x.index else x.low <= x.ema20 + 0.15*x.atr and x.close > x.ema20)
-    pullback_sell = bool(x.high >= x.ema20 - 0.15*x.atr and x.close < x.ema20)
-    momentum_buy = bool(52 <= x.rsi <= 70 and x.macd > x.macd_signal)
-    momentum_sell = bool(30 <= x.rsi <= 48 and x.macd < x.macd_signal)
-    adx_ok = bool(x.adx >= max(float(min_adx), 18.0))
-    recent = closed.tail(8)
-    break_buy = bool(x.close > float(recent["high"].iloc[:-1].max()))
-    break_sell = bool(x.close < float(recent["low"].iloc[:-1].min()))
-    candle_buy = bool(x.close > x.open and x.close > prev.high)
-    candle_sell = bool(x.close < x.open and x.close < prev.low)
-
-    buy_checks = {
-        "5M bullish trend": bull5, "15M bullish trend": bull15,
-        "1M EMA 20/50 alignment": ema_bull, "1M pullback/reclaim": pullback_buy,
-        "Bullish momentum (RSI + MACD)": momentum_buy, "ADX strength": adx_ok,
-        "Closed-candle bullish trigger": candle_buy or break_buy,
-        "Structure supports BUY": structure.get("bias") == "BULLISH" or structure.get("sweep") == "BULLISH" or structure.get("bos") == "BULLISH",
-    }
-    sell_checks = {
-        "5M bearish trend": bear5, "15M bearish trend": bear15,
-        "1M EMA 20/50 alignment": ema_bear, "1M pullback/reject": pullback_sell,
-        "Bearish momentum (RSI + MACD)": momentum_sell, "ADX strength": adx_ok,
-        "Closed-candle bearish trigger": candle_sell or break_sell,
-        "Structure supports SELL": structure.get("bias") == "BEARISH" or structure.get("sweep") == "BEARISH" or structure.get("bos") == "BEARISH",
-    }
-    weights = [2.0, 2.0, 1.0, 1.0, 1.0, 0.75, 1.25, 1.5]
-    score_buy = int(round(100*sum(w for w,v in zip(weights,buy_checks.values()) if v)/sum(weights)))
-    score_sell = int(round(100*sum(w for w,v in zip(weights,sell_checks.values()) if v)/sum(weights)))
-    side = "WAIT"
-    checks = {}
-    score = 0
-    if bull5 and bull15 and score_buy >= int(min_score) and (candle_buy or break_buy) and adx_ok:
-        side, checks, score = "BUY", buy_checks, score_buy
-    elif bear5 and bear15 and score_sell >= int(min_score) and (candle_sell or break_sell) and adx_ok:
-        side, checks, score = "SELL", sell_checks, score_sell
-    # A 5m/15m disagreement is an explicit no-trade condition.
-    if not market_open:
-        side, score, checks = "WAIT", 0, {}
-
-    price, volatility = float(x.close), float(x.atr)
-    if not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("M1 ATR is unavailable.")
-    swing_low = float(closed["low"].tail(8).min())
-    swing_high = float(closed["high"].tail(8).max())
-    support = float(closed["low"].tail(30).min())
-    resistance = float(closed["high"].tail(30).max())
-    if side == "BUY":
-        sl = swing_low - 0.20*volatility
-        risk = price-sl
-        if risk < 0.45*volatility or risk > 2.25*volatility:
-            side, score, checks = "WAIT", 0, {}
-    elif side == "SELL":
-        sl = swing_high + 0.20*volatility
-        risk = sl-price
-        if risk < 0.45*volatility or risk > 2.25*volatility:
-            side, score, checks = "WAIT", 0, {}
-    else:
-        sl, risk = np.nan, np.nan
-    if side == "WAIT":
-        sl, risk = np.nan, np.nan
-    if side in ("BUY", "SELL"):
-        direction = 1 if side == "BUY" else -1
-        entry_low, entry_high = sorted((float(x.ema20 - 0.08*volatility), float(x.ema20 + 0.08*volatility)))
-        entry_price = (entry_low+entry_high)/2
-        # Do not publish a pullback zone already invalidated by the current close.
-        if (side == "BUY" and entry_price >= price) or (side == "SELL" and entry_price <= price):
-            entry_low, entry_high = price-0.05*volatility, price+0.05*volatility
-            entry_price = price
-        tps = [entry_price + direction*risk*r for r in (1.0, 1.5, 2.0)]
-        rr_values = calculate_target_rrs(entry_price, sl, tps)
-        rr_text = format_rr(rr_values[1])
-        grade = "A" if score >= 90 else "B" if score >= 85 else "C"
-        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK"
-        reason = "M1 CONFIRMED — 5M/15M TREND + CLOSED 1M TRIGGER + STRUCTURE"
-        invalidation = sl
-    else:
-        entry_low = entry_high = entry_price = np.nan
-        tps = [np.nan, np.nan, np.nan]
-        rr_text, grade, risk_label, reason, invalidation = "—", "—", "NO TRADE", (market_state if not market_open else "WAIT — M1 TREND / ENTRY CONDITIONS NOT ALIGNED"), np.nan
-    return {
-        "side": side, "score": score, "grade": grade, "risk_label": risk_label,
-        "session": session, "market_open": market_open, "market_state": market_state,
-        "price": price, "entry_low": entry_low, "entry_high": entry_high,
-        "entry_price": entry_price, "sl": sl, "tps": tps, "rr": rr_text,
-        "invalidation": invalidation, "reason": reason, "checks": checks,
-        "rsi": float(x.rsi), "adx": float(x.adx), "atr": volatility,
-        "support_level": support, "resistance_level": resistance,
-        "target_levels": [support, resistance], "structure": structure,
-        "structure_score": smart_structure_score(structure, side),
-        "structure_bias": structure.get("bias", "NEUTRAL"),
-        "limit_reference_buy": structure.get("limit_reference_buy", np.nan),
-        "limit_reference_sell": structure.get("limit_reference_sell", np.nan),
-        "limit_zone_type_buy": structure.get("buy_zone_type"),
-        "limit_zone_type_sell": structure.get("sell_zone_type"),
-        "trend_1h": "BULLISH" if bull5 else "BEARISH" if bear5 else "MIXED",
-        "trend_4h": "BULLISH" if bull15 else "BEARISH" if bear15 else "MIXED",
-        "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20),
-        "entry_label": "1M", "profile": "M1 Smart Scalping",
-        "trend_label": "5M", "confirm_label": "15M",
-        "reversal_confirmed_for": None, "setup_type": "TREND" if side != "WAIT" else "WAIT",
-        "candle_time": a.index[-2], "signal_number": None,
-    }
+    """Compatibility wrapper: use the same Rule-Based Trend Following engine."""
+    return build_signal(
+        entry_df, trend_df, confirm_df, min_adx, min_score, False,
+        "1M", "5M", "15M", "Scalping", "XAU/USD", use_live_confirm=False
+    )
 
 
 def detect_supply_demand_4h(candles, lookback=120):
@@ -1063,169 +734,51 @@ def analyze_live_4h_bias(candles):
             "adx": round(adx_value, 2), "ema_gap_atr": round(ema_gap, 3), "reason": reason}
 
 
-def validate_15m_bos_choch(closed_15m):
-    """Validate a genuine CHoCH on a completed 15M candle; BOS is not a reversal."""
-    structure = analyze_smart_structure(closed_15m, lookback=100)
-    structure = dict(structure)
-    event = structure.get("choch")
-    if not event or closed_15m is None or len(closed_15m) < 20:
-        structure["bos"] = structure["choch"] = None
-        structure["validation"] = "NO 15M CHoCH — TREND RULES REMAIN ACTIVE"
-        return structure
-    d = add_indicators(closed_15m)
-    if len(d) < 20:
-        structure["bos"] = structure["choch"] = None
-        structure["validation"] = "INSUFFICIENT 15M INDICATORS"
-        return structure
-    last = d.iloc[-1]
-    candle_range = max(float(last.high - last.low), 1e-9)
-    body_ratio = abs(float(last.close - last.open)) / candle_range
-    close_location = (float(last.close - last.low) / candle_range)
-    atr_value = float(last.atr)
-    if event == "BULLISH":
-        level = float(structure.get("last_swing_high", np.nan))
-        clearance = (float(last.close) - level) / atr_value if np.isfinite(level) and atr_value > 0 else -1
-        wick_ratio = (float(last.high) - max(float(last.open), float(last.close))) / candle_range
-        valid = clearance >= 0.06 and body_ratio >= 0.42 and close_location >= 0.64 and wick_ratio <= 0.38
-    else:
-        level = float(structure.get("last_swing_low", np.nan))
-        clearance = (level - float(last.close)) / atr_value if np.isfinite(level) and atr_value > 0 else -1
-        wick_ratio = (min(float(last.open), float(last.close)) - float(last.low)) / candle_range
-        valid = clearance >= 0.06 and body_ratio >= 0.42 and close_location <= 0.36 and wick_ratio <= 0.38
-    # Low ADX is acceptable only when the break candle itself has strong displacement.
-    adx_ok = float(last.adx) >= 12.0 or abs(float(last.close - last.open)) / max(atr_value, 1e-9) >= 0.65
-    if not (valid and adx_ok):
-        structure["bos"] = structure["choch"] = None
-        structure["validation"] = "REJECTED — WEAK / POSSIBLE FALSE BREAK"
-    else:
-        structure["validation"] = "CONFIRMED CLOSED-CANDLE 15M CHoCH"
-        structure["break_clearance_atr"] = round(float(clearance), 3)
-        structure["break_body_ratio"] = round(float(body_ratio), 3)
-    return structure
-
-
-def evaluate_m1_entry_trigger(candles, side):
-    """One-minute execution trigger: pullback/reclaim or micro-break with momentum."""
-    result = {"side": "WAIT", "valid": False, "reason": "NO 1M ENTRY TRIGGER"}
-    if side not in ("BUY", "SELL") or candles is None or len(candles) < 40:
-        return result
-    d = add_indicators(candles)
-    if len(d) < 30:
-        return result
-    x, prev = d.iloc[-2], d.iloc[-3]
-    recent = d.iloc[-6:-2]
-    rng = max(float(x.high - x.low), 1e-9)
-    body_ratio = abs(float(x.close - x.open)) / rng
-    close_location = (float(x.close - x.low) / rng)
-    atr_value = float(x.atr)
-    if side == "BUY":
-        reclaim = bool(x.low <= x.ema9 + 0.12*atr_value and x.close > x.ema9)
-        micro_break = bool(x.close > float(recent.high.max()))
-        momentum = bool(x.close > x.open and x.rsi >= 50 and x.macd > x.macd_signal)
-        close_strong = close_location >= 0.62
-        trigger = (reclaim or micro_break) and momentum and body_ratio >= 0.32 and close_strong
-    else:
-        reject = bool(x.high >= x.ema9 - 0.12*atr_value and x.close < x.ema9)
-        micro_break = bool(x.close < float(recent.low.min()))
-        momentum = bool(x.close < x.open and x.rsi <= 50 and x.macd < x.macd_signal)
-        close_strong = close_location <= 0.38
-        trigger = (reject or micro_break) and momentum and body_ratio >= 0.32 and close_strong
-    return {"side": side if trigger else "WAIT", "valid": bool(trigger),
-            "reason": "CLOSED 1M PULLBACK / MICRO-BREAK CONFIRMED" if trigger else "WAIT — 1M ENTRY NOT CONFIRMED",
-            "body_ratio": round(float(body_ratio), 3), "close_location": round(float(close_location), 3)}
-
-
 def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
                                  use_session, profile="Intraday", asset="XAU/USD"):
-    """Rule-Based Trend signals in-trend; confirmed closed 15M CHoCH only for reversals."""
+    """Compatibility adapter; only Rule-Based Trend Following can issue signals."""
     if min(len(m1_df), len(m15_df), len(h4_df)) < 40:
-        raise ValueError("Trend strategy needs sufficient 1M, 15M and 4H candles.")
-
-    # A normal trend continuation is decided by the existing Rule-Based engine.
-    # CHoCH is deliberately NOT a mandatory entry condition.
+        raise ValueError("Rule-Based Trend Following needs sufficient 1M, 15M and 4H candles.")
     base_profile = "Scalping" if profile == "M1 Smart Scalping" else profile
     signal = build_signal(
         m1_df, m15_df, h4_df, min_adx, min_score, use_session,
         "1M", "15M", "4H", base_profile, asset,
-        structure_override=None, use_live_confirm=True, require_bos_choch=False
+        use_live_confirm=True
     )
-
-    # Reversal detection is separate: only a confirmed CHoCH on a fully closed
-    # 15-minute candle may reverse the current Rule-Based trend direction.
-    m15_closed = m15_df.iloc[:-1].copy()
-    structure_15m = validate_15m_bos_choch(m15_closed)
-    choch_event = structure_15m.get("choch")
-    choch_confirmed = (
-        choch_event in ("BULLISH", "BEARISH")
-        and str(structure_15m.get("validation", "")).startswith("CONFIRMED CLOSED-CANDLE 15M CHoCH")
-    )
-    _session_name, _in_session = market_session(datetime.now(timezone.utc))
-    can_publish_reversal = bool(signal.get("market_open", True)) and (not use_session or _in_session)
-    choch_confirmed = bool(choch_confirmed and can_publish_reversal)
-
-    trend_side = str(signal.get("side", "WAIT")).upper()
-    if choch_confirmed:
-        reversal_side = "BUY" if choch_event == "BULLISH" else "SELL"
-        # Use the 15M CHoCH direction as the reversal direction. Risk levels
-        # remain calculated from completed entry candles and ATR by build_signal.
-        if trend_side != reversal_side:
-            signal["side"] = reversal_side
-            signal["setup_type"] = "CHoCH REVERSAL"
-            signal["score"] = max(int(signal.get("score", 0) or 0), int(min_score))
-            signal["grade"] = "A" if signal["score"] >= 90 else "B" if signal["score"] >= 80 else "C"
-            signal["risk_label"] = "CHoCH CONFIRMED — MANAGE RISK"
-            signal["reason"] = "CONFIRMED 15M CHoCH — TREND DIRECTION REVERSED"
-            # Recalculate direction-specific stop/targets using the existing ATR risk model.
-            d = add_indicators(m1_df)
-            closed = d.iloc[:-1]
-            x = closed.iloc[-1]
-            price = float(x.close)
-            atr_value = float(x.atr)
-            if reversal_side == "BUY":
-                swing = float(m15_closed["low"].tail(8).min())
-                sl = min(swing, price - 1.35 * atr_value)
-                direction = 1
-            else:
-                swing = float(m15_closed["high"].tail(8).max())
-                sl = max(swing, price + 1.35 * atr_value)
-                direction = -1
-            signal["price"] = price
-            signal["atr"] = atr_value
-            signal["entry_low"] = price - 0.12 * atr_value
-            signal["entry_high"] = price + 0.12 * atr_value
-            signal["sl"] = sl
-            signal["invalidation"] = sl
-            signal["tps"] = adaptive_targets(price, sl, direction, atr_value, [])
-            signal["rr"] = format_rr(calculate_target_rrs(price, sl, signal["tps"])[1])
-            signal["candle_time"] = m15_closed.index[-1]
-            signal["reversal_confirmed_for"] = reversal_side
-
-    # A weak/failed opposite CHoCH must not flip a Rule-Based continuation.
-    # It is shown diagnostically, but it is not an entry or reversal trigger.
-    signal["m15_structure"] = structure_15m
-    signal["m1_trigger"] = {"side": "NOT REQUIRED", "valid": True,
-                             "reason": "RULE-BASED TREND ENTRY — 1M TRIGGER NOT REQUIRED"}
-    signal["h4_analysis"] = {"bias": signal.get("trend_4h", "NEUTRAL"), "is_range": False,
-                             "score": 0, "reason": "4H CONTEXT ONLY — NOT A SIGNAL GATE"}
-    signal["h4_supply_demand"] = {"demand": {}, "supply": {}, "reason": "NOT USED AS A SIGNAL GATE"}
-    signal["trend_1h"] = signal.get("trend_1h", "NEUTRAL")
-    signal["trend_4h"] = signal.get("trend_4h", "NEUTRAL")
-    signal["trend_15m"] = structure_15m.get("bias", "NEUTRAL")
+    # Keep the existing UI data contract; these context panels do not issue signals.
+    signal["m15_structure"] = {
+        "validation": "NOT USED — SINGLE RULE-BASED TREND STRATEGY",
+        "bias": signal.get("trend_1h", "NEUTRAL"),
+        "bos": None, "choch": None, "sweep": None,
+        "fvg": None, "order_block": None, "confirmed": False,
+    }
+    signal["m1_trigger"] = {
+        "side": "NOT REQUIRED", "valid": True,
+        "reason": "NO SEPARATE M1 STRATEGY — RULE-BASED TREND CHECKLIST ONLY",
+    }
+    # Preserve the existing 4H movement and supply/demand dashboard analytics.
+    # These are informational only; the Rule-Based Trend checklist remains the
+    # sole authority for BUY/SELL direction and signal score.
+    signal["h4_analysis"] = analyze_live_4h_bias(h4_df)
+    signal["h4_supply_demand"] = detect_supply_demand_4h(h4_df)
+    signal["supply_demand_confluence"] = "ANALYSIS ONLY — DOES NOT CREATE OR BLOCK A SIGNAL"
+    signal["trend_15m"] = signal.get("trend_1h", "NEUTRAL")
+    # Keep FVG/OB diagnostics out of the entry engine; LIMIT zones fall back to
+    # completed-candle swing support/resistance from the Rule-Based setup.
+    signal["limit_reference_buy"] = np.nan
+    signal["limit_reference_sell"] = np.nan
     signal["entry_label"] = "1M"
     signal["trend_label"] = "15M"
-    signal["confirm_label"] = "4H CONTEXT"
+    signal["confirm_label"] = "4H"
     signal["profile"] = profile
     signal["asset"] = asset
+    signal["setup_type"] = "TREND" if signal.get("side") in ("BUY", "SELL") else "WAIT"
+    signal["reversal_confirmed_for"] = None
     signal["checks"] = dict(signal.get("checks") or {})
-    signal["checks"]["Rule-Based Trend Following"] = bool(signal.get("side") in ("BUY", "SELL") and signal.get("setup_type") != "CHoCH REVERSAL")
-    signal["checks"]["Confirmed 15M CHoCH reversal"] = bool(choch_confirmed)
-    signal["checks"]["4H is context only"] = True
-    signal["checks"]["1M trigger not required"] = True
-    if not choch_confirmed and structure_15m.get("validation", "").startswith("REJECTED"):
-        signal["choch_note"] = "POSSIBLE FALSE CHoCH REJECTED — NORMAL TREND RULES RETAINED"
-    else:
-        signal["choch_note"] = structure_15m.get("validation", "NO 15M CHoCH")
+    signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
+    signal["checks"]["No separate reversal / M1 strategy"] = True
     return signal
+
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
@@ -1324,6 +877,30 @@ def supabase_ready():
     
     
     return bool(supabase_url and supabase_key)
+
+
+def supabase_count_signals_today_kabul():
+    """Count today's published signals across XAU/USD, BTC/USD and all profiles."""
+    if not supabase_ready() or not supabase_service_role_key:
+        raise RuntimeError("Supabase service role key is required to verify the daily signal cap.")
+    local_now = datetime.now(ZoneInfo("Asia/Kabul"))
+    local_start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    local_end = local_start + timedelta(days=1)
+    start_utc = local_start.astimezone(timezone.utc).isoformat()
+    end_utc = local_end.astimezone(timezone.utc).isoformat()
+    headers = supabase_service_headers("count=exact")
+    headers["Range"] = "0-0"
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signals",
+        headers=headers,
+        params={"select": "id", "and": f"(generated_at.gte.{start_utc},generated_at.lt.{end_utc})"},
+        timeout=20,
+    )
+    response.raise_for_status()
+    content_range = response.headers.get("Content-Range", "")
+    if "/" not in content_range or content_range.rsplit("/", 1)[-1] == "*":
+        raise RuntimeError("Supabase did not return an exact daily signal count.")
+    return int(content_range.rsplit("/", 1)[-1])
 
 def supabase_get_outcome(signal_key):
     """Return the user-confirmed outcome for one immutable signal, if recorded."""
@@ -1666,11 +1243,10 @@ def profile_validity_minutes(profile):
 
 
 def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
-    """Manage SL/TP and allow a fresh 45-minute review or confirmed early reversal.
+    """Manage Rule-Based Trend signal entry, SL/TP and normal validity lifecycle.
 
-    Signals are advisory snapshots, not broker orders. At the 45-minute review,
-    the prior snapshot is closed for review so a valid fresh setup can be published.
-    A confirmed opposite 15M CHoCH can replace it sooner, including an unfilled LIMIT.
+    Signals are advisory snapshots, not broker orders. No separate CHoCH/BOS
+    reversal engine can replace an active signal.
     """
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
@@ -1682,40 +1258,8 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
     if expiry.tzinfo is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
 
-    # A confirmed opposite 15M CHoCH has priority over the validity timer.
-    # This path deliberately has NO score, ADX, BOS, EMA, or 45-minute gate.
-    # The normal Rule-Based Trend score still governs ordinary continuation entries.
-    try:
-        old_direction = str(active_row.get("direction", "")).upper()
-        new_direction = str((candidate_signal or {}).get("side", "")).upper()
-        structure = (candidate_signal or {}).get("m15_structure") or {}
-        expected = "BULLISH" if new_direction == "BUY" else "BEARISH"
-        structural_event = structure.get("choch") == expected
-        validation = str(structure.get("validation", ""))
-        # Only the explicit closed-candle validation produced by the 15M CHoCH
-        # validator can authorize early replacement. A generic flag is not enough.
-        confirmed = validation == "CONFIRMED CLOSED-CANDLE 15M CHoCH"
-        market_open_for_reversal = bool((candidate_signal or {}).get("market_open", False))
-        if (old_direction in ("BUY", "SELL")
-                and new_direction in ("BUY", "SELL")
-                and new_direction != old_direction
-                and structural_event and confirmed
-                and market_open_for_reversal):
-            event = {
-                "status": "INVALIDATED",
-                "reason": f"CONFIRMED OPPOSITE 15M CHoCH — {new_direction}; IMMEDIATE REPLACEMENT",
-                "time": now_utc.isoformat(), "previous_direction": old_direction,
-                "new_direction": new_direction,
-                "state": "CONFIRMED_TREND_REVERSAL",
-            }
-            supabase_update_signal(active_row["signal_key"], {
-                "status": event["status"], "closed_at": event["time"],
-                "last_review_at": now_utc.isoformat(),
-                "last_review_reason": event["reason"] + "; PRIOR SIGNAL REPLACED IMMEDIATELY",
-            })
-            return None, event
-    except (TypeError, ValueError, KeyError):
-        pass
+    # No alternate reversal engine is active. Existing signals are managed by
+    # their entry, SL/TP and normal validity lifecycle only.
 
     # MARKET entries activate immediately; LIMIT entries only on a real touch
     # before the 45-minute expiry.
@@ -1772,7 +1316,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
 
         if expiry <= now_utc:
             event = {
-                "status": "INVALIDATED", "reason": "45-MINUTE REVIEW — OLD SIGNAL CLOSED",
+                "status": "INVALIDATED", "reason": "45-MINUTE SIGNAL VALIDITY ENDED — OLD SIGNAL CLOSED",
                 "time": now_utc.isoformat(),
                 "previous_direction": str(active_row.get("direction", "")).upper(),
                 "state": "EXPIRED_45_MINUTES",
@@ -1780,7 +1324,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             supabase_update_signal(active_row["signal_key"], {
                 "status": event["status"], "closed_at": event["time"],
                 "last_review_at": now_utc.isoformat(),
-                "last_review_reason": "45-MINUTE REVIEW COMPLETED; OLD SNAPSHOT CLOSED; CHECK FOR A FRESH VALID SETUP",
+                "last_review_reason": "45-MINUTE SIGNAL VALIDITY COMPLETED; OLD SNAPSHOT CLOSED; CHECK FOR A FRESH VALID SETUP",
             })
             return None, event
         return active_row, {"state": "OPEN"}
@@ -2065,7 +1609,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"Structure: {signal.get('structure_bias', 'PERSISTED')} | Structure score: {signal.get('structure_score', '—')}/100\n"
+        f"Trend checks: {signal.get('trend_1h', '—')} / {signal.get('trend_4h', '—')}\n"
         f"Validity: 45 minutes\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -2096,9 +1640,9 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Signal review and fresh publication: every 45 minutes · early confirmed trend reversal is reviewed immediately")
-st.sidebar.caption("All profiles: 45-minute signal review · M1 entry confirmation remains active")
-st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
+st.sidebar.caption("Signal evaluation: every 1 minute · daily maximum: 4 valid signals across both assets")
+st.sidebar.caption("All profiles use the same Rule-Based Trend Following strategy; 45-minute signal validity is retained")
+st.sidebar.caption("Daily target: 1–4 valid signals; this is a maximum, never a forced quota. Scores measure checklist alignment, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
     help="زمان خبر را خودت به وقت کابل وارد کن؛ هیچ تقویم پولی یا خبر ساختگی استفاده نمی‌شود.")
@@ -2237,16 +1781,11 @@ except Exception as exc:
 else:
     st.session_state["_afg_data_is_fallback"] = False
 
-# Initial decision runs immediately. Thereafter, fresh publication is reviewed every 45 minutes.
-# Confirmed opposite 15M CHoCH may replace the active snapshot sooner.
+# Evaluate the sole Rule-Based Trend checklist on every scheduled market check.
+# The daily publication cap limits quantity; there is no fixed 45-minute signal schedule.
 _now_for_decision = datetime.now(timezone.utc)
-_last_decision = st.session_state.get("_afg_last_decision_review")
-_decision_due = (
-    _last_decision is None
-    or (_now_for_decision - _last_decision).total_seconds() >= 45 * 60
-)
-if _decision_due:
-    st.session_state["_afg_last_decision_review"] = _now_for_decision
+_decision_due = True
+st.session_state["_afg_last_decision_review"] = _now_for_decision
 
 # Recover and review the newest persisted signal before considering publication.
 # Market closure alone never changes an existing signal snapshot or lifecycle state.
@@ -2259,8 +1798,6 @@ if supabase_ready():
             market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc, live_quote=live_quote, candidate_signal=signal)
             if managed_row is None:
-                # A confirmed opposite 15M CHoCH closed the old signal.
-                # Force a fresh publication pass now; do not wait for expiry.
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
                 st.session_state.pop("signal_signature", None)
@@ -2289,13 +1826,6 @@ if supabase_ready():
         signal["grade"] = "—"
         signal["risk_label"] = "NO TRADE"
         signal["checks"] = {}
-if not recovered_snapshot and not _decision_due and signal["side"] in ("BUY", "SELL"):
-    signal["side"] = "WAIT"
-    signal["reason"] = "MARKET CHECK ONLY — NEXT 45-MINUTE REVIEW"
-    signal["score"] = 0
-    signal["grade"] = "—"
-    signal["risk_label"] = "NO TRADE"
-    signal["checks"] = {}
 
 if recovered_snapshot:
     restore_signal_snapshot(signal, recovered_snapshot)
@@ -2326,11 +1856,24 @@ if st.session_state.get("signal_signature") != signature:
         try:
             if not supabase_ready():
                 raise RuntimeError("Supabase is required; new signal publication is blocked.")
-            persisted = persist_market_snapshot(signal, profile, valid_minutes)
-            if not persisted:
-                raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
+            daily_count = supabase_count_signals_today_kabul()
+            if daily_count is None:
+                raise RuntimeError("Could not verify today's signal count; publication is blocked safely.")
+            if daily_count >= 4:
+                signal["side"] = "WAIT"
+                signal["score"] = 0
+                signal["reason"] = "DAILY LIMIT REACHED — MAXIMUM 4 VALID SIGNALS ACROSS XAU/USD AND BTC/USD"
+                signal["grade"] = "—"
+                signal["risk_label"] = "NO TRADE"
+                signal["checks"] = {}
+                st.session_state["signal_signature"] = None
+            else:
+                persisted = persist_market_snapshot(signal, profile, valid_minutes)
+                if not persisted:
+                    raise RuntimeError("Signal snapshot was not confirmed in Supabase.")
         except Exception as db_exc:
             st.session_state["supabase_error"] = str(db_exc)
+            st.session_state["signal_signature"] = None
             signal["side"] = "WAIT"
             signal["reason"] = "SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
             signal["score"] = 0
@@ -2441,7 +1984,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'OPEN TRADE — MANAGING UNTIL SL / TP3' if _active_trade_open and remaining == 0 else 'SIGNAL VALID UNTIL 45-MINUTE REVIEW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — 45-MINUTE VALIDITY'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'OPEN TRADE — MANAGING UNTIL SL / TP3' if _active_trade_open and remaining == 0 else 'SIGNAL VALID UNTIL EXPIRY' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — 45-MINUTE VALIDITY'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
@@ -2644,7 +2187,7 @@ with st.expander("Show 4H / 15M / 1M confirmation details"):
     st.write(f"**4H live movement:** {_h4.get('reason', '—')} · bias: {_h4.get('bias', '—')} · strength: {_h4.get('score', '—')}/100")
     st.write(f"Body / ATR: {_h4.get('body_atr', '—')} · Body ratio: {_h4.get('body_ratio', '—')} · Speed: {_h4.get('speed_ratio', '—')} · Path up/down: {_h4.get('path_up_count', '—')}/{_h4.get('path_down_count', '—')}")
     st.write(f"Volume pace: {_h4.get('volume_ratio', 'NOT AVAILABLE')} · Source: {_h4.get('volume_label', 'NOT AVAILABLE')}")
-    st.write(f"**15M structure:** {_s15.get('validation', '—')} · bias: {_s15.get('bias', '—')} · BOS: {_s15.get('bos', '—')} · CHoCH: {_s15.get('choch', '—')}")
+    st.write(f"**15M trend context:** {_s15.get('validation', '—')} · bias: {_s15.get('bias', '—')} · BOS/CHoCH are not signal triggers")
     st.write(f"**Entry logic:** {_m1.get('reason', '—')}")
     _zones = signal.get("h4_supply_demand", {})
     _demand, _supply = _zones.get("demand", {}), _zones.get("supply", {})
@@ -2712,13 +2255,8 @@ if profile != "M1 Smart Scalping":
 
     if btc_signal is not None:
         _btc_now = datetime.now(timezone.utc)
-        _btc_last_decision = st.session_state.get("_afg_btc_last_decision_review")
-        _btc_decision_due = (
-            _btc_last_decision is None
-            or (_btc_now - _btc_last_decision).total_seconds() >= 45 * 60
-        )
-        if _btc_decision_due:
-            st.session_state["_afg_btc_last_decision_review"] = _btc_now
+        _btc_decision_due = True
+        st.session_state["_afg_btc_last_decision_review"] = _btc_now
 
         _btc_recovered = None
         if supabase_ready():
@@ -2742,13 +2280,6 @@ if profile != "M1 Smart Scalping":
                 btc_signal["risk_label"] = "NO TRADE"
                 btc_signal["checks"] = {}
 
-        if not _btc_recovered and not _btc_decision_due and btc_signal["side"] in ("BUY", "SELL"):
-            btc_signal["side"] = "WAIT"
-            btc_signal["reason"] = "BTC MARKET CHECK ONLY — NEXT 45-MINUTE REVIEW"
-            btc_signal["score"] = 0
-            btc_signal["grade"] = "—"
-            btc_signal["risk_label"] = "NO TRADE"
-            btc_signal["checks"] = {}
 
         if _btc_recovered:
             restore_signal_snapshot(btc_signal, _btc_recovered)
@@ -2774,11 +2305,24 @@ if profile != "M1 Smart Scalping":
                 try:
                     if not supabase_ready():
                         raise RuntimeError("Supabase is required; BTC signal publication is blocked.")
-                    _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
-                    if not _btc_persisted:
-                        raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
+                    daily_count = supabase_count_signals_today_kabul()
+                    if daily_count is None:
+                        raise RuntimeError("Could not verify today's signal count; BTC publication is blocked safely.")
+                    if daily_count >= 4:
+                        btc_signal["side"] = "WAIT"
+                        btc_signal["score"] = 0
+                        btc_signal["reason"] = "DAILY LIMIT REACHED — MAXIMUM 4 VALID SIGNALS ACROSS XAU/USD AND BTC/USD"
+                        btc_signal["grade"] = "—"
+                        btc_signal["risk_label"] = "NO TRADE"
+                        btc_signal["checks"] = {}
+                        st.session_state["_afg_btc_signal_signature"] = None
+                    else:
+                        _btc_persisted = persist_market_snapshot(btc_signal, profile, valid_minutes, asset="BTC/USD")
+                        if not _btc_persisted:
+                            raise RuntimeError("BTC snapshot was not confirmed in Supabase.")
                 except Exception as _btc_db_exc:
                     st.error("BTC publication blocked: " + html.escape(str(_btc_db_exc)))
+                    st.session_state["_afg_btc_signal_signature"] = None
                     btc_signal["side"] = "WAIT"
                     btc_signal["reason"] = "BTC SIGNAL BLOCKED — DATABASE SAVE NOT CONFIRMED"
                     btc_signal["score"] = 0
@@ -2863,8 +2407,8 @@ if profile != "M1 Smart Scalping":
             _bs15 = btc_signal.get("m15_structure", {})
             _bm1 = btc_signal.get("m1_trigger", {})
             st.write(f"4H: {_bh4.get('reason', '—')} · strength: {_bh4.get('score', '—')}/100 · volume ratio: {_bh4.get('volume_ratio', 'NOT AVAILABLE')}")
-            st.write(f"15M: {_bs15.get('validation', '—')} · BOS: {_bs15.get('bos', '—')} · CHoCH: {_bs15.get('choch', '—')}")
-            st.write(f"1M: {_bm1.get('reason', '—')}")
+            st.write(f"15M trend context: {_bs15.get('validation', '—')} · BOS/CHoCH are not signal triggers")
+            st.write(f"Entry logic: {_bm1.get('reason', '—')}")
         with st.expander("BTC rule-by-rule checklist"):
             if btc_signal["checks"]:
                 for _btc_rule, _btc_passed in btc_signal["checks"].items():
