@@ -458,7 +458,15 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     score = max(buy_score, sell_score) if side != "WAIT" else 0
     checks = dict(long_rules if side == "BUY" else short_rules if side == "SELL" else {})
+    structure_buy = detect_structure_break(a, "BUY")
+    structure_sell = detect_structure_break(a, "SELL")
+    checks["BUY BOS/CHoCH confirmed (anti-fake)"] = bool(structure_buy.get("confirmed"))
+    checks["SELL BOS/CHoCH confirmed (anti-fake)"] = bool(structure_sell.get("confirmed"))
     setup_mode = "TREND"
+    if side == "BUY" and structure_buy.get("confirmed"):
+        setup_mode = str(structure_buy.get("kind")) + " EARLY BUY"
+    elif side == "SELL" and structure_sell.get("confirmed"):
+        setup_mode = str(structure_sell.get("kind")) + " EARLY SELL"
     entry_checks = {}
 
     # Intraday has two entry expressions within the SAME trend-following rule set:
@@ -508,7 +516,11 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
 
     # Session labels remain informational; all sessions, including Asia, are eligible.
     # No session-based veto is applied to otherwise valid setups.
+    selected_structure = structure_buy if side == "BUY" else structure_sell if side == "SELL" else {}
+    fake_break_blocked = bool(selected_structure.get("fake_break"))
     if not market_open:
+        side = "WAIT"
+    if fake_break_blocked:
         side = "WAIT"
     if score < min_score:
         side = "WAIT"
@@ -558,15 +570,25 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         if not market_open:
             reason = market_state
+        elif fake_break_blocked:
+            reason = "WAIT — WICK-ONLY FAKE BREAKOUT REJECTED; WAIT FOR CLOSED-CANDLE BOS/CHoCH"
         elif profile == "Intraday" and entry_checks:
             missing = [n for n, ok in entry_checks.items() if not ok]
             reason = "WAIT — TREND ENTRY CONDITIONS MISSING: " + ", ".join(missing[:3])
         else:
             reason = "WAIT FOR A VALID RULE-BASED TREND SETUP"
 
-    neutral_structure = {"bias": "NOT USED", "bos": None, "choch": None, "sweep": None,
-                         "fvg": None, "order_block": None, "limit_reference_buy": np.nan,
-                         "limit_reference_sell": np.nan}
+    active_structure = structure_buy if side == "BUY" else structure_sell if side == "SELL" else {}
+    neutral_structure = {
+        "bias": side if side in ("BUY", "SELL") else "WAIT",
+        "bos": active_structure.get("kind") == "BOS",
+        "choch": active_structure.get("kind") == "CHoCH",
+        "sweep": bool(active_structure.get("fake_break")),
+        "structure_level": active_structure.get("level", np.nan),
+        "structure_reason": active_structure.get("reason", "NO ACTIVE STRUCTURE BREAK"),
+        "fvg": None, "order_block": None,
+        "limit_reference_buy": np.nan, "limit_reference_sell": np.nan
+    }
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
@@ -1118,6 +1140,115 @@ def profile_validity_minutes(profile):
     return {"Scalping": 30, "Intraday": 30, "Swing": 240}.get(str(profile), 30)
 
 
+
+def detect_structure_break(candles, side, lookback=30):
+    """Detect a confirmed BOS/CHoCH from closed candles, filtering wick-only breaks.
+
+    Uses confirmed swing pivots (two candles on either side), a close beyond the
+    pivot with an ATR buffer, minimum candle body/range, and directional close
+    location. The current forming candle is never used.
+    """
+    try:
+        frame = add_indicators(candles)
+        closed = frame.iloc[:-1].copy()
+        if len(closed) < 12 or side not in ("BUY", "SELL"):
+            return {"confirmed": False, "kind": None, "level": np.nan,
+                    "reason": "INSUFFICIENT CLOSED-CANDLE STRUCTURE"}
+        current = closed.iloc[-1]
+        history = closed.iloc[-(lookback + 6):-1]
+        if len(history) < 7:
+            return {"confirmed": False, "kind": None, "level": np.nan,
+                    "reason": "INSUFFICIENT PRIOR STRUCTURE"}
+
+        highs = pd.to_numeric(history["high"], errors="coerce").to_numpy(dtype=float)
+        lows = pd.to_numeric(history["low"], errors="coerce").to_numpy(dtype=float)
+        swing_highs = [
+            float(highs[i]) for i in range(2, len(highs)-2)
+            if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])
+        ]
+        swing_lows = [
+            float(lows[i]) for i in range(2, len(lows)-2)
+            if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])
+        ]
+        if side == "BUY":
+            candidates = [v for v in swing_highs if v < float(current.close)]
+            # Use the most recent confirmed swing high, not the nearest lower high.
+            level = swing_highs[-1] if swing_highs else np.nan
+        else:
+            candidates = [v for v in swing_lows if v > float(current.close)]
+            level = swing_lows[-1] if swing_lows else np.nan
+        if not np.isfinite(level):
+            return {"confirmed": False, "kind": None, "level": np.nan,
+                    "reason": "NO CONFIRMED SWING PIVOT"}
+
+        atr_value = max(float(current.atr), 1e-12)
+        candle_range = max(float(current.high - current.low), 1e-12)
+        body_ratio = abs(float(current.close - current.open)) / candle_range
+        close_location = (float(current.close - current.low) / candle_range)
+        buffer = max(0.08 * atr_value, abs(float(current.close)) * 0.00002)
+
+        if side == "BUY":
+            beyond = float(current.close) > level + buffer
+            fake_break = bool(float(current.high) > level + buffer and not beyond)
+            directional = float(current.close) > float(current.open)
+            close_quality = close_location >= 0.65
+        else:
+            beyond = float(current.close) < level - buffer
+            fake_break = bool(float(current.low) < level - buffer and not beyond)
+            directional = float(current.close) < float(current.open)
+            close_quality = close_location <= 0.35
+
+        range_quality = candle_range >= 0.45 * atr_value
+        body_quality = body_ratio >= 0.45
+        confirmed = bool(beyond and directional and close_quality
+                         and range_quality and body_quality)
+
+        # CHoCH is a structure break against the recent EMA trend; otherwise BOS.
+        prior_trend = "BUY" if float(current.ema20) > float(current.ema50) else "SELL"
+        kind = ("CHoCH" if side != prior_trend else "BOS") if confirmed else None
+        reasons = []
+        if not beyond: reasons.append("close did not clear swing + ATR buffer")
+        if not directional: reasons.append("candle direction mismatch")
+        if not close_quality: reasons.append("weak close location")
+        if not range_quality: reasons.append("insufficient range vs ATR")
+        if not body_quality: reasons.append("weak candle body")
+        return {
+            "confirmed": confirmed, "kind": kind, "level": float(level),
+            "fake_break": bool(fake_break),
+            "reason": "CONFIRMED " + str(kind) if confirmed else
+                      ("WICK-ONLY FAKE BREAK REJECTED" if fake_break else
+                       "WEAK BREAK FILTER: " + "; ".join(reasons)),
+            "body_ratio": float(body_ratio), "close_location": float(close_location),
+            "atr": float(atr_value),
+        }
+    except Exception as exc:
+        return {"confirmed": False, "kind": None, "level": np.nan,
+                "reason": f"STRUCTURE CHECK ERROR: {exc}"}
+
+
+def confirmed_early_reversal(signal, active_row, entry_candles, min_score):
+    """Replace an active signal only after a closed-candle, anti-fake BOS/CHoCH."""
+    try:
+        old_side = str(active_row.get("direction", "")).upper()
+        new_side = str(signal.get("side", "")).upper()
+        if old_side not in ("BUY", "SELL") or new_side not in ("BUY", "SELL"):
+            return False, ""
+        if new_side == old_side or int(signal.get("score", 0)) < int(min_score):
+            return False, ""
+        structure = detect_structure_break(entry_candles, new_side)
+        if not structure.get("confirmed"):
+            return False, ""
+        label = structure.get("kind") or "BOS"
+        return True, (
+            f"CONFIRMED OPPOSITE {new_side}: CLOSED-CANDLE {label}; "
+            f"SWING BREAK {float(structure['level']):.5f} WITH ATR/BODY/CLOSE FILTERS; "
+            f"PRIOR {old_side} SIGNAL REPLACED EARLY"
+        )
+    except Exception:
+        return False, ""
+    return False, ""
+
+
 def manage_active_signal(active_row, candles, now_utc):
     """Manage a published signal snapshot, not a broker position.
 
@@ -1619,6 +1750,25 @@ if supabase_ready():
         if active_row:
             now_utc = datetime.now(timezone.utc)
             managed_row, lifecycle_state = manage_active_signal(active_row, entry_data, now_utc)
+            # Do not sacrifice the beginning of a genuine opposite move just
+            # because the previous signal still has time remaining. Replace it
+            # only after a qualifying opposite score and a closed-candle turn.
+            if managed_row is not None and market_is_open_now:
+                reversal_ok, reversal_reason = confirmed_early_reversal(
+                    signal, managed_row, entry_data, min_score
+                )
+                if reversal_ok:
+                    supabase_update_signal(managed_row["signal_key"], {
+                        "status": "INVALIDATED",
+                        "closed_at": now_utc.isoformat(),
+                        "last_review_at": now_utc.isoformat(),
+                        "last_review_reason": reversal_reason,
+                    })
+                    managed_row = None
+                    lifecycle_state = {"state": "EARLY_REPLACED_BY_CONFIRMED_OPPOSITE_SIGNAL"}
+                    _decision_due = True
+                    st.session_state["_afg_last_decision_review"] = now_utc
+                    st.session_state.pop("signal_signature", None)
             if managed_row is None:
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
@@ -1996,7 +2146,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("Pure Rule-Based Trend Following: EMA alignment, higher-timeframe trend, ADX, RSI, MACD and ATR filters. Intraday accepts a confirmed trend impulse OR EMA20 pullback/reclaim with aligned 1H + 4H trend. No Smart Hybrid, BOS/CHoCH, liquidity-sweep, FVG/Order-Block or reversal strategy is used. Score measures setup strength, not win probability.")
+    st.caption("AFG GOLD early trend engine: weighted trend score plus closed-candle BOS/CHoCH structure checks. Wick-only breaks, weak bodies, poor close location and breaks without ATR clearance are filtered. Opposite confirmed BOS/CHoCH can replace an active signal before expiry. Score measures setup strength, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
