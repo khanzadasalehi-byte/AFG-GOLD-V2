@@ -47,7 +47,11 @@ def rsi(series, n=14):
     gain = delta.clip(lower=0).ewm(alpha=1/n, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1/n, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+    result = 100 - (100 / (1 + rs))
+    # A one-sided run is valid momentum, not missing data.
+    result = result.mask((loss == 0) & (gain > 0), 100.0)
+    result = result.mask((gain == 0) & (loss > 0), 0.0)
+    return result
 
 def atr(df, n=14):
     prev_close = df["close"].shift(1)
@@ -81,7 +85,10 @@ def add_indicators(df):
     macd_slow = ema(df["close"], 26)
     df["macd"] = macd_fast - macd_slow
     df["macd_signal"] = ema(df["macd"], 9)
-    return df.dropna().copy()
+    required = ["open", "high", "low", "close", "ema9", "ema20", "ema50", "ema200",
+                "rsi", "atr", "adx", "macd", "macd_signal"]
+    # Provider volume is optional; missing volume must not erase valid OHLC candles.
+    return df.dropna(subset=required).copy()
 
 
 def analyze_smart_structure(df, lookback=80):
@@ -244,16 +251,18 @@ def get_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
     df = pd.DataFrame(payload["values"])
     for col in ("open", "high", "low", "close"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
 
 
 @st.cache_data(ttl=45, show_spinner=False)
-def get_m1_candles(api_key, interval, outputsize=500):
-    """Fresh XAU/USD candles for the independent M1 profile (45s cache)."""
+def get_m1_candles(api_key, interval, outputsize=500, symbol="XAU/USD"):
+    """Fresh one-minute execution candles (45s cache), isolated by symbol."""
     url = "https://api.twelvedata.com/time_series"
-    params = {"symbol": "XAU/USD", "interval": interval, "outputsize": outputsize,
+    params = {"symbol": symbol, "interval": interval, "outputsize": outputsize,
               "apikey": api_key, "format": "JSON", "timezone": "UTC"}
     response = None
     for attempt in range(3):
@@ -278,6 +287,8 @@ def get_m1_candles(api_key, interval, outputsize=500):
     df = pd.DataFrame(payload["values"])
     for col in ("open", "high", "low", "close"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
     df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
     df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
     return df.sort_values("datetime").set_index("datetime")
@@ -441,7 +452,8 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
-                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD"):
+                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD",
+                 structure_override=None, use_live_confirm=False, require_bos_choch=False):
     """Profile-independent rule engine; preserves the original 7-rule Intraday logic."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
@@ -452,12 +464,16 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     # Use only completed candles for signal scoring and price levels.
     # The newest row from Twelve Data may still be forming.
     x, p = a.iloc[-2], a.iloc[-3]
-    one, four = b.iloc[-2], c.iloc[-2]
+    one = b.iloc[-2]
+    # The 4H bias may use the developing candle; all 15M structure and 1M
+    # execution triggers remain based on completed candles.
+    four = c.iloc[-1] if use_live_confirm else c.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
     closed_structure_candles = a.iloc[:-1].copy()
-    smart_structure = analyze_smart_structure(closed_structure_candles)
+    smart_structure = (structure_override if structure_override is not None
+                       else analyze_smart_structure(closed_structure_candles))
 
     # Intraday retains the original seven checks. Scalping and Swing use a
     # separate ten-factor model with profile-specific weights. Every score is
@@ -608,11 +624,11 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         structure_direction = "BUY" if (
             smart_structure.get("bos") == "BULLISH" or
             smart_structure.get("choch") == "BULLISH" or
-            smart_structure.get("sweep") == "BULLISH"
+            (not require_bos_choch and smart_structure.get("sweep") == "BULLISH")
         ) else "SELL" if (
             smart_structure.get("bos") == "BEARISH" or
             smart_structure.get("choch") == "BEARISH" or
-            smart_structure.get("sweep") == "BEARISH"
+            (not require_bos_choch and smart_structure.get("sweep") == "BEARISH")
         ) else None
         # A confirmed opposite break/sweep blocks chasing the old direction.
         if structure_direction and structure_direction != candidate_side and structure_score >= 40:
@@ -621,6 +637,11 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         checks["SMART structure bias aligned"] = smart_structure.get("bias") == candidate_direction
         checks["BOS / CHoCH confirmation"] = smart_structure.get("bos") == candidate_direction or smart_structure.get("choch") == candidate_direction
         checks["Liquidity sweep confirmation"] = smart_structure.get("sweep") == candidate_direction
+        if require_bos_choch:
+            checks["15M closed-candle BOS / CHoCH"] = (
+                smart_structure.get("bos") == candidate_direction or
+                smart_structure.get("choch") == candidate_direction
+            )
         checks["FVG / Order Block confluence"] = any(
             z and z.get("direction") == candidate_direction
             for z in (smart_structure.get("fvg"), smart_structure.get("order_block"))
@@ -632,7 +653,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         has_directional_event = (
             smart_structure.get("bos") == candidate_direction or
             smart_structure.get("choch") == candidate_direction or
-            smart_structure.get("sweep") == candidate_direction
+            (not require_bos_choch and smart_structure.get("sweep") == candidate_direction)
         )
         has_structural_context = (
             smart_structure.get("bias") == candidate_direction or
@@ -858,6 +879,376 @@ def build_m1_signal(entry_df, trend_df, confirm_df, min_adx=18, min_score=65):
         "reversal_confirmed_for": None, "setup_type": "TREND" if side != "WAIT" else "WAIT",
         "candle_time": a.index[-2], "signal_number": None,
     }
+
+
+def detect_supply_demand_4h(candles, lookback=120):
+    """Find evidence-based 4H supply/demand zones from base -> displacement -> structure break.
+
+    Only completed 4H candles are used. A zone is accepted only when a compact
+    1-3 candle base is followed by an ATR-sized displacement that closes beyond
+    nearby structure. Zones are invalidated by a later candle CLOSE through the
+    distal boundary; wick touches are counted separately as retests.
+    """
+    empty_zone = {"valid": False, "low": np.nan, "high": np.nan, "mid": np.nan,
+                  "strength": 0, "touches": 0, "fresh": False,
+                  "age_bars": None, "source": "4H BASE + DISPLACEMENT + BOS"}
+    result = {"demand": dict(empty_zone), "supply": dict(empty_zone),
+              "method": "4H BASE → DISPLACEMENT → STRUCTURE BREAK"}
+    if candles is None or len(candles) < 35:
+        return result
+    # Exclude the still-forming 4H candle to avoid moving zone boundaries.
+    d = candles.iloc[:-1].tail(lookback).copy()
+    if len(d) < 30:
+        return result
+    for col in ("open", "high", "low", "close"):
+        d[col] = pd.to_numeric(d[col], errors="coerce")
+    d = d.dropna(subset=["open", "high", "low", "close"])
+    if len(d) < 30:
+        return result
+    d["atr_zone"] = atr(d, 14)
+    rows = list(d.itertuples())
+    candidates = {"demand": [], "supply": []}
+    n = len(rows)
+    # Search recent impulses; the base is the 1-3 compact candles immediately before it.
+    for impulse_i in range(max(20, n - 75), n):
+        imp = rows[impulse_i]
+        av = float(getattr(imp, "atr_zone", np.nan))
+        if not np.isfinite(av) or av <= 0:
+            continue
+        imp_range = max(float(imp.high) - float(imp.low), 1e-9)
+        body = abs(float(imp.close) - float(imp.open))
+        body_ratio = body / imp_range
+        close_loc = (float(imp.close) - float(imp.low)) / imp_range
+        prior = rows[max(0, impulse_i - 20):impulse_i - 2]
+        if len(prior) < 10:
+            continue
+        prior_high = max(float(x.high) for x in prior)
+        prior_low = min(float(x.low) for x in prior)
+        bullish_break = (float(imp.close) > prior_high + 0.05 * av
+                         and float(imp.close) > float(imp.open)
+                         and body / av >= 0.85 and body_ratio >= 0.58 and close_loc >= 0.70)
+        bearish_break = (float(imp.close) < prior_low - 0.05 * av
+                         and float(imp.close) < float(imp.open)
+                         and body / av >= 0.85 and body_ratio >= 0.58 and close_loc <= 0.30)
+        if not (bullish_break or bearish_break):
+            continue
+        for base_len in (1, 2, 3):
+            start = impulse_i - base_len
+            if start < 2:
+                continue
+            base = rows[start:impulse_i]
+            base_ranges = [(float(x.high) - float(x.low)) / av for x in base]
+            if not base_ranges or max(base_ranges) > 1.15:
+                continue
+            base_hi = max(float(x.high) for x in base)
+            base_lo = min(float(x.low) for x in base)
+            base_mid_body_hi = max(max(float(x.open), float(x.close)) for x in base)
+            base_mid_body_lo = min(min(float(x.open), float(x.close)) for x in base)
+            if bullish_break:
+                side = "demand"
+                zone_low, zone_high = base_lo, base_mid_body_hi
+            else:
+                side = "supply"
+                zone_low, zone_high = base_mid_body_lo, base_hi
+            if not np.isfinite(zone_low + zone_high) or zone_high <= zone_low:
+                continue
+            later = rows[impulse_i + 1:]
+            invalidated = any((float(x.close) < zone_low if side == "demand" else float(x.close) > zone_high)
+                              for x in later)
+            if invalidated:
+                continue
+            touches = 0
+            for x in later:
+                if float(x.low) <= zone_high and float(x.high) >= zone_low:
+                    touches += 1
+            age = n - 1 - impulse_i
+            # Stronger displacement and fresher/untested zones rank higher.
+            strength = int(max(0, min(100, 55 + min(25, (body / av - 0.85) * 22)
+                                   + (10 if body_ratio >= 0.70 else 0)
+                                   - min(30, touches * 12) - min(20, age * 0.35))))
+            candidates[side].append({"valid": True, "low": float(zone_low),
+                "high": float(zone_high), "mid": float((zone_low + zone_high) / 2),
+                "strength": strength, "touches": int(touches), "fresh": touches == 0,
+                "age_bars": int(age), "source": "4H BASE + DISPLACEMENT + BOS"})
+            break
+    for side in ("demand", "supply"):
+        if candidates[side]:
+            result[side] = max(candidates[side], key=lambda z: (z["strength"], -z["age_bars"]))
+    return result
+
+
+def analyze_live_4h_bias(candles):
+    """Score the developing 4H candle's direction, body, path, speed and provider volume."""
+    neutral = {"bias": "NEUTRAL", "score": 0, "bull_score": 0, "bear_score": 0,
+               "is_range": False, "body_atr": 0.0, "body_ratio": 0.0,
+               "speed_ratio": 0.0, "volume_ratio": None, "volume_label": "NOT AVAILABLE",
+               "reason": "INSUFFICIENT 4H DATA"}
+    if candles is None or len(candles) < 35:
+        return neutral
+    d = add_indicators(candles)
+    if len(d) < 30:
+        return neutral
+    live, prev = d.iloc[-1], d.iloc[-2]
+    atr_value = float(live.atr)
+    if not np.isfinite(atr_value) or atr_value <= 0:
+        return neutral
+    op, hi, lo, cl = map(float, (live.open, live.high, live.low, live.close))
+    candle_range = max(hi - lo, 1e-9)
+    body = cl - op
+    body_ratio = abs(body) / candle_range
+    close_location = (cl - lo) / candle_range
+    body_atr = abs(body) / atr_value
+
+    # Estimate how much of the 4H candle's time window has elapsed. This is
+    # used only to interpret movement speed, never to invent future volume.
+    try:
+        candle_open_time = pd.Timestamp(d.index[-1]).to_pydatetime()
+        if candle_open_time.tzinfo is None:
+            candle_open_time = candle_open_time.replace(tzinfo=timezone.utc)
+        elapsed = (datetime.now(timezone.utc) - candle_open_time).total_seconds()
+        elapsed_fraction = min(1.0, max(0.08, elapsed / (4 * 60 * 60)))
+    except Exception:
+        elapsed_fraction = 1.0
+    speed_ratio = body_atr / elapsed_fraction
+
+    completed = d.iloc[:-1].tail(4)
+    up_path = int((completed["close"].diff().dropna() > 0).sum())
+    down_path = int((completed["close"].diff().dropna() < 0).sum())
+    ema_gap = abs(float(live.ema20) - float(live.ema50)) / atr_value
+
+    volume_ratio = None
+    volume_label = "NOT AVAILABLE"
+    if "volume" in d.columns:
+        vol = pd.to_numeric(d["volume"], errors="coerce")
+        baseline = float(vol.iloc[:-1].tail(20).mean()) if len(vol.iloc[:-1].dropna()) >= 8 else np.nan
+        current_volume = float(vol.iloc[-1]) if pd.notna(vol.iloc[-1]) else np.nan
+        if np.isfinite(baseline) and baseline > 0 and np.isfinite(current_volume):
+            # Current volume is compared with completed-candle average. The
+            # ratio is descriptive because partial-candle volume is incomplete.
+            volume_ratio = current_volume / max(baseline * elapsed_fraction, 1e-9)
+            volume_label = "PROVIDER VOLUME PACE (TICK VOLUME IF SUPPLIED)"
+
+    bull = 0
+    bear = 0
+    bull += 20 if live.ema20 > live.ema50 and cl > live.ema20 else 0
+    bear += 20 if live.ema20 < live.ema50 and cl < live.ema20 else 0
+    bull += 15 if body > 0 else 0
+    bear += 15 if body < 0 else 0
+    bull += 15 if close_location >= 0.68 else 0
+    bear += 15 if close_location <= 0.32 else 0
+    bull += 15 if body_atr >= 0.35 and body > 0 else 0
+    bear += 15 if body_atr >= 0.35 and body < 0 else 0
+    bull += 10 if cl > float(prev.close) else 0
+    bear += 10 if cl < float(prev.close) else 0
+    bull += 10 if up_path >= 2 else 0
+    bear += 10 if down_path >= 2 else 0
+    bull += 10 if speed_ratio >= 0.55 and body > 0 else 0
+    bear += 10 if speed_ratio >= 0.55 and body < 0 else 0
+    if volume_ratio is not None:
+        if volume_ratio >= 1.0 and body > 0:
+            bull += 5
+        elif volume_ratio >= 1.0 and body < 0:
+            bear += 5
+
+    # Range is flagged only when both directional strength and EMA separation
+    # are weak; a low ADX reading alone does not veto an early trend.
+    adx_value = float(live.adx) if np.isfinite(live.adx) else 0.0
+    recent_range = float(d.iloc[-7:]["high"].max() - d.iloc[-7:]["low"].min())
+    compressed = recent_range / atr_value < 3.2
+    is_range = bool(adx_value < 15 and ema_gap < 0.14 and compressed)
+    difference = bull - bear
+    bias = "BULLISH" if bull >= 55 and difference >= 12 else "BEARISH" if bear >= 55 and difference <= -12 else "NEUTRAL"
+    if is_range:
+        bias = "NEUTRAL"
+    reason = "RANGING / LOW DIRECTIONAL ENERGY" if is_range else (
+        "4H DEVELOPING CANDLE BULLISH" if bias == "BULLISH" else
+        "4H DEVELOPING CANDLE BEARISH" if bias == "BEARISH" else
+        "4H MOVEMENT NOT STRONG ENOUGH"
+    )
+    return {"bias": bias, "score": max(bull, bear), "bull_score": bull, "bear_score": bear,
+            "is_range": is_range, "body_atr": round(body_atr, 3),
+            "body_ratio": round(body_ratio, 3), "speed_ratio": round(speed_ratio, 3),
+            "volume_ratio": round(volume_ratio, 3) if volume_ratio is not None else None,
+            "volume_label": volume_label, "path_up_count": int(up_path),
+            "path_down_count": int(down_path), "elapsed_fraction": round(float(elapsed_fraction), 3),
+            "adx": round(adx_value, 2), "ema_gap_atr": round(ema_gap, 3), "reason": reason}
+
+
+def validate_15m_bos_choch(closed_15m):
+    """Keep only a completed 15M BOS/CHoCH with displacement and a strong close."""
+    structure = analyze_smart_structure(closed_15m, lookback=100)
+    structure = dict(structure)
+    event = structure.get("choch") or structure.get("bos")
+    if not event or closed_15m is None or len(closed_15m) < 20:
+        structure["bos"] = structure["choch"] = None
+        structure["validation"] = "NO CONFIRMED 15M BREAK"
+        return structure
+    d = add_indicators(closed_15m)
+    if len(d) < 20:
+        structure["bos"] = structure["choch"] = None
+        structure["validation"] = "INSUFFICIENT 15M INDICATORS"
+        return structure
+    last = d.iloc[-1]
+    candle_range = max(float(last.high - last.low), 1e-9)
+    body_ratio = abs(float(last.close - last.open)) / candle_range
+    close_location = (float(last.close - last.low) / candle_range)
+    atr_value = float(last.atr)
+    if event == "BULLISH":
+        level = float(structure.get("last_swing_high", np.nan))
+        clearance = (float(last.close) - level) / atr_value if np.isfinite(level) and atr_value > 0 else -1
+        wick_ratio = (float(last.high) - max(float(last.open), float(last.close))) / candle_range
+        valid = clearance >= 0.06 and body_ratio >= 0.42 and close_location >= 0.64 and wick_ratio <= 0.38
+    else:
+        level = float(structure.get("last_swing_low", np.nan))
+        clearance = (level - float(last.close)) / atr_value if np.isfinite(level) and atr_value > 0 else -1
+        wick_ratio = (min(float(last.open), float(last.close)) - float(last.low)) / candle_range
+        valid = clearance >= 0.06 and body_ratio >= 0.42 and close_location <= 0.36 and wick_ratio <= 0.38
+    # Low ADX is acceptable only when the break candle itself has strong displacement.
+    adx_ok = float(last.adx) >= 12.0 or abs(float(last.close - last.open)) / max(atr_value, 1e-9) >= 0.65
+    if not (valid and adx_ok):
+        structure["bos"] = structure["choch"] = None
+        structure["validation"] = "REJECTED — WEAK / POSSIBLE FALSE BREAK"
+    else:
+        structure["validation"] = "CONFIRMED CLOSED-CANDLE BOS/CHoCH"
+        structure["break_clearance_atr"] = round(float(clearance), 3)
+        structure["break_body_ratio"] = round(float(body_ratio), 3)
+    return structure
+
+
+def evaluate_m1_entry_trigger(candles, side):
+    """One-minute execution trigger: pullback/reclaim or micro-break with momentum."""
+    result = {"side": "WAIT", "valid": False, "reason": "NO 1M ENTRY TRIGGER"}
+    if side not in ("BUY", "SELL") or candles is None or len(candles) < 40:
+        return result
+    d = add_indicators(candles)
+    if len(d) < 30:
+        return result
+    x, prev = d.iloc[-2], d.iloc[-3]
+    recent = d.iloc[-6:-2]
+    rng = max(float(x.high - x.low), 1e-9)
+    body_ratio = abs(float(x.close - x.open)) / rng
+    close_location = (float(x.close - x.low) / rng)
+    atr_value = float(x.atr)
+    if side == "BUY":
+        reclaim = bool(x.low <= x.ema9 + 0.12*atr_value and x.close > x.ema9)
+        micro_break = bool(x.close > float(recent.high.max()))
+        momentum = bool(x.close > x.open and x.rsi >= 50 and x.macd > x.macd_signal)
+        close_strong = close_location >= 0.62
+        trigger = (reclaim or micro_break) and momentum and body_ratio >= 0.32 and close_strong
+    else:
+        reject = bool(x.high >= x.ema9 - 0.12*atr_value and x.close < x.ema9)
+        micro_break = bool(x.close < float(recent.low.min()))
+        momentum = bool(x.close < x.open and x.rsi <= 50 and x.macd < x.macd_signal)
+        close_strong = close_location <= 0.38
+        trigger = (reject or micro_break) and momentum and body_ratio >= 0.32 and close_strong
+    return {"side": side if trigger else "WAIT", "valid": bool(trigger),
+            "reason": "CLOSED 1M PULLBACK / MICRO-BREAK CONFIRMED" if trigger else "WAIT — 1M ENTRY NOT CONFIRMED",
+            "body_ratio": round(float(body_ratio), 3), "close_location": round(float(close_location), 3)}
+
+
+def build_hybrid_4h_15m_1m_signal(m1_df, m15_df, h4_df, min_adx, min_score,
+                                 use_session, profile="Intraday", asset="XAU/USD"):
+    """Unified AFG flow: developing 4H bias -> closed 15M BOS/CHoCH -> closed 1M entry."""
+    if min(len(m1_df), len(m15_df), len(h4_df)) < 40:
+        raise ValueError("Hybrid strategy needs sufficient 1M, 15M and 4H candles.")
+    # Exclude the still-forming 15M candle from structural break detection.
+    m15_closed = m15_df.iloc[:-1].copy()
+    structure_15m = validate_15m_bos_choch(m15_closed)
+    h4_state = analyze_live_4h_bias(h4_df)
+    h4_zones = detect_supply_demand_4h(h4_df)
+    base_profile = "Scalping" if profile == "M1 Smart Scalping" else profile
+    signal = build_signal(
+        m1_df, m15_df, h4_df, min_adx, min_score, use_session,
+        "1M", "15M", "4H", base_profile, asset,
+        structure_override=structure_15m, use_live_confirm=True, require_bos_choch=True
+    )
+    candidate = signal.get("side", "WAIT")
+    trigger = evaluate_m1_entry_trigger(m1_df, candidate)
+    direction = "BULLISH" if candidate == "BUY" else "BEARISH" if candidate == "SELL" else None
+    m15_event = structure_15m.get("choch") or structure_15m.get("bos")
+    aligned = bool(candidate in ("BUY", "SELL") and direction == h4_state.get("bias")
+                   and direction == m15_event and trigger.get("valid"))
+    signal["h4_analysis"] = h4_state
+    signal["h4_supply_demand"] = h4_zones
+    signal["m15_structure"] = structure_15m
+    signal["m1_trigger"] = trigger
+    signal["trend_1h"] = h4_state.get("bias", "NEUTRAL")
+    signal["trend_4h"] = h4_state.get("bias", "NEUTRAL")
+    signal["trend_15m"] = structure_15m.get("bias", "NEUTRAL")
+    signal["entry_label"] = "1M"
+    signal["trend_label"] = "15M"
+    signal["confirm_label"] = "4H"
+    signal["profile"] = profile
+    signal["asset"] = asset
+    signal["checks"] = dict(signal.get("checks") or {})
+    signal["checks"].update({
+        "4H developing-candle direction / strength": bool(direction and direction == h4_state.get("bias") and not h4_state.get("is_range")),
+        "15M validated BOS / CHoCH (closed candle)": bool(direction and direction == m15_event and structure_15m.get("validation", "").startswith("CONFIRMED")),
+        "1M closed-candle entry trigger": bool(trigger.get("valid")),
+        "4H range filter passed": not bool(h4_state.get("is_range")),
+        "4H supply/demand zone analysis available": bool(h4_zones.get("demand", {}).get("valid") or h4_zones.get("supply", {}).get("valid")),
+    })
+    if not aligned:
+        signal["side"] = "WAIT"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["sl"] = np.nan
+        signal["tps"] = [np.nan, np.nan, np.nan]
+        signal["rr"] = "—"
+        signal["invalidation"] = np.nan
+        signal["setup_type"] = "WAIT"
+        if h4_state.get("is_range"):
+            signal["reason"] = "WAIT — 4H MARKET IS RANGING"
+        elif h4_state.get("bias") not in ("BULLISH", "BEARISH"):
+            signal["reason"] = "WAIT — 4H DEVELOPING CANDLE HAS NO CLEAR DIRECTION"
+        elif not m15_event or structure_15m.get("validation", "").startswith("REJECTED"):
+            signal["reason"] = "WAIT — 15M BOS/CHoCH IS MISSING OR FILTERED AS FALSE BREAK"
+        elif direction != m15_event:
+            signal["reason"] = "WAIT — 15M STRUCTURE CONFLICTS WITH 4H DIRECTION"
+        else:
+            signal["reason"] = "WAIT — 1M ENTRY TRIGGER NOT CONFIRMED"
+    else:
+        # Blend technical/structure and 4H movement scores, then apply 4H
+        # supply/demand confluence. Zones are evidence-based, not mandatory
+        # price-touch triggers, so a valid trend continuation is not discarded.
+        signal["score"] = int(round(0.75 * float(signal.get("score", 0)) + 0.25 * float(h4_state.get("score", 0))))
+        try:
+            h4_price = float(h4_df.iloc[-1]["close"])
+            _h4_with_indicators = add_indicators(h4_df)
+            h4_atr = float(_h4_with_indicators.iloc[-1]["atr"]) if len(_h4_with_indicators) else np.nan
+        except Exception:
+            h4_price, h4_atr = np.nan, np.nan
+        aligned_zone = h4_zones.get("demand" if candidate == "BUY" else "supply", {})
+        opposing_zone = h4_zones.get("supply" if candidate == "BUY" else "demand", {})
+        zone_note = "NO NEARBY 4H ZONE CONFLUENCE"
+        if aligned_zone.get("valid"):
+            zlo, zhi = float(aligned_zone["low"]), float(aligned_zone["high"])
+            near_aligned = zlo - (0.35 * h4_atr if np.isfinite(h4_atr) else 0) <= h4_price <= zhi + (0.35 * h4_atr if np.isfinite(h4_atr) else 0)
+            if near_aligned:
+                signal["score"] = min(100, signal["score"] + (8 if aligned_zone.get("fresh") else 4))
+                zone_note = "ALIGNED 4H SUPPLY/DEMAND CONFLUENCE"
+        if opposing_zone.get("valid") and np.isfinite(h4_price):
+            olo, ohi = float(opposing_zone["low"]), float(opposing_zone["high"])
+            buffer = 0.25 * h4_atr if np.isfinite(h4_atr) else 0
+            if olo - buffer <= h4_price <= ohi + buffer:
+                signal["score"] = max(0, signal["score"] - 10)
+                zone_note = "CAUTION — PRICE NEAR OPPOSING 4H ZONE"
+        signal["supply_demand_confluence"] = zone_note
+        if signal["score"] < int(min_score):
+            signal["side"] = "WAIT"
+            signal["score"] = 0
+            signal["grade"] = "—"
+            signal["risk_label"] = "NO TRADE"
+            signal["sl"] = np.nan
+            signal["tps"] = [np.nan, np.nan, np.nan]
+            signal["rr"] = "—"
+            signal["invalidation"] = np.nan
+            signal["reason"] = "WAIT — HYBRID CONFIRMATION SCORE BELOW MINIMUM"
+        else:
+            signal["reason"] = "4H DIRECTION + 15M BOS/CHoCH + 1M ENTRY CONFIRMED"
+            signal["grade"] = "A" if signal["score"] >= 90 else "B" if signal["score"] >= 80 else "C"
+    return signal
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
@@ -1294,7 +1685,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"M1 Smart Scalping": 5, "Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
+    return {"M1 Smart Scalping": 5, "Scalping": 30, "Intraday": 30, "Swing": 240}.get(str(profile), 30)
 
 
 def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
@@ -1715,13 +2106,13 @@ min_adx = st.sidebar.slider(
     key=f"afg_min_adx_{profile.lower()}"
 )
 use_session = st.sidebar.checkbox(
-    "Session filter disabled for M1 (all sessions allowed)" if profile == "M1 Smart Scalping" else "London / New York session filter",
-    value=False if profile == "M1 Smart Scalping" else True,
-    disabled=(profile == "M1 Smart Scalping"),
+    "All sessions enabled (Asia, London, New York & Overlap)",
+    value=False,
+    disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("Profile timing: M1 5m · Scalping 30m · Intraday 45m · Swing 240m")
+st.sidebar.caption("Profile timing: M1 5m · Scalping 30m · Intraday 30m · Swing 240m")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
@@ -1731,8 +2122,8 @@ news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time
 news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
 news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
 st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
-st.sidebar.caption("SMART HYBRID: multi-timeframe trend + BOS/CHoCH + liquidity sweeps + FVG/Order Blocks.")
-st.sidebar.caption(f"M1 profile is XAU/USD only: 1M entry + 5M/15M trend agreement; minimum score {min_score}/100; 5-minute setup validity.")
+st.sidebar.caption("AFG HYBRID: live developing 4H movement → confirmed closed 15M BOS/CHoCH → precise closed 1M entry.")
+st.sidebar.caption(f"All XAU/USD profiles use the same 4H / 15M / 1M sequence; minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1805,22 +2196,11 @@ if not api_key:
 
 try:
     with st.spinner("Loading XAU/USD candles and calculating trend conditions..."):
-        profile_timeframes = {
-            "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
-            "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
-            "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
-        }
-        if profile == "M1 Smart Scalping":
-            entry_tf, trend_tf, confirm_tf = "1min", "5min", "15min"
-            entry_label, trend_label, confirm_label = "1M", "5M", "15M"
-            entry_data = get_m1_candles(api_key, "1min", 500)
-            trend_data = get_m1_candles(api_key, "5min", 300)
-            confirm_data = get_m1_candles(api_key, "15min", 300)
-        else:
-            entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label = profile_timeframes[profile]
-            entry_data = get_candles(api_key, entry_tf, 500)
-            trend_data = get_candles(api_key, trend_tf, 300)
-            confirm_data = get_candles(api_key, confirm_tf, 300)
+        entry_tf, trend_tf, confirm_tf = "1min", "15min", "4h"
+        entry_label, trend_label, confirm_label = "1M", "15M", "4H"
+        entry_data = get_m1_candles(api_key, "1min", 500, symbol="XAU/USD")
+        trend_data = get_candles(api_key, "15min", 300, symbol="XAU/USD")
+        confirm_data = get_candles(api_key, "4h", 300, symbol="XAU/USD")
         # Keep the most recent successful real candles in this browser session.
         # If Twelve Data throttles a later rerun, the app can still render the
         # last verified market analysis and recover its immutable Supabase signal.
@@ -1831,21 +2211,20 @@ try:
             "confirm": confirm_data,
             "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
         }
-        signal = (build_m1_signal(entry_data, trend_data, confirm_data, min_adx, min_score)
-                  if profile == "M1 Smart Scalping" else
-                  build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
-                               use_session, entry_label, trend_label, confirm_label, profile))
+        signal = build_hybrid_4h_15m_1m_signal(
+            entry_data, trend_data, confirm_data, min_adx, min_score,
+            use_session, profile=profile, asset="XAU/USD"
+        )
         live_quote, live_quote_time = None, None
-        if (profile != "M1 Smart Scalping"
-                and (signal["side"] in ("BUY", "SELL")
-                     or st.session_state.get("active_signal_key"))):
+        if (signal["side"] in ("BUY", "SELL")
+                or st.session_state.get("active_signal_key")):
             try:
                 live_quote, live_quote_time = get_live_quote(api_key, "XAU/USD")
             except Exception as quote_exc:
                 st.warning(f"Live quote unavailable for immediate SL monitoring: {html.escape(str(quote_exc))}")
         if signal["side"] in ("BUY", "SELL") and live_quote is not None:
             signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
-        m15 = entry_data  # Retains the original chart slot, now showing the selected entry timeframe.
+        m15 = trend_data  # Display the actual 15M structure timeframe.
 except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
     if last_good and last_good.get("profile") == profile:
@@ -1853,11 +2232,11 @@ except Exception as exc:
         trend_data = last_good["trend"]
         confirm_data = last_good["confirm"]
         _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
-        m15 = entry_data
-        signal = (build_m1_signal(entry_data, trend_data, confirm_data, min_adx, min_score)
-                  if profile == "M1 Smart Scalping" else
-                  build_signal(entry_data, trend_data, confirm_data, min_adx, min_score,
-                               use_session, entry_label, trend_label, confirm_label, profile))
+        m15 = trend_data
+        signal = build_hybrid_4h_15m_1m_signal(
+            entry_data, trend_data, confirm_data, min_adx, min_score,
+            use_session, profile=profile, asset="XAU/USD"
+        )
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
         st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
         st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
@@ -2268,8 +2647,23 @@ m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
-t1.metric(f"{signal['trend_label']} TREND", signal["trend_1h"])
-t2.metric(f"{signal['confirm_label']} TREND", signal["trend_4h"])
+t1.metric("15M STRUCTURE", signal.get("trend_15m", signal["trend_1h"]))
+t2.metric("LIVE 4H BIAS", signal.get("trend_4h", "NEUTRAL"))
+
+with st.expander("Show 4H / 15M / 1M confirmation details"):
+    _h4 = signal.get("h4_analysis", {})
+    _s15 = signal.get("m15_structure", {})
+    _m1 = signal.get("m1_trigger", {})
+    st.write(f"**4H live movement:** {_h4.get('reason', '—')} · bias: {_h4.get('bias', '—')} · strength: {_h4.get('score', '—')}/100")
+    st.write(f"Body / ATR: {_h4.get('body_atr', '—')} · Body ratio: {_h4.get('body_ratio', '—')} · Speed: {_h4.get('speed_ratio', '—')} · Path up/down: {_h4.get('path_up_count', '—')}/{_h4.get('path_down_count', '—')}")
+    st.write(f"Volume pace: {_h4.get('volume_ratio', 'NOT AVAILABLE')} · Source: {_h4.get('volume_label', 'NOT AVAILABLE')}")
+    st.write(f"**15M structure:** {_s15.get('validation', '—')} · bias: {_s15.get('bias', '—')} · BOS: {_s15.get('bos', '—')} · CHoCH: {_s15.get('choch', '—')}")
+    st.write(f"**1M execution:** {_m1.get('reason', '—')}")
+    _zones = signal.get("h4_supply_demand", {})
+    _demand, _supply = _zones.get("demand", {}), _zones.get("supply", {})
+    st.write("**4H Demand:** " + (f"{fmt(_demand.get('low'))} – {fmt(_demand.get('high'))} · strength {_demand.get('strength')}/100 · touches {_demand.get('touches')} · {'FRESH' if _demand.get('fresh') else 'RETESTED'}" if _demand.get("valid") else "No confirmed active demand zone"))
+    st.write("**4H Supply:** " + (f"{fmt(_supply.get('low'))} – {fmt(_supply.get('high'))} · strength {_supply.get('strength')}/100 · touches {_supply.get('touches')} · {'FRESH' if _supply.get('fresh') else 'RETESTED'}" if _supply.get("valid") else "No confirmed active supply zone"))
+    st.write("**Zone confluence:** " + str(signal.get("supply_demand_confluence", "ANALYSIS ONLY")))
 
 with st.expander("Show rule-by-rule signal checklist"):
     if signal["checks"]:
@@ -2277,7 +2671,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("The selected direction is scored from the trend filters. A signal is allowed when the score meets or exceeds the selected minimum; higher-timeframe alignment and the optional session filter remain important context.")
+    st.caption("AFG hybrid sequence: developing 4H movement → validated closed 15M BOS/CHoCH → closed 1M execution trigger. Scores measure setup confluence, not win probability.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -2311,23 +2705,18 @@ if profile != "M1 Smart Scalping":
     st.markdown("## ₿ BTC/USD — INDEPENDENT MARKET")
     st.caption("Separate BTC/USD candles, signal key, Supabase snapshot and lifecycle. Bitcoin trades 24/7; Gold market closure does not block BTC.")
 
-    _btc_profile_timeframes = {
-        "Scalping": ("5min", "15min", "1h", "5M", "15M", "1H"),
-        "Intraday": ("15min", "1h", "4h", "15M", "1H", "4H"),
-        "Swing": ("1h", "4h", "1day", "1H", "4H", "1D"),
-    }
-    _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf, _btc_entry_label, _btc_trend_label, _btc_confirm_label = _btc_profile_timeframes[profile]
+    _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf = "1min", "15min", "4h"
+    _btc_entry_label, _btc_trend_label, _btc_confirm_label = "1M", "15M", "4H"
 
     try:
         with st.spinner("Loading independent BTC/USD candles..."):
-            _btc_entry_data = get_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
+            _btc_entry_data = get_m1_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
             _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
             _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
-            btc_signal = build_signal(
+            btc_signal = build_hybrid_4h_15m_1m_signal(
                 _btc_entry_data, _btc_trend_data, _btc_confirm_data,
                 min_adx, min_score, use_session,
-                _btc_entry_label, _btc_trend_label, _btc_confirm_label,
-                profile, asset="BTC/USD"
+                profile=profile, asset="BTC/USD"
             )
     except Exception as btc_data_exc:
         st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
@@ -2477,11 +2866,18 @@ if profile != "M1 Smart Scalping":
             _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
             st.metric("BTC ATR", fmt(btc_signal["atr"]))
             st.write("**Trend checks**")
-            st.write(f"{_btc_trend_label}: {btc_signal['trend_1h']} · {_btc_confirm_label}: {btc_signal['trend_4h']}")
+            st.write(f"15M STRUCTURE: {btc_signal.get('trend_15m', 'NEUTRAL')} · LIVE 4H BIAS: {btc_signal.get('trend_4h', 'NEUTRAL')}")
             st.write(btc_signal["reason"])
         with st.expander("Recent BTC/USD candles"):
-            st.line_chart(_btc_entry_data.tail(120)["close"], height=220)
+            st.line_chart(_btc_trend_data.tail(120)["close"], height=220)
         render_directional_zones(btc_signal, "BTC/USD")
+        with st.expander("BTC 4H / 15M / 1M confirmation details"):
+            _bh4 = btc_signal.get("h4_analysis", {})
+            _bs15 = btc_signal.get("m15_structure", {})
+            _bm1 = btc_signal.get("m1_trigger", {})
+            st.write(f"4H: {_bh4.get('reason', '—')} · strength: {_bh4.get('score', '—')}/100 · volume ratio: {_bh4.get('volume_ratio', 'NOT AVAILABLE')}")
+            st.write(f"15M: {_bs15.get('validation', '—')} · BOS: {_bs15.get('bos', '—')} · CHoCH: {_bs15.get('choch', '—')}")
+            st.write(f"1M: {_bm1.get('reason', '—')}")
         with st.expander("BTC rule-by-rule checklist"):
             if btc_signal["checks"]:
                 for _btc_rule, _btc_passed in btc_signal["checks"].items():
