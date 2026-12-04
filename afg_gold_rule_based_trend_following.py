@@ -489,21 +489,25 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
             impulse = bool(impulse_break and impulse_close and impulse_strength and bearish_htf
                            and x.macd < x.macd_signal and x.rsi <= 48)
             htf_aligned = bearish_htf
-        setup_mode = "EARLY TREND IMPULSE" if impulse else "TREND CONTINUATION" if continuation else "WAIT"
+        # Early-entry evidence is advisory, not a mandatory gate. A valid
+        # higher-timeframe trend plus the weighted rule score can qualify even
+        # before a strict 15M breakout / impulse / candle-close pattern appears.
+        setup_mode = "EARLY TREND IMPULSE" if impulse else "TREND CONTINUATION" if continuation else "EARLY TREND ENTRY"
         entry_checks = {
             f"{trend_label} + {confirm_label} trend aligned": bool(htf_aligned),
-            f"{entry_label} closed-candle breakout": bool(impulse_break),
-            "Impulse candle strength": bool(impulse_strength),
-            "Close near directional candle extreme": bool(impulse_close),
-            "EMA20 pullback and reclaim": bool(continuation),
-            "Valid trend entry (impulse OR continuation)": bool(impulse or continuation),
+            f"{entry_label} closed-candle breakout (advisory)": bool(impulse_break),
+            "Impulse candle strength (advisory)": bool(impulse_strength),
+            "Close near directional candle extreme (advisory)": bool(impulse_close),
+            "EMA20 pullback and reclaim (advisory)": bool(continuation),
+            "Higher-timeframe trend entry eligible": bool(htf_aligned),
         }
         checks.update(entry_checks)
-        if not (impulse or continuation):
-            side = "WAIT"
+        # No mandatory entry-pattern or higher-timeframe veto: breakout,
+        # impulse, candle-close location, EMA20 reclaim, and HTF alignment
+        # contribute evidence/score only. The weighted score is the entry gate.
 
-    if use_session and not in_session:
-        side = "WAIT"
+    # Session labels remain informational; all sessions, including Asia, are eligible.
+    # No session-based veto is applied to otherwise valid setups.
     if not market_open:
         side = "WAIT"
     if score < min_score:
@@ -1111,7 +1115,7 @@ def terminal_trade_event(active_row, candles):
 
 def profile_validity_minutes(profile):
     """Signal lifetime and review interval for the selected trading profile."""
-    return {"Scalping": 30, "Intraday": 45, "Swing": 240}.get(str(profile), 45)
+    return {"Scalping": 30, "Intraday": 30, "Swing": 240}.get(str(profile), 30)
 
 
 def manage_active_signal(active_row, candles, now_utc):
@@ -1448,7 +1452,7 @@ min_adx = st.sidebar.slider(
 use_session = st.sidebar.checkbox("London / New York session filter", value=True)
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption(f"Signal validity: {valid_minutes} minutes · Market is reviewed after expiry")
-st.sidebar.caption("Intraday focus: 15M entry · 1H trend · 4H confirmation | Validity 45m. Other profiles remain available.")
+st.sidebar.caption("Intraday focus: 15M entry · 1H trend · 4H confirmation | Validity 30m. Other profiles remain available.")
 st.sidebar.caption("Each signal stores its own live rule-weighted score (0–100); this is setup strength, not win probability.")
 st.sidebar.markdown("### NEWS EVENT SETTINGS")
 news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
