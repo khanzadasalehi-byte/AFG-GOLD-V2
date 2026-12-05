@@ -1,4 +1,4 @@
-name: AFG Gold Scanner
+name: AFG Gold Telegram Notifier
 
 on:
   schedule:
@@ -6,14 +6,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: afg-gold-scanner
+  group: afg-gold-telegram-notifier
   cancel-in-progress: false
 
 jobs:
-  scan:
+  notify:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -26,20 +26,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install requirements
-        run: pip install -r requirements.txt
+      - name: Install notifier dependency
+        run: pip install requests
 
-      - name: Run scanner
+      - name: Send Telegram notifications for website signals
         env:
-          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scanner.py
-
-      - name: Save scanner state
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add .afg_gold_scanner_state.json
-          git diff --cached --quiet || git commit -m "Update scanner state"
-          git push
