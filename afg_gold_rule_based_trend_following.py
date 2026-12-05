@@ -2,7 +2,7 @@ import streamlit as st
 import pandas as pd
 import numpy as np
 import requests
-from datetime import datetime, timedelta, timezone, time as datetime_time
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import html
 import json
@@ -16,7 +16,7 @@ import time
 # ============================================================
 
 st.set_page_config(
-    page_title="AFG GOLD | XAUUSD + BTCUSD",
+    page_title="AFG GOLD | XAUUSD",
     page_icon="🟡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -327,31 +327,24 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session,
-                 entry_label="15M", trend_label="1H", confirm_label="4H", profile="Intraday", asset="XAU/USD",
-                 use_live_confirm=False):
-    """The only signal-generation engine: seven Rule-Based Trend checks."""
+def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
+                 entry_label="1M", trend_label="15M", profile="Intraday", asset="XAU/USD"):
+    """The only signal-generation engine: Rule-Based Trend checks on 1M/15M data only."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
-    c = add_indicators(confirm_df)
-    if min(len(a), len(b), len(c)) < 5:
-        raise ValueError("Not enough historical candles for indicator calculations.")
+    if min(len(a), len(b)) < 5:
+        raise ValueError("Not enough historical 1M and 15M candles for indicator calculations.")
 
-    # Use only completed candles for signal scoring and price levels.
-    # The newest row from Twelve Data may still be forming.
+    # The strategy evaluates the latest completed 1M and 15M candles.
+    # No 4H candle, external strategy, or secondary confirmation is involved.
     x, p = a.iloc[-2], a.iloc[-3]
-    one = b.iloc[-2]
-    # The single strategy uses completed 1M/15M candles and the latest
-    # available 4H trend confirmation. No secondary signal engine is called.
-    four = c.iloc[-1] if use_live_confirm else c.iloc[-2]
+    trend = b.iloc[-2]
     now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    # ONE strategy for every profile: the same seven Rule-Based Trend checks.
-    # Profiles retain their UI/validity settings but do not switch strategy rules.
+
     long_checks = {
-        f"{trend_label} bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
-        f"{confirm_label} bullish trend": four.ema20 > four.ema50,
+        f"{trend_label} bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
         f"{entry_label} EMA alignment": x.ema20 > x.ema50,
         "ADX trend strength": x.adx >= min_adx,
         "RSI bullish momentum": 50 <= x.rsi <= 72,
@@ -359,36 +352,23 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         f"Price above {entry_label} EMA20": x.close > x.ema20,
     }
     short_checks = {
-        f"{trend_label} bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
-        f"{confirm_label} bearish trend": four.ema20 < four.ema50,
+        f"{trend_label} bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
         f"{entry_label} EMA alignment": x.ema20 < x.ema50,
         "ADX trend strength": x.adx >= min_adx,
         "RSI bearish momentum": 28 <= x.rsi <= 50,
         "Bearish candle confirmation": x.close < x.open and x.close < p.low,
         f"Price below {entry_label} EMA20": x.close < x.ema20,
     }
-    weights = {
-        list(long_checks)[0]: 2.0,  # higher-timeframe trend
-        list(long_checks)[1]: 2.0,  # confirmation timeframe
-        list(long_checks)[2]: 1.0,  # entry timeframe alignment
-        list(long_checks)[3]: 1.5,  # ADX strength
-        list(long_checks)[4]: 1.0,  # RSI momentum
-        list(long_checks)[5]: 1.5,  # closed-candle confirmation
-        list(long_checks)[6]: 1.0,  # price vs EMA20
-    }
+    weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
 
     def weighted_score(rules):
-        # Rule names differ by direction; pair weights and booleans by their
-        # stable insertion order rather than dictionary key text.
-        weight_values = list(weights.values())
         passed_values = list(rules.values())
-        total = sum(weight_values)
-        return (sum(w for w, passed in zip(weight_values, passed_values) if passed) / total * 100) if total else 0
+        total = sum(weights)
+        return (sum(w for w, passed in zip(weights, passed_values) if passed) / total * 100) if total else 0
 
     long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-
     score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
     setup_type = "TREND"
 
@@ -405,14 +385,10 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
     volatility = float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated from the returned candles.")
-    # Market-entry risk uses recent candle structure plus an ATR safety buffer.
-    # Limit zones are calculated separately from completed-candle support/resistance.
     closed_a = a.iloc[:-1]
     risk_candles = closed_a.iloc[-20:]
     if len(risk_candles) < 5:
         raise ValueError("Not enough completed candles to identify market structure.")
-    # Select the nearest confirmed swing support/resistance, not the farthest
-    # 20-candle extreme. This creates more genuinely reachable pullback zones.
     lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
     highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
     pivot_lows = [lows[i] for i in range(2, len(lows)-2)
@@ -451,6 +427,7 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
+    trend_direction = "BULLISH" if trend.ema20 > trend.ema50 else "BEARISH"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
@@ -461,45 +438,37 @@ def build_signal(entry_df, trend_df, confirm_df, min_adx, min_score, use_session
         "resistance_level": resistance_level,
         "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
                                     if np.isfinite(v))),
-        "trend_1h": "BULLISH" if one.ema20 > one.ema50 else "BEARISH",
-        "trend_4h": "BULLISH" if four.ema20 > four.ema50 else "BEARISH",
-        "ema20_15m": float(x.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
-        "profile": profile,
-        "trend_label": trend_label, "confirm_label": confirm_label,
+        "trend_15m": trend_direction, "trend_1h": trend_direction,
+        "ema20_15m": float(trend.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
+        "profile": profile, "trend_label": trend_label,
         "setup_type": setup_type if side != "WAIT" else "WAIT",
-        "candle_time": a.index[-2],
+        "candle_time": b.index[-2],
         "signal_number": None,
     }
 
 
+# No 4H confirmation, no alternate strategy engine, and no secondary signal publisher.
 
-# No separate M1 trigger, BOS/CHoCH, supply/demand, FVG, order-block,
-# live-candle momentum, or alternate strategy engines are used.
-
-def build_rule_based_trend_signal(m1_df, m15_df, h4_df, min_adx, min_score,
+def build_rule_based_trend_signal(m1_df, m15_df, min_adx, min_score,
                                  use_session, profile="Intraday", asset="XAU/USD"):
-    """The sole signal engine. No secondary strategy or auxiliary signal filters."""
-    if min(len(m1_df), len(m15_df), len(h4_df)) < 40:
-        raise ValueError("Rule-Based Trend Following needs sufficient 1M, 15M and 4H candles.")
-    base_profile = "Scalping" if profile == "M1 Smart Scalping" else profile
+    """The sole signal engine: Rule-Based Trend Following on 1M and 15M only."""
+    if min(len(m1_df), len(m15_df)) < 40:
+        raise ValueError("Rule-Based Trend Following needs sufficient 1M and 15M candles.")
     signal = build_signal(
-        m1_df, m15_df, h4_df, min_adx, min_score, use_session,
-        "1M", "15M", "4H", base_profile, asset,
-        use_live_confirm=True
+        m1_df, m15_df, min_adx, min_score, use_session,
+        "1M", "15M", profile, asset
     )
-    # Minimal UI compatibility values. No auxiliary strategy/structure analytics.
-    signal["trend_15m"] = signal.get("trend_1h", "NEUTRAL")
     signal["limit_reference_buy"] = np.nan
     signal["limit_reference_sell"] = np.nan
     signal["entry_label"] = "1M"
     signal["trend_label"] = "15M"
-    signal["confirm_label"] = "4H"
     signal["profile"] = profile
     signal["asset"] = asset
     signal["setup_type"] = "TREND" if signal.get("side") in ("BUY", "SELL") else "WAIT"
     signal["checks"] = dict(signal.get("checks") or {})
     signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
     return signal
+
 
 
 def fmt(v):
@@ -938,32 +907,70 @@ def terminal_trade_event(active_row, candles):
 
 
 def profile_validity_minutes(profile):
-    """AFG-wide signal review/publication cycle: 45 minutes for every profile."""
-    return 45
+    """Compatibility value for the legacy expires_at database field.
+
+    Signals do not expire by a timer. They remain active until a new valid
+    strategy setup replaces them, or the strategy records a terminal outcome.
+    The far-future timestamp is only a schema-compatible sentinel.
+    """
+    return 100 * 365 * 24 * 60
 
 
 def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
-    """Manage Rule-Based Trend signal entry, SL/TP and normal validity lifecycle.
+    """Manage Rule-Based Trend signal entry, SL/TP and non-time-based lifecycle.
 
     Signals are advisory snapshots, not broker orders. Only the Rule-Based
-    Trend engine creates new candidates; this function manages trade lifecycle.
+    Trend engine creates candidates; no timer expires an active signal.
     """
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
-    validity = 45
-    expiry_value = active_row.get("expires_at")
-    expiry = pd.Timestamp(expiry_value).to_pydatetime() if expiry_value else (
-        pd.Timestamp(active_row["generated_at"]).to_pydatetime() + timedelta(minutes=validity)
-    )
-    if expiry.tzinfo is None:
-        expiry = expiry.replace(tzinfo=timezone.utc)
+    # Legacy expires_at is deliberately ignored: no countdown-based expiry.
 
-    # Existing signals are managed by
-    # their entry, SL/TP and normal validity lifecycle only.
+    # A newly confirmed strategy setup has priority over the previous signal's
+    # timer. Close its advisory snapshot and let the caller persist/send the
+    # newly validated Rule-Based Trend setup immediately.
+    # The strategy engine only supplies BUY/SELL here after its full filters pass.
+    if isinstance(candidate_signal, dict):
+        candidate_side = str(candidate_signal.get("side", "WAIT")).upper()
+        candidate_market_open = bool(candidate_signal.get("market_open", True))
+        candidate_candle = candidate_signal.get("candle_time")
+        active_side = str(active_row.get("direction", "")).upper()
+        try:
+            candidate_candle = pd.Timestamp(candidate_candle)
+            active_candle = pd.Timestamp(active_row.get("candle_time"))
+            if candidate_candle.tzinfo is None:
+                candidate_candle = candidate_candle.tz_localize("UTC")
+            else:
+                candidate_candle = candidate_candle.tz_convert("UTC")
+            if active_candle.tzinfo is None:
+                active_candle = active_candle.tz_localize("UTC")
+            else:
+                active_candle = active_candle.tz_convert("UTC")
+            is_new_setup = candidate_candle > active_candle
+        except Exception:
+            is_new_setup = False
+        if (candidate_side in ("BUY", "SELL") and candidate_market_open
+                and (candidate_side != active_side or is_new_setup)):
+            replacement_reason = (
+                f"REPLACED IMMEDIATELY BY NEW VALID {candidate_side} SETUP; "
+                "NO WAIT FOR PREVIOUS SIGNAL COUNTDOWN"
+            )
+            supabase_update_signal(active_row["signal_key"], {
+                "status": "INVALIDATED",
+                "closed_at": now_utc.isoformat(),
+                "last_review_at": now_utc.isoformat(),
+                "last_review_reason": replacement_reason,
+            })
+            return None, {
+                "state": "REPLACED_BY_NEW_VALID_SETUP",
+                "reason": replacement_reason,
+                "previous_direction": active_side,
+                "new_direction": candidate_side,
+            }
 
-    # MARKET entries activate immediately; LIMIT entries only on a real touch
-    # before the 45-minute expiry.
-    valid_candles = candles.loc[candles.index <= pd.Timestamp(expiry)]
+    # MARKET entries activate immediately; LIMIT entries remain eligible until
+    # touched or replaced by a newer valid strategy setup. No time cutoff.
+    valid_candles = candles
     if not opened_at and entry_type == "MARKET":
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
@@ -1014,28 +1021,8 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             })
             return None, event
 
-        if expiry <= now_utc:
-            event = {
-                "status": "INVALIDATED", "reason": "45-MINUTE SIGNAL VALIDITY ENDED — OLD SIGNAL CLOSED",
-                "time": now_utc.isoformat(),
-                "previous_direction": str(active_row.get("direction", "")).upper(),
-                "state": "EXPIRED_45_MINUTES",
-            }
-            supabase_update_signal(active_row["signal_key"], {
-                "status": event["status"], "closed_at": event["time"],
-                "last_review_at": now_utc.isoformat(),
-                "last_review_reason": "45-MINUTE SIGNAL VALIDITY COMPLETED; OLD SNAPSHOT CLOSED; CHECK FOR A FRESH VALID SETUP",
-            })
-            return None, event
         return active_row, {"state": "OPEN"}
 
-    if expiry <= now_utc:
-        supabase_update_signal(active_row["signal_key"], {
-            "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
-            "last_review_at": now_utc.isoformat(),
-            "last_review_reason": "45-MINUTE SETUP EXPIRED WITHOUT ENTRY; READY FOR FRESH MARKET REVIEW",
-        })
-        return None, {"state": "EXPIRED_45_MINUTES"}
     return active_row, {"state": "PENDING_LIMIT"}
 
 
@@ -1223,8 +1210,8 @@ def choose_entry_plan(signal, limit_candidate):
 def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
     """Persist one selected entry plus the legacy companion row for DB compatibility.
 
-    Include publication time in the key so a genuinely new signal after expiry/SL
-    can receive a new signal number even when the source candle has not changed.
+    Include publication time in the key so each genuinely new strategy setup
+    can receive a new signal number without duplicating the same setup.
     """
     if not supabase_ready() or signal["side"] not in ("BUY", "SELL"):
         return None
@@ -1246,7 +1233,7 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now.isoformat(),
-        # Every entry type, including an entered trade, expires by profile validity.
+        # Legacy schema compatibility only; the application does not expire signals by time.
         "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile))).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
     }
@@ -1298,8 +1285,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     side = signal["side"]
     label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
     profile = str(signal.get("profile", "Intraday"))
-    profile_label = {"M1 Smart Scalping": "M1 SMART SCALPING", "Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
-    validity = int(signal.get("valid_minutes", profile_validity_minutes(profile)))
+    profile_label = {"Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Trading Style: {profile_label}\n"
@@ -1309,8 +1295,8 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"Trend checks: {signal.get('trend_1h', '—')} / {signal.get('trend_4h', '—')}\n"
-        f"Validity: 45 minutes\n"
+        f"15M trend: {signal.get('trend_15m', '—')}\n"
+        f"Signal remains active until a new valid strategy setup replaces it.\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
 
@@ -1320,18 +1306,18 @@ api_key = api_key_secret or st.sidebar.text_input("Twelve Data API Key", type="p
 if api_key_secret:
     st.sidebar.success("Twelve Data API key loaded from Secrets")
 st.sidebar.markdown("### STRATEGY SETTINGS")
-profile = st.sidebar.selectbox("Trading profile", ["M1 Smart Scalping", "Scalping", "Intraday", "Swing"], index=2)
+profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
 min_score = st.sidebar.slider(
-    "Minimum signal score",
-    65 if profile == "M1 Smart Scalping" else 40,
+    "Minimum signal score (high-quality mode)",
+    75,
     100,
-    65 if profile == "M1 Smart Scalping" else 40,
+    85,
     1,
     key=f"afg_min_score_{profile.lower().replace(' ', '_')}"
 )
 min_adx = st.sidebar.slider(
     "Minimum ADX trend strength", 10, 35,
-    {"M1 Smart Scalping": 18, "Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
+    {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
     key=f"afg_min_adx_{profile.lower()}"
 )
 use_session = st.sidebar.checkbox(
@@ -1340,19 +1326,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Market conditions are re-evaluated every 1 minute; signals are published only when the full Rule-Based Trend setup is valid.")
-st.sidebar.caption("All profiles use the same Rule-Based Trend Following strategy; 45-minute signal validity is retained")
-st.sidebar.caption("No daily signal target or quota. The system may publish zero or multiple signals, depending only on valid market opportunities.")
-st.sidebar.markdown("### NEWS EVENT SETTINGS")
-news_event_enabled = st.sidebar.checkbox("Enable manual high-impact news event", value=False,
-    help="زمان خبر را خودت به وقت کابل وارد کن؛ هیچ تقویم پولی یا خبر ساختگی استفاده نمی‌شود.")
-news_event_date = st.sidebar.date_input("News date (Kabul)", value=datetime.now(ZoneInfo("Asia/Kabul")).date(), key="afg_news_date")
-news_event_time = st.sidebar.time_input("News time (Kabul)", value=datetime_time(12, 0), key="afg_news_time")
-news_event_name = st.sidebar.text_input("News name", value="High-impact economic news", key="afg_news_name")
-news_min_score = st.sidebar.slider("Minimum NEWS SIGNAL score", 60, 100, 70, 1, key="afg_news_min_score")
-st.sidebar.caption("NEWS SIGNAL window: last 10 minutes before the event. Weak setups remain NO TRADE.")
+st.sidebar.caption("Market is checked every minute. A new high-quality setup on a newly completed 15M candle can be published immediately, even while another signal is active.")
+st.sidebar.caption("One Rule-Based Trend strategy only. High-quality score threshold starts at 85/100; new valid setups can replace an active signal immediately.")
+st.sidebar.caption("No daily quota. Repeated 1M price changes cannot create repeated alerts from the same 15M setup.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. No CHoCH/BOS, MACD, or separate profile strategy generates or confirms signals.")
-st.sidebar.caption(f"All profiles use the same Rule-Based Trend rules and 4H / 15M / 1M sequence; minimum score {min_score}/100.")
+st.sidebar.caption(f"All profiles use the same Rule-Based Trend rules and 15M / 1M sequence only; minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1362,9 +1340,8 @@ if refresh:
     # Rerun the UI without forcing six immediate API requests.
     st.rerun()
 
-# Two separate clocks:
-# - Lifecycle and expiry are checked every minute while the dashboard is open.
-# - Candle data remains cached; signal publication follows each profile's validity.
+# Market/lifecycle checks run every minute while the dashboard is open.
+# Candle data remains cached; new signals are published only on valid strategy setups.
 if hasattr(st, "fragment"):
     @st.fragment(run_every="1m")
     def _afg_scheduled_market_check():
@@ -1388,7 +1365,7 @@ if _last_check_label:
 # ----------------------- header -----------------------------
 
 st.markdown("<div style='font-size:30px;font-weight:900;color:#eee2ff'>🟡 AFG GOLD</div>", unsafe_allow_html=True)
-st.markdown("<div class='small-muted'>RULE-BASED TREND FOLLOWING · " + ("XAU/USD · M1 SMART SCALPING" if profile == "M1 Smart Scalping" else "XAU/USD + BTC/USD") + "</div>", unsafe_allow_html=True)
+st.markdown("<div class='small-muted'>RULE-BASED TREND FOLLOWING · XAU/USD + BTC/USD</div>", unsafe_allow_html=True)
 st.write("")
 session_statuses = market_session_statuses(datetime.now(timezone.utc))
 
@@ -1425,11 +1402,10 @@ if not api_key:
 
 try:
     with st.spinner("Loading XAU/USD candles and calculating trend conditions..."):
-        entry_tf, trend_tf, confirm_tf = "1min", "15min", "4h"
-        entry_label, trend_label, confirm_label = "1M", "15M", "4H"
+        entry_tf, trend_tf = "1min", "15min"
+        entry_label, trend_label = "1M", "15M"
         entry_data = get_m1_candles(api_key, "1min", 500, symbol="XAU/USD")
         trend_data = get_candles(api_key, "15min", 300, symbol="XAU/USD")
-        confirm_data = get_candles(api_key, "4h", 300, symbol="XAU/USD")
         # Keep the most recent successful real candles in this browser session.
         # If Twelve Data throttles a later rerun, the app can still render the
         # last verified market analysis and recover its immutable Supabase signal.
@@ -1437,11 +1413,10 @@ try:
             "profile": profile,
             "entry": entry_data,
             "trend": trend_data,
-            "confirm": confirm_data,
-            "timeframes": (entry_tf, trend_tf, confirm_tf, entry_label, trend_label, confirm_label),
+            "timeframes": (entry_tf, trend_tf, entry_label, trend_label),
         }
         signal = build_rule_based_trend_signal(
-            entry_data, trend_data, confirm_data, min_adx, min_score,
+            entry_data, trend_data, min_adx, min_score,
             use_session, profile=profile, asset="XAU/USD"
         )
         live_quote, live_quote_time = None, None
@@ -1459,11 +1434,10 @@ except Exception as exc:
     if last_good and last_good.get("profile") == profile:
         entry_data = last_good["entry"]
         trend_data = last_good["trend"]
-        confirm_data = last_good["confirm"]
-        _, _, _, entry_label, trend_label, confirm_label = last_good["timeframes"]
+        _, _, entry_label, trend_label = last_good["timeframes"]
         m15 = trend_data
         signal = build_rule_based_trend_signal(
-            entry_data, trend_data, confirm_data, min_adx, min_score,
+            entry_data, trend_data, min_adx, min_score,
             use_session, profile=profile, asset="XAU/USD"
         )
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
@@ -1544,8 +1518,9 @@ if recovered_snapshot:
         signal["risk_label"] = "NO TRADE"
         signal["checks"] = {}
 
-# Persist the validity timer for the same generated signal during reruns.
-signature = (signal["side"], signal["candle_time"].isoformat(), signal["price"], profile)
+# Persist one identity per strategy setup. Price changes on 1M candles do not
+# create duplicates; a changed direction or a newer completed setup candle can.
+signature = (signal["side"], pd.Timestamp(signal["candle_time"]).isoformat(), profile)
 if st.session_state.get("signal_signature") != signature:
     st.session_state["signal_signature"] = signature
     st.session_state["signal_outcome"] = None
@@ -1633,17 +1608,10 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["telegram_limit_status"] = (False, "No new BUY/SELL signal; no Telegram alert sent.")
 
 generated = st.session_state["signal_generated_at"]
-expires = st.session_state.get("signal_expires_at", generated + timedelta(minutes=valid_minutes))
-remaining = max(0, int((expires - datetime.now(timezone.utc)).total_seconds()))
 _active_trade_open = bool((recovered_snapshot and recovered_snapshot.get("trade_opened_at"))
                           or st.session_state.get("signal_trade_opened_at"))
-_countdown_display = f"{remaining//60:02d}:{remaining%60:02d}"
-_validity_caption = (
-    "TRADE OPEN · MANAGED UNTIL SL / TP3"
-    if _active_trade_open and remaining == 0 else "45-MINUTE SETUP VALIDITY"
-)
-if remaining == 0 and signal["side"] != "WAIT" and not _active_trade_open:
-    signal["reason"] = "VALIDITY REVIEW DUE — CHECK STRUCTURE BEFORE ANY EXTENSION"
+_countdown_display = "ACTIVE" if signal["side"] in ("BUY", "SELL") else "WAIT"
+_validity_caption = "UNTIL THE NEXT VALID STRATEGY SETUP"
 
 side = signal["side"]
 is_buy = side == "BUY"
@@ -1672,7 +1640,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'OPEN TRADE — MANAGING UNTIL SL / TP3' if _active_trade_open and remaining == 0 else 'SIGNAL VALID UNTIL EXPIRY' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'MARKET ENTRY — 45-MINUTE VALIDITY'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'ACTIVE SIGNAL — NEW SETUP CAN REPLACE NOW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'ACTIVE UNTIL NEXT VALID SETUP'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
@@ -1680,7 +1648,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">{_validity_caption}</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">{'TRADE MANAGEMENT ACTIVE' if _active_trade_open and remaining == 0 else f'ENDS AFTER {valid_minutes} MINUTES'}</div></div>
+      <div class="small-muted">{'TRADE MANAGEMENT ACTIVE · REPLACEABLE BY NEW SETUP' if _active_trade_open else 'NO TIME EXPIRY'}</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -1732,7 +1700,7 @@ if side in ("BUY", "SELL"):
     st.markdown("### SELECTED ENTRY")
     st.metric(f"{selected_type} ENTRY", fmt(signal.get("entry_price", signal["price"])))
     if selected_type == "LIMIT":
-        st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone · Expires after 45 minutes if untouched")
+        st.caption(f"Two-price LIMIT zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])} · Wait for price to enter the zone · Remains active until entry or a new valid setup replaces it")
     else:
         st.caption("Entry price captured from the Twelve Data live quote at publication time")
     st.caption("One entry plan only · No broker order is placed automatically")
@@ -1743,51 +1711,8 @@ if side in ("BUY", "SELL"):
 
 render_directional_zones(signal, "XAU/USD")
 
-# ----------------------- manual NEWS SIGNAL -----------------------
-# Event time is supplied by the user in Kabul time. The news setup reuses
-# only the current live, rule-based market plan; it never invents a direction
-# or price and never sends a Telegram alert from the test branch.
-if news_event_enabled:
-    _kabul_tz = ZoneInfo("Asia/Kabul")
-    _news_event_dt = datetime.combine(news_event_date, news_event_time).replace(tzinfo=_kabul_tz)
-    _news_now = datetime.now(_kabul_tz)
-    _news_seconds = (_news_event_dt - _news_now).total_seconds()
-    _news_minutes = int(_news_seconds // 60)
-    st.markdown("---")
-    st.markdown("## 📰 NEWS SIGNAL — XAU/USD")
-    st.caption(f"{news_event_name.strip() or 'High-impact economic news'} · Event time: {_news_event_dt.strftime('%Y-%m-%d %H:%M')} Kabul")
-    if _news_seconds > 60 * 60:
-        st.info(f"PRE-NEWS WATCH · {_news_minutes} minutes until the event. No news trade is issued yet.")
-    elif _news_seconds > 30 * 60:
-        st.warning(f"NEWS RISK RISING · {_news_minutes} minutes remaining. Monitor volatility; do not treat this as an entry signal.")
-    elif _news_seconds > 10 * 60:
-        st.warning(f"HIGH-RISK PREPARATION · {_news_minutes} minutes remaining. Wait for a valid market setup.")
-    elif _news_seconds > 0:
-        if signal.get("side") in ("BUY", "SELL") and int(signal.get("score", 0)) >= int(news_min_score) and signal.get("market_open", False):
-            _news_side = signal["side"]
-            _news_color = "success" if _news_side == "BUY" else "error"
-            st.markdown(f"### NEWS {_news_side} · SCORE {signal['score']}/100")
-            st.caption(f"{max(0, _news_minutes)} minutes to news · Existing live strategy confirmation; not a prediction of the news outcome.")
-            if signal.get("entry_type") == "LIMIT":
-                st.metric("NEWS LIMIT ENTRY ZONE", f"{fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}")
-                st.caption(f"Midpoint: {fmt(signal.get('entry_price', signal['price']))}")
-            else:
-                st.metric("NEWS MARKET ENTRY", fmt(signal.get("entry_price", signal["price"])))
-            n1, n2, n3, n4 = st.columns(4)
-            n1.metric("STOP LOSS", fmt(signal["sl"]))
-            n2.metric("TP1", fmt(signal["tps"][0]))
-            n3.metric("TP2", fmt(signal["tps"][1]))
-            n4.metric("TP3", fmt(signal["tps"][2]))
-            st.warning("NEWS RISK: spread and slippage can increase sharply. This is a test-branch display only; no separate database publication or Telegram alert is created.")
-        else:
-            st.error(f"NO TRADE — NEWS setup did not meet the required score ({news_min_score}/100), market, or direction conditions.")
-        st.caption(f"News event in approximately {max(0, _news_minutes)} minutes.")
-    elif _news_seconds >= -15 * 60:
-        st.error("NEWS RELEASE / POST-NEWS VOLATILITY · Wait for a completed candle and a fresh market confirmation. No automatic chase entry.")
-    else:
-        st.caption("The selected news event has passed. Change the date/time for the next event.")
-else:
-    st.caption("NEWS SIGNAL is disabled. Enable it in the sidebar and enter the event time in Kabul time.")
+# No separate NEWS strategy or signal publisher is present. All BUY/SELL alerts
+# originate exclusively from the Rule-Based Trend Following engine.
 
 if supabase_ready():
     st.sidebar.success("Supabase credentials loaded")
@@ -1865,8 +1790,8 @@ m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
-t1.metric("15M STRUCTURE", signal.get("trend_15m", signal["trend_1h"]))
-t2.metric("LIVE 4H BIAS", signal.get("trend_4h", "NEUTRAL"))
+t1.metric("15M TREND", signal.get("trend_15m", "NEUTRAL"))
+t2.metric("RULE-BASED SCORE", f"{signal.get('score', 0)}/100")
 
 
 with st.expander("Show rule-by-rule signal checklist"):
@@ -1903,22 +1828,21 @@ else:
 
 
 # ----------------------- independent BTC/USD panel --------------------
-if profile != "M1 Smart Scalping":
+if profile in ("Scalping", "Intraday", "Swing"):
 
     st.markdown("---")
     st.markdown("## ₿ BTC/USD — INDEPENDENT MARKET")
     st.caption("Separate BTC/USD candles, signal key, Supabase snapshot and lifecycle. Bitcoin trades 24/7; Gold market closure does not block BTC.")
 
-    _btc_entry_tf, _btc_trend_tf, _btc_confirm_tf = "1min", "15min", "4h"
-    _btc_entry_label, _btc_trend_label, _btc_confirm_label = "1M", "15M", "4H"
+    _btc_entry_tf, _btc_trend_tf = "1min", "15min"
+    _btc_entry_label, _btc_trend_label = "1M", "15M"
 
     try:
         with st.spinner("Loading independent BTC/USD candles..."):
             _btc_entry_data = get_m1_candles(api_key, _btc_entry_tf, 500, symbol="BTC/USD")
             _btc_trend_data = get_candles(api_key, _btc_trend_tf, 300, symbol="BTC/USD")
-            _btc_confirm_data = get_candles(api_key, _btc_confirm_tf, 300, symbol="BTC/USD")
             btc_signal = build_rule_based_trend_signal(
-                _btc_entry_data, _btc_trend_data, _btc_confirm_data,
+                _btc_entry_data, _btc_trend_data,
                 min_adx, min_score, use_session,
                 profile=profile, asset="BTC/USD"
             )
@@ -1971,7 +1895,7 @@ if profile != "M1 Smart Scalping":
                 btc_signal["risk_label"] = "NO TRADE"
                 btc_signal["checks"] = {}
 
-        _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), btc_signal["price"], profile, "BTC/USD")
+        _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), profile, "BTC/USD")
         if st.session_state.get("_afg_btc_signal_signature") != _btc_signature:
             st.session_state["_afg_btc_signal_signature"] = _btc_signature
             _btc_persisted = None
@@ -2049,7 +1973,7 @@ if profile != "M1 Smart Scalping":
                 <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
                 TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
                 GENERATED (KABUL): {_btc_generated_local}<br>
-                f'45-MINUTE MARKET REVIEW — {_btc_remaining//60:02d}:{_btc_remaining%60:02d}'</div>
+                'ACTIVE UNTIL NEXT VALID SETUP'</div>
                 </div>""",
                 unsafe_allow_html=True,
             )
@@ -2061,7 +1985,7 @@ if profile != "M1 Smart Scalping":
             _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
             st.metric("BTC ATR", fmt(btc_signal["atr"]))
             st.write("**Trend checks**")
-            st.write(f"15M STRUCTURE: {btc_signal.get('trend_15m', 'NEUTRAL')} · LIVE 4H BIAS: {btc_signal.get('trend_4h', 'NEUTRAL')}")
+            st.write(f"15M RULE-BASED TREND: {btc_signal.get('trend_15m', 'NEUTRAL')}")
             st.write(btc_signal["reason"])
         with st.expander("Recent BTC/USD candles"):
             st.line_chart(_btc_trend_data.tail(120)["close"], height=220)
