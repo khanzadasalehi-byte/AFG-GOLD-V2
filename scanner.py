@@ -1,7 +1,9 @@
-"""
-AFG GOLD standalone scanner for GitHub Actions.
-Uses the same 7-filter Rule-Based Trend Following logic as the Streamlit app.
-Telegram alerts are sent for XAU/USD only. BTC/USDT is scanned for diagnostics only.
+"""AFG GOLD standalone GitHub Actions scanner.
+
+Uses the same single Rule-Based Trend Following engine as the latest
+Streamlit source: completed 1M + 15M candles, six weighted checks,
+minimum score 40, and A+/A/B/C grades. No 4H data or alternate strategy.
+Scans XAU/USD and BTC/USD independently and sends Telegram alerts for both.
 """
 import json
 import os
@@ -19,8 +21,10 @@ STATE_FILE = Path(".afg_gold_scanner_state.json")
 MIN_SCORE = 40
 MIN_ADX = 16
 USE_SESSION_FILTER = True
-OUTPUT_SIZE = 500
+OUTPUT_SIZE_1M = 500
+OUTPUT_SIZE_15M = 300
 TIMEOUT = 25
+ASSETS = ("XAU/USD", "BTC/USD")
 
 
 def ema(series, n):
@@ -29,14 +33,11 @@ def ema(series, n):
 
 def atr(df, n=14):
     prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs(),
+    ], axis=1).max(axis=1)
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
 
@@ -67,17 +68,14 @@ def add_indicators(df):
     df["rsi"] = rsi(df["close"])
     df["atr"] = atr(df)
     df["adx"] = adx(df)
-    return df.dropna().copy()
+    required = ["open", "high", "low", "close", "ema20", "ema50", "ema200", "rsi", "atr", "adx"]
+    return df.dropna(subset=required).copy()
 
 
-def fetch_candles(api_key, symbol, interval):
+def fetch_candles(api_key, symbol, interval, outputsize):
     params = {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": OUTPUT_SIZE,
-        "apikey": api_key,
-        "format": "JSON",
-        "timezone": "UTC",
+        "symbol": symbol, "interval": interval, "outputsize": outputsize,
+        "apikey": api_key, "format": "JSON", "timezone": "UTC",
     }
     response = requests.get(API_URL, params=params, timeout=TIMEOUT)
     response.raise_for_status()
@@ -96,146 +94,179 @@ def fetch_candles(api_key, symbol, interval):
 def market_session(now_utc):
     london = now_utc.astimezone(ZoneInfo("Europe/London"))
     new_york = now_utc.astimezone(ZoneInfo("America/New_York"))
+    tokyo = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
+    asia_open = 9 <= tokyo.hour < 18
     london_open = 8 <= london.hour < 17
     ny_open = 8 <= new_york.hour < 17
     if london_open and ny_open:
-        return "LONDON + NEW YORK", True
+        return "London–New York Overlap", True
     if london_open:
-        return "LONDON", True
+        return "London", True
     if ny_open:
-        return "NEW YORK", True
-    return "OFF SESSION", False
+        return "New York", True
+    if asia_open:
+        return "Asia", True
+    return "Asia", False
 
 
-def build_signal(m15, h1, h4):
-    a, b, c = add_indicators(m15), add_indicators(h1), add_indicators(h4)
-    if min(len(a), len(b), len(c)) < 5:
-        raise ValueError("Not enough historical candles for indicator calculations.")
+def gold_market_is_open(now_utc):
+    ny = now_utc.astimezone(ZoneInfo("America/New_York"))
+    if ny.weekday() == 5 or (ny.weekday() == 4 and ny.hour >= 17) or (ny.weekday() == 6 and ny.hour < 18):
+        return False, "WEEKEND MARKET CLOSURE"
+    if ny.weekday() < 5 and ny.hour == 17:
+        return False, "DAILY MAINTENANCE WINDOW"
+    return True, "MARKET OPEN"
 
-    x, previous = a.iloc[-1], a.iloc[-2]
-    one, four = b.iloc[-1], c.iloc[-1]
-    session, in_session = market_session(datetime.now(timezone.utc))
+
+def calculate_target_rrs(entry, stop, targets):
+    risk = abs(float(entry) - float(stop))
+    if not np.isfinite(risk) or risk <= 0:
+        raise ValueError("Invalid stop distance; cannot calculate targets.")
+    return [abs(float(target) - float(entry)) / risk for target in targets]
+
+
+def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
+    risk = abs(float(entry) - float(stop))
+    atr_value = max(float(atr_value), 1e-9)
+    if not np.isfinite(risk) or risk <= 0:
+        raise ValueError("Cannot calculate targets without valid stop distance.")
+    floors = [max(1.0 * risk, 0.8 * atr_value), max(1.8 * risk, 1.6 * atr_value), max(2.7 * risk, 2.5 * atr_value)]
+    caps = [max(1.8 * risk, 1.5 * atr_value), max(2.8 * risk, 2.5 * atr_value), max(4.0 * risk, 3.8 * atr_value)]
+    levels = []
+    for value in structural_levels or ():
+        try:
+            value = float(value)
+            distance = (value - float(entry)) * int(direction)
+            if np.isfinite(value) and distance > 0:
+                levels.append(distance)
+        except (TypeError, ValueError):
+            continue
+    levels.sort()
+    distances = []
+    for i, floor in enumerate(floors):
+        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
+        cap = max(caps[i], floor)
+        structural = next((d for d in levels if floor <= d <= cap), None)
+        distances.append(structural if structural is not None else floor)
+    return [float(entry) + int(direction) * d for d in distances]
+
+
+def grade_for_score(score):
+    return "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C" if score >= 40 else "—"
+
+
+def build_signal(m1_df, m15_df, asset):
+    """Port of latest Streamlit build_signal: one Rule-Based Trend engine only."""
+    a, b = add_indicators(m1_df), add_indicators(m15_df)
+    if min(len(a), len(b)) < 5:
+        raise ValueError("Not enough historical 1M/15M candles for indicator calculations.")
+
+    # Match Streamlit: evaluate the latest completed 1M and 15M candles.
+    x, previous = a.iloc[-2], a.iloc[-3]
+    trend = b.iloc[-2]
+    now = datetime.now(timezone.utc)
+    session, in_session = market_session(now)
+    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
 
     long_checks = {
-        "1H bullish trend": one.ema20 > one.ema50 and one.close > one.ema200,
-        "4H bullish trend": four.ema20 > four.ema50,
-        "15M EMA alignment": x.ema20 > x.ema50,
+        "15M bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
+        "1M EMA alignment": x.ema20 > x.ema50,
         "ADX trend strength": x.adx >= MIN_ADX,
         "RSI bullish momentum": 50 <= x.rsi <= 72,
         "Bullish candle confirmation": x.close > x.open and x.close > previous.high,
-        "Price above 15M EMA20": x.close > x.ema20,
+        "Price above 1M EMA20": x.close > x.ema20,
     }
     short_checks = {
-        "1H bearish trend": one.ema20 < one.ema50 and one.close < one.ema200,
-        "4H bearish trend": four.ema20 < four.ema50,
-        "15M EMA alignment": x.ema20 < x.ema50,
+        "15M bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
+        "1M EMA alignment": x.ema20 < x.ema50,
         "ADX trend strength": x.adx >= MIN_ADX,
         "RSI bearish momentum": 28 <= x.rsi <= 50,
         "Bearish candle confirmation": x.close < x.open and x.close < previous.low,
-        "Price below 15M EMA20": x.close < x.ema20,
+        "Price below 1M EMA20": x.close < x.ema20,
     }
+    weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
 
-    long_score = sum(bool(v) for v in long_checks.values()) / 7 * 100
-    short_score = sum(bool(v) for v in short_checks.values()) / 7 * 100
+    def weighted_score(rules):
+        return sum(w for w, passed in zip(weights, rules.values()) if passed) / sum(weights) * 100
+
+    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
 
     if USE_SESSION_FILTER and not in_session:
         side = "WAIT"
-    if score <= MIN_SCORE or not checks:
+    if not market_open:
         side = "WAIT"
+    if score < MIN_SCORE or not checks:
+        side = "WAIT"
+    if side == "WAIT":
+        score = 0
 
-    price = float(x.close)
-    volatility = float(x.atr)
+    price, volatility = float(x.close), float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated.")
 
+    closed = a.iloc[:-1]
+    risk_candles = closed.iloc[-20:]
+    if len(risk_candles) < 5:
+        raise ValueError("Not enough completed candles for market structure.")
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
+    below = [v for v in pivot_lows[-30:] if v < price]
+    above = [v for v in pivot_highs[-30:] if v > price]
+    support = max(below) if below else float(risk_candles["low"].tail(12).min())
+    resistance = min(above) if above else float(risk_candles["high"].tail(12).max())
+
     if side == "BUY":
-        swing = float(a["low"].tail(8).min())
+        swing = float(closed["low"].tail(8).min())
         risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        sl = price - risk
-        direction = 1
+        sl, direction = price - risk, 1
     elif side == "SELL":
-        swing = float(a["high"].tail(8).max())
+        swing = float(closed["high"].tail(8).max())
         risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        sl = price + risk
-        direction = -1
+        sl, direction = price + risk, -1
     else:
-        return {
-            "side": "WAIT", "score": score, "session": session,
-            "price": price, "candle_time": a.index[-1].isoformat(),
-        }
+        return {"side": "WAIT", "score": 0, "grade": "—", "session": session,
+                "price": price, "candle_time": b.index[-2].isoformat(), "reason": market_state if not market_open else "WAIT"}
 
-    tps = [price + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
-    grade = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 70 else "C"
-
-    # A limit idea is included only when EMA20 is a nearby pullback level.
-    ema20 = float(x.ema20)
-    distance = abs(price - ema20)
-    limit_entry = None
-    if distance <= 0.50 * volatility and (
-        (side == "BUY" and ema20 < price) or (side == "SELL" and ema20 > price)
-    ):
-        limit_entry = ema20
-
+    target_levels = [v for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)]
+    tps = adaptive_targets(price, sl, direction, volatility, target_levels)
+    grade = grade_for_score(score)
     return {
-        "side": side,
-        "score": score,
-        "grade": grade,
-        "session": session,
-        "price": price,
-        "sl": sl,
-        "tps": tps,
-        "rr": "1:2.24",
-        "limit_entry": limit_entry,
-        "candle_time": a.index[-1].isoformat(),
-        "rsi": float(x.rsi),
-        "adx": float(x.adx),
+        "side": side, "score": score, "grade": grade, "session": session,
+        "price": price, "entry_low": price - 0.12 * volatility,
+        "entry_high": price + 0.12 * volatility, "sl": sl, "tps": tps,
+        "rr": f"1:{calculate_target_rrs(price, sl, tps)[1]:.2f}",
+        "candle_time": b.index[-2].isoformat(), "rsi": float(x.rsi), "adx": float(x.adx),
+        "atr": volatility, "support_level": support, "resistance_level": resistance,
     }
 
 
 def fmt(value):
-    return f"{value:,.2f}"
+    return f"{float(value):,.2f}"
 
 
-def build_telegram_message(signal):
-    direction = 1 if signal["side"] == "BUY" else -1
-    lines = [
-        "🇦🇫 AFG GOLD — SIGNAL",
-        "Symbol: XAU/USD",
+def build_telegram_message(signal, asset):
+    return "\n".join([
+        "🇦🇫 AFG GOLD — RULE-BASED TREND SIGNAL",
+        f"Symbol: {asset}",
         f"Direction: {signal['side']}",
+        f"Score: {signal['score']}/100 | Grade: {signal['grade']}",
+        f"Session: {signal['session']}",
         "",
-        "MARKET ENTRY",
-        f"Entry: {fmt(signal['price'])}",
+        f"Entry Zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}",
         f"Stop Loss: {fmt(signal['sl'])}",
         f"TP1: {fmt(signal['tps'][0])}",
         f"TP2: {fmt(signal['tps'][1])}",
         f"TP3: {fmt(signal['tps'][2])}",
-    ]
-    if signal["limit_entry"] is not None:
-        limit = signal["limit_entry"]
-        risk = abs(limit - signal["sl"])
-        limit_tps = [limit + direction * risk * rr for rr in (1.42, 2.24, 3.0)]
-        lines += [
-            "",
-            "LIMIT ENTRY IDEA (pullback)",
-            f"Entry: {fmt(limit)}",
-            f"Stop Loss: {fmt(signal['sl'])}",
-            f"TP1: {fmt(limit_tps[0])}",
-            f"TP2: {fmt(limit_tps[1])}",
-            f"TP3: {fmt(limit_tps[2])}",
-        ]
-    else:
-        lines += ["", "LIMIT ENTRY: No valid pullback setup"]
-    lines += [
-        "",
-        f"Score: {signal['score']}/100 | Grade: {signal['grade']}",
-        f"Session: {signal['session']} | R:R (Market): {signal['rr']}",
+        f"Risk/Reward (TP2): {signal['rr']}",
         f"RSI: {signal['rsi']:.1f} | ADX: {signal['adx']:.1f}",
-        "Decision support only. Verify price and risk before trading.",
-    ]
-    return "\n".join(lines)
+        f"Completed 15M candle: {signal['candle_time']}",
+        "Engine: Rule-Based Trend Following only",
+    ])
 
 
 def send_telegram(message):
@@ -243,9 +274,8 @@ def send_telegram(message):
     chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID GitHub secret.")
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
     response = requests.post(
-        url,
+        f"https://api.telegram.org/bot{token}/sendMessage",
         data={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
         timeout=20,
     )
@@ -253,7 +283,7 @@ def send_telegram(message):
     payload = response.json()
     if not payload.get("ok"):
         raise RuntimeError(f"Telegram rejected the message: {payload}")
-    return True
+    return payload.get("result", {})
 
 
 def read_state():
@@ -269,11 +299,10 @@ def write_state(state):
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
-def scan_symbol(api_key, symbol):
-    m15 = fetch_candles(api_key, symbol, "15min")
-    h1 = fetch_candles(api_key, symbol, "1h")
-    h4 = fetch_candles(api_key, symbol, "4h")
-    return build_signal(m15, h1, h4)
+def scan_asset(api_key, asset):
+    m1 = fetch_candles(api_key, asset, "1min", OUTPUT_SIZE_1M)
+    m15 = fetch_candles(api_key, asset, "15min", OUTPUT_SIZE_15M)
+    return build_signal(m1, m15, asset)
 
 
 def main():
@@ -281,38 +310,56 @@ def main():
     if not api_key:
         raise RuntimeError("Missing TWELVE_DATA_API_KEY GitHub secret.")
 
-    # Gold is scanned first so BTC diagnostics cannot prevent the gold alert.
-    gold = scan_symbol(api_key, "XAU/USD")
-    print(
-        f"XAU/USD: side={gold['side']} score={gold['score']} "
-        f"grade={gold.get('grade', '-')} candle={gold['candle_time']}"
-    )
-
-    # BTC is scanned for diagnostics only. No BTC Telegram alert is ever sent.
-    try:
-        btc = scan_symbol(api_key, "BTC/USDT")
-        print(
-            f"BTC/USDT diagnostic: side={btc['side']} "
-            f"score={btc['score']} grade={btc.get('grade', '-')}"
-        )
-    except Exception as exc:
-        print(f"BTC/USDT diagnostic scan skipped: {exc}")
-
-    if gold["side"] == "WAIT":
-        print("No qualifying XAU/USD signal. No Telegram message sent.")
-        return
-
     state = read_state()
-    candle_key = gold["candle_time"]
-    if state.get("last_gold_candle") == candle_key:
-        print("This XAU/USD candle was already notified. Duplicate blocked.")
-        return
+    state.setdefault("signals", {})
+    sent_count = 0
+    errors = []
 
-    message = build_telegram_message(gold)
-    send_telegram(message)
-    state["last_gold_candle"] = candle_key
+    # Scan both assets independently. A BTC error does not suppress a valid gold alert.
+    for asset in ASSETS:
+        try:
+            signal = scan_asset(api_key, asset)
+            print(f"{asset}: side={signal['side']} score={signal['score']} grade={signal['grade']} candle={signal['candle_time']}")
+            if signal["side"] == "WAIT":
+                print(f"{asset}: no qualifying Rule-Based Trend setup.")
+                continue
+
+            key = f"{signal['side']}|{signal['candle_time']}"
+            previous = state["signals"].get(asset, {})
+            if previous.get("key") == key:
+                print(f"{asset}: duplicate setup already notified; blocked.")
+                continue
+            # Migrate the legacy XAU-only state key from the previous scanner
+            # to avoid repeating the exact candle that was already alerted.
+            legacy_candle = state.get("last_gold_candle") if asset == "XAU/USD" else None
+            if legacy_candle and legacy_candle == signal["candle_time"]:
+                state["signals"][asset] = {
+                    "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
+                    "grade": signal["grade"], "sent_at": "migrated-existing-alert",
+                }
+                print(f"{asset}: previous scanner already alerted this candle; legacy duplicate blocked.")
+                continue
+
+            # A changed direction or a later completed 15M candle is a new setup.
+            # It is notified immediately on this scheduled scan; no TP/SL/expiry wait.
+            message = build_telegram_message(signal, asset)
+            result = send_telegram(message)
+            state["signals"][asset] = {
+                "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
+                "grade": signal["grade"], "telegram_message_id": result.get("message_id"),
+                "sent_at": datetime.now(timezone.utc).isoformat(),
+            }
+            sent_count += 1
+            print(f"{asset}: Telegram alert sent; previous active setup superseded by latest valid setup.")
+        except Exception as exc:
+            errors.append(f"{asset}: {exc}")
+            print(f"{asset} scan error: {exc}", file=sys.stderr)
+
+    # Save state after processing both assets so one asset's error cannot erase the other's result.
     write_state(state)
-    print("XAU/USD Telegram alert sent and state saved.")
+    print(f"Scanner finished. Telegram alerts sent: {sent_count}.")
+    if errors:
+        raise RuntimeError("One or more asset scans failed: " + " | ".join(errors))
 
 
 if __name__ == "__main__":
