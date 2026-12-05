@@ -420,8 +420,8 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         rr_values = calculate_target_rrs(price, sl, tps)
         rr_text = format_rr(rr_values[1])
         invalidation = sl
-        grade = "A" if score >= 90 else "B" if score >= 80 else "C"
-        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 80 else "HIGHER RISK"
+        grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
+        risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
         reason = "Rule-Based Trend conditions aligned" if score >= 85 else "Rule-Based Trend setup confirmed"
     else:
         tps = [np.nan, np.nan, np.nan]
@@ -1307,14 +1307,9 @@ if api_key_secret:
     st.sidebar.success("Twelve Data API key loaded from Secrets")
 st.sidebar.markdown("### STRATEGY SETTINGS")
 profile = st.sidebar.selectbox("Trading profile", ["Scalping", "Intraday", "Swing"], index=1)
-min_score = st.sidebar.slider(
-    "Minimum signal score (high-quality mode)",
-    75,
-    100,
-    85,
-    1,
-    key=f"afg_min_score_{profile.lower().replace(' ', '_')}"
-)
+# Fixed threshold requested: every Rule-Based Trend setup scoring 40+ is eligible.
+min_score = 40
+st.sidebar.caption("Minimum signal score: 40/100 (fixed)")
 min_adx = st.sidebar.slider(
     "Minimum ADX trend strength", 10, 35,
     {"Scalping": 18, "Intraday": 20, "Swing": 22}[profile], 1,
@@ -1327,7 +1322,7 @@ use_session = st.sidebar.checkbox(
 )
 valid_minutes = profile_validity_minutes(profile)
 st.sidebar.caption("Market is checked every minute. A new high-quality setup on a newly completed 15M candle can be published immediately, even while another signal is active.")
-st.sidebar.caption("One Rule-Based Trend strategy only. High-quality score threshold starts at 85/100; new valid setups can replace an active signal immediately.")
+st.sidebar.caption("One Rule-Based Trend strategy only. Minimum score is 40/100; every valid Rule-Based Trend setup scoring 40 or higher can be published immediately.")
 st.sidebar.caption("No daily quota. Repeated 1M price changes cannot create repeated alerts from the same 15M setup.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. No CHoCH/BOS, MACD, or separate profile strategy generates or confirms signals.")
 st.sidebar.caption(f"All profiles use the same Rule-Based Trend rules and 15M / 1M sequence only; minimum score {min_score}/100.")
