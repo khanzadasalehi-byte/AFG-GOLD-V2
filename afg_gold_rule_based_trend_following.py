@@ -531,8 +531,9 @@ api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
-# Production Telegram delivery is enabled; duplicate protection is enforced by telegram_outbox.signal_key.
-TEST_TELEGRAM_ENABLED = True
+# Telegram delivery is handled only by the GitHub Actions Scanner.
+# The website remains display-only to prevent duplicate Telegram messages.
+TEST_TELEGRAM_ENABLED = False
 
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
