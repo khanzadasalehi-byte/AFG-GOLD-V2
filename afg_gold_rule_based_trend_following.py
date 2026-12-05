@@ -1125,11 +1125,20 @@ def supabase_update_outbox(signal_key, values):
 
 
 def telegram_outbox_send(signal_key, message):
-    """Insert a unique outbox row first; send only when this call created it."""
+    """Claim one signal_key atomically; retry only confirmed FAILED deliveries.
+
+    SENT/PENDING/UNKNOWN rows are never resent. UNKNOWN means Telegram may have
+    accepted the message, so retrying could create a duplicate.
+    """
     if not supabase_ready() or not supabase_service_role_key:
         return False, "Supabase service-role credential unavailable; safe Telegram delivery is blocked."
     if not signal_key:
         return False, "Missing persisted signal key; Telegram delivery is blocked."
+    # A signal without its persisted database number must never be announced.
+    import re
+    number_match = re.search(r"(?m)^Signal Number: #([0-9]+)\s*$", str(message))
+    if not number_match:
+        return False, "Missing persisted signal number; Telegram delivery is blocked."
     base = f"{supabase_url}/rest/v1/telegram_outbox"
     now = datetime.now(timezone.utc).isoformat()
     try:
@@ -1148,9 +1157,27 @@ def telegram_outbox_send(signal_key, message):
             )
         inserted = ins.json()
         if not isinstance(inserted, list) or not inserted:
-            return False, "This signal already has an outbox record; duplicate Telegram send prevented."
+            # A definite Telegram rejection is safe to retry. Claim FAILED with
+            # one conditional UPDATE so the website and scanner cannot both win.
+            retry = requests.patch(
+                base,
+                params={"signal_key": f"eq.{signal_key}", "status": "eq.FAILED"},
+                json={"status": "PENDING", "error": None,
+                      "telegram_message_id": None, "sent_at": None,
+                      "updated_at": now},
+                headers=supabase_service_headers("return=representation"),
+                timeout=15,
+            )
+            if not retry.ok:
+                raise RuntimeError(
+                    f"Supabase failed-delivery claim failed ({retry.status_code}): "
+                    f"{retry.text[:1000]}"
+                )
+            claimed = retry.json()
+            if not isinstance(claimed, list) or not claimed:
+                return False, "This signal is already SENT, PENDING, or UNKNOWN; duplicate send prevented."
     except Exception as exc:
-        return False, f"Telegram outbox insert failed; message was not sent: {exc}"
+        return False, f"Telegram outbox claim failed; message was not sent: {exc}"
 
     try:
         ok, result = send_telegram(message)
@@ -1287,8 +1314,10 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
     profile = str(signal.get("profile", "Intraday"))
     profile_label = {"Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
+    signal_number = signal.get("signal_number")
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
+        f"Signal Number: #{signal_number if signal_number is not None else 'MISSING'}\n"
         f"Trading Style: {profile_label}\n"
         f"Setup Type: {str(signal.get('setup_type', 'TREND')).upper()}\n"
         f"Symbol: XAU/USD\nDirection: {side}\n"
@@ -1556,6 +1585,7 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=valid_minutes)
         st.session_state["active_signal_key"] = make_signal_key(profile, signal["side"], signal["candle_time"]) if signal["side"] in ("BUY", "SELL") else None
     if recovered_snapshot:
+        signal["signal_number"] = recovered_snapshot.get("signal_number")
         st.session_state["active_signal_key"] = recovered_snapshot["signal_key"]
         st.session_state["signal_trade_opened_at"] = recovered_snapshot.get("trade_opened_at")
         st.session_state["signal_generated_at"] = pd.Timestamp(recovered_snapshot["generated_at"]).to_pydatetime()
@@ -1921,6 +1951,7 @@ if profile in ("Scalping", "Intraday", "Swing"):
                 st.session_state["_afg_btc_active_signal_key"] = _btc_persisted["signal_key"]
                 st.session_state["_afg_btc_trade_opened_at"] = _btc_persisted.get("trade_opened_at")
             elif _btc_recovered:
+                btc_signal["signal_number"] = _btc_recovered.get("signal_number")
                 st.session_state["_afg_btc_active_signal_key"] = _btc_recovered["signal_key"]
                 st.session_state["_afg_btc_trade_opened_at"] = _btc_recovered.get("trade_opened_at")
                 st.session_state["_afg_btc_signal_generated_at"] = pd.Timestamp(_btc_recovered["generated_at"]).to_pydatetime()
