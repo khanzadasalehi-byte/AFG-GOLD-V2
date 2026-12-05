@@ -2,15 +2,15 @@
   "last_gold_candle": "2026-12-05T15:15:00+00:00",
   "signals": {
     "BTC/USD": {
-      "key": "SELL|2026-12-05T16:33:00+00:00",
-      "side": "SELL",
-      "candle_time": "2026-12-05T16:15:00+00:00",
-      "trigger_candle_time": "2026-12-05T16:33:00+00:00",
-      "signal_number": 1,
+      "key": "BUY|2026-12-05T16:57:00+00:00",
+      "side": "BUY",
+      "candle_time": "2026-12-05T16:30:00+00:00",
+      "trigger_candle_time": "2026-12-05T16:57:00+00:00",
+      "signal_number": 2,
       "grade": "B",
-      "telegram_message_id": 532,
-      "sent_at": "2026-12-05T16:35:54.007677+00:00"
+      "telegram_message_id": 533,
+      "sent_at": "2026-12-05T16:59:51.232201+00:00"
     }
   },
-  "next_signal_number": 2
+  "next_signal_number": 3
 }
