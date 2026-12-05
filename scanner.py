@@ -240,7 +240,9 @@ def build_signal(m1_df, m15_df, asset):
         "price": price, "entry_low": price - 0.12 * volatility,
         "entry_high": price + 0.12 * volatility, "sl": sl, "tps": tps,
         "rr": f"1:{calculate_target_rrs(price, sl, tps)[1]:.2f}",
-        "candle_time": b.index[-2].isoformat(), "rsi": float(x.rsi), "adx": float(x.adx),
+        "candle_time": b.index[-2].isoformat(),
+        "trigger_candle_time": x.name.isoformat(),
+        "rsi": float(x.rsi), "adx": float(x.adx),
         "atr": volatility, "support_level": support, "resistance_level": resistance,
     }
 
@@ -253,6 +255,7 @@ def build_telegram_message(signal, asset):
     return "\n".join([
         "🇦🇫 AFG GOLD — RULE-BASED TREND SIGNAL",
         f"Symbol: {asset}",
+        f"Signal Number: #{signal['signal_number']}",
         f"Direction: {signal['side']}",
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}",
         f"Session: {signal['session']}",
@@ -312,6 +315,12 @@ def main():
 
     state = read_state()
     state.setdefault("signals", {})
+    existing_numbers = [
+        int(item.get("signal_number", 0))
+        for item in state["signals"].values()
+        if isinstance(item, dict) and str(item.get("signal_number", "")).isdigit()
+    ]
+    state.setdefault("next_signal_number", max(existing_numbers, default=0) + 1)
     sent_count = 0
     errors = []
 
@@ -324,33 +333,52 @@ def main():
                 print(f"{asset}: no qualifying Rule-Based Trend setup.")
                 continue
 
-            key = f"{signal['side']}|{signal['candle_time']}"
+            # Identify a setup by direction and the completed 1M trigger candle.
+            # Re-running on the same trigger candle is a duplicate; a later valid
+            # trigger candle in the same direction is a new opportunity.
+            key = f"{signal['side']}|{signal['trigger_candle_time']}"
             previous = state["signals"].get(asset, {})
             if previous.get("key") == key:
-                print(f"{asset}: duplicate setup already notified; blocked.")
+                print(f"{asset}: exact same setup already notified; duplicate blocked.")
                 continue
-            # Migrate the legacy XAU-only state key from the previous scanner
-            # to avoid repeating the exact candle that was already alerted.
+
+            # One-time migration guard for the previous scanner key (side|15M candle).
+            old_key = f"{signal['side']}|{signal['candle_time']}"
+            if previous.get("key") == old_key:
+                previous["key"] = key
+                previous["trigger_candle_time"] = signal["trigger_candle_time"]
+                state["signals"][asset] = previous
+                print(f"{asset}: same already-notified 15M setup migrated; duplicate blocked once.")
+                continue
+
+            # Migrate the legacy XAU-only state key from the previous scanner.
             legacy_candle = state.get("last_gold_candle") if asset == "XAU/USD" else None
             if legacy_candle and legacy_candle == signal["candle_time"]:
                 state["signals"][asset] = {
                     "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
+                    "trigger_candle_time": signal["trigger_candle_time"],
                     "grade": signal["grade"], "sent_at": "migrated-existing-alert",
                 }
-                print(f"{asset}: previous scanner already alerted this candle; legacy duplicate blocked.")
+                state.pop("last_gold_candle", None)
+                print(f"{asset}: previous scanner already alerted this candle; legacy duplicate blocked once.")
                 continue
 
-            # A changed direction or a later completed 15M candle is a new setup.
-            # It is notified immediately on this scheduled scan; no TP/SL/expiry wait.
+            # New direction or a later valid 1M trigger candle is a new opportunity.
+            # No TP/SL/expiry wait is imposed.
+            signal_number = int(state.get("next_signal_number", 1))
+            signal["signal_number"] = signal_number
             message = build_telegram_message(signal, asset)
             result = send_telegram(message)
             state["signals"][asset] = {
                 "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
-                "grade": signal["grade"], "telegram_message_id": result.get("message_id"),
+                "trigger_candle_time": signal["trigger_candle_time"],
+                "signal_number": signal_number, "grade": signal["grade"],
+                "telegram_message_id": result.get("message_id"),
                 "sent_at": datetime.now(timezone.utc).isoformat(),
             }
+            state["next_signal_number"] = signal_number + 1
             sent_count += 1
-            print(f"{asset}: Telegram alert sent; previous active setup superseded by latest valid setup.")
+            print(f"{asset}: Telegram alert #{signal_number} sent; previous active setup superseded by latest valid setup.")
         except Exception as exc:
             errors.append(f"{asset}: {exc}")
             print(f"{asset} scan error: {exc}", file=sys.stderr)
