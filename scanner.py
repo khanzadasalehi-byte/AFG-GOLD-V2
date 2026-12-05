@@ -1,293 +1,218 @@
-"""AFG GOLD standalone GitHub Actions scanner.
+"""AFG GOLD Telegram notifier.
 
-Intraday Rule-Based Trend Following scanner for XAU/USD and BTC/USD.
-Uses completed 1M + 15M candles, six weighted checks, minimum score 40,
-minimum ADX 20, and A+/A/B/C grades. Telegram delivery belongs to this
-scanner only; the Streamlit dashboard must have its Telegram publisher disabled.
+The Streamlit website remains the signal producer and stores immutable signal
+snapshots in Supabase. This GitHub Actions scanner only reads those saved rows
+and sends the matching Telegram notification. It never calculates or creates
+a separate trading signal.
 """
-import json
 import os
-import sys
-from datetime import datetime, timezone
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-import numpy as np
-import pandas as pd
 import requests
 
-API_URL = "https://api.twelvedata.com/time_series"
-STATE_FILE = Path(".afg_gold_scanner_state.json")
-MIN_SCORE = 40
-MIN_ADX = 20
-USE_SESSION_FILTER = True
-OUTPUT_SIZE_1M = 500
-OUTPUT_SIZE_15M = 300
-TIMEOUT = 25
-ASSETS = ("XAU/USD", "BTC/USD")
+TIMEOUT = 20
+LOOKBACK_MINUTES = 20
+ALLOCATIONS = (50, 30, 20)
+ALLOWED_ASSETS = {"XAU/USD", "BTC/USD"}
+ALLOWED_PROFILES = {"Scalping", "Intraday", "Swing"}
 
 
-def ema(series, n):
-    return series.ewm(span=n, adjust=False).mean()
+def required_env(name):
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing GitHub Actions secret: {name}")
+    return value
 
 
-def atr(df, n=14):
-    prev_close = df["close"].shift(1)
-    tr = pd.concat([
-        df["high"] - df["low"],
-        (df["high"] - prev_close).abs(),
-        (df["low"] - prev_close).abs(),
-    ], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
+SUPABASE_URL = required_env("SUPABASE_URL").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = required_env("SUPABASE_SERVICE_ROLE_KEY")
+TELEGRAM_BOT_TOKEN = required_env("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID = required_env("TELEGRAM_CHAT_ID")
 
 
-def rsi(series, n=14):
-    """Match the Streamlit engine, including one-sided momentum series."""
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    result = 100 - (100 / (1 + rs))
-    result = result.mask((loss == 0) & (gain > 0), 100.0)
-    result = result.mask((gain == 0) & (loss > 0), 0.0)
-    return result
-
-
-def adx(df, n=14):
-    up = df["high"].diff()
-    down = -df["low"].diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-    average_range = atr(df, n).replace(0, np.nan)
-    plus_di = 100 * plus_dm.ewm(alpha=1 / n, adjust=False).mean() / average_range
-    minus_di = 100 * minus_dm.ewm(alpha=1 / n, adjust=False).mean() / average_range
-    dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
-    return dx.ewm(alpha=1 / n, adjust=False).mean()
-
-
-def add_indicators(df):
-    df = df.copy()
-    for n in (20, 50, 200):
-        df[f"ema{n}"] = ema(df["close"], n)
-    df["rsi"] = rsi(df["close"])
-    df["atr"] = atr(df)
-    df["adx"] = adx(df)
-    required = ["open", "high", "low", "close", "ema20", "ema50", "ema200", "rsi", "atr", "adx"]
-    return df.dropna(subset=required).copy()
-
-
-def fetch_candles(api_key, symbol, interval, outputsize):
-    params = {
-        "symbol": symbol, "interval": interval, "outputsize": outputsize,
-        "apikey": api_key, "format": "JSON", "timezone": "UTC",
+def supabase_headers(prefer=None):
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Content-Type": "application/json",
     }
-    response = requests.get(API_URL, params=params, timeout=TIMEOUT)
+    # Legacy service_role JWT keys need Authorization. New sb_secret_* keys
+    # are opaque API keys and must not be sent as Bearer tokens.
+    if SUPABASE_SERVICE_ROLE_KEY.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {SUPABASE_SERVICE_ROLE_KEY}"
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def supabase_get_recent_active_signals():
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=LOOKBACK_MINUTES)).isoformat()
+    response = requests.get(
+        f"{SUPABASE_URL}/rest/v1/signals",
+        params={
+            "select": "*",
+            "status": "eq.ACTIVE",
+            "generated_at": f"gte.{cutoff}",
+            "order": "generated_at.asc",
+            "limit": "100",
+        },
+        headers=supabase_headers(),
+        timeout=TIMEOUT,
+    )
     response.raise_for_status()
-    payload = response.json()
-    if "values" not in payload:
-        message = payload.get("message") or payload.get("code") or str(payload)
-        raise RuntimeError(f"Twelve Data {symbol} {interval}: {message}")
-    df = pd.DataFrame(payload["values"])
-    for col in ("open", "high", "low", "close"):
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-    df["datetime"] = pd.to_datetime(df["datetime"], utc=True, errors="coerce")
-    df = df.dropna(subset=["datetime", "open", "high", "low", "close"])
-    return df.sort_values("datetime").set_index("datetime")
-
-
-def market_session(now_utc):
-    london = now_utc.astimezone(ZoneInfo("Europe/London"))
-    new_york = now_utc.astimezone(ZoneInfo("America/New_York"))
-    tokyo = now_utc.astimezone(ZoneInfo("Asia/Tokyo"))
-    asia_open = 9 <= tokyo.hour < 18
-    london_open = 8 <= london.hour < 17
-    ny_open = 8 <= new_york.hour < 17
-    if london_open and ny_open:
-        return "London–New York Overlap", True
-    if london_open:
-        return "London", True
-    if ny_open:
-        return "New York", True
-    if asia_open:
-        return "Asia", True
-    return "Asia", False
-
-
-def gold_market_is_open(now_utc):
-    ny = now_utc.astimezone(ZoneInfo("America/New_York"))
-    if ny.weekday() == 5 or (ny.weekday() == 4 and ny.hour >= 17) or (ny.weekday() == 6 and ny.hour < 18):
-        return False, "WEEKEND MARKET CLOSURE"
-    if ny.weekday() < 5 and ny.hour == 17:
-        return False, "DAILY MAINTENANCE WINDOW"
-    return True, "MARKET OPEN"
-
-
-def calculate_target_rrs(entry, stop, targets):
-    risk = abs(float(entry) - float(stop))
-    if not np.isfinite(risk) or risk <= 0:
-        raise ValueError("Invalid stop distance; cannot calculate targets.")
-    return [abs(float(target) - float(entry)) / risk for target in targets]
-
-
-def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
-    risk = abs(float(entry) - float(stop))
-    atr_value = max(float(atr_value), 1e-9)
-    if not np.isfinite(risk) or risk <= 0:
-        raise ValueError("Cannot calculate targets without valid stop distance.")
-    floors = [max(1.0 * risk, 0.8 * atr_value), max(1.8 * risk, 1.6 * atr_value), max(2.7 * risk, 2.5 * atr_value)]
-    caps = [max(1.8 * risk, 1.5 * atr_value), max(2.8 * risk, 2.5 * atr_value), max(4.0 * risk, 3.8 * atr_value)]
-    levels = []
-    for value in structural_levels or ():
-        try:
-            value = float(value)
-            distance = (value - float(entry)) * int(direction)
-            if np.isfinite(value) and distance > 0:
-                levels.append(distance)
-        except (TypeError, ValueError):
-            continue
-    levels.sort()
-    distances = []
-    for i, floor in enumerate(floors):
-        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
-        cap = max(caps[i], floor)
-        structural = next((d for d in levels if floor <= d <= cap), None)
-        distances.append(structural if structural is not None else floor)
-    return [float(entry) + int(direction) * d for d in distances]
-
-
-def grade_for_score(score):
-    return "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C" if score >= 40 else "—"
-
-
-def build_signal(m1_df, m15_df, asset):
-    """Rule-Based Trend checks on completed 1M and 15M candles only."""
-    a, b = add_indicators(m1_df), add_indicators(m15_df)
-    if min(len(a), len(b)) < 5:
-        raise ValueError("Not enough historical 1M/15M candles for indicator calculations.")
-
-    x, previous = a.iloc[-2], a.iloc[-3]
-    trend = b.iloc[-2]
-    now = datetime.now(timezone.utc)
-    session, in_session = market_session(now)
-    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-
-    long_checks = {
-        "15M bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
-        "1M EMA alignment": x.ema20 > x.ema50,
-        "ADX trend strength": x.adx >= MIN_ADX,
-        "RSI bullish momentum": 50 <= x.rsi <= 72,
-        "Bullish candle confirmation": x.close > x.open and x.close > previous.high,
-        "Price above 1M EMA20": x.close > x.ema20,
-    }
-    short_checks = {
-        "15M bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
-        "1M EMA alignment": x.ema20 < x.ema50,
-        "ADX trend strength": x.adx >= MIN_ADX,
-        "RSI bearish momentum": 28 <= x.rsi <= 50,
-        "Bearish candle confirmation": x.close < x.open and x.close < previous.low,
-        "Price below 1M EMA20": x.close < x.ema20,
-    }
-    weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
-
-    def weighted_score(rules):
-        return sum(w for w, passed in zip(weights, rules.values()) if passed) / sum(weights) * 100
-
-    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
-    side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
-    checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-    score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
-
-    if USE_SESSION_FILTER and not in_session:
-        side = "WAIT"
-    if not market_open:
-        side = "WAIT"
-    if score < MIN_SCORE or not checks:
-        side = "WAIT"
-    if side == "WAIT":
-        score = 0
-
-    price, volatility = float(x.close), float(x.atr)
-    if not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("ATR could not be calculated.")
-
-    closed = a.iloc[:-1]
-    risk_candles = closed.iloc[-20:]
-    if len(risk_candles) < 5:
-        raise ValueError("Not enough completed candles for market structure.")
-    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
-    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
-    below = [v for v in pivot_lows[-30:] if v < price]
-    above = [v for v in pivot_highs[-30:] if v > price]
-    support = max(below) if below else float(risk_candles["low"].tail(12).min())
-    resistance = min(above) if above else float(risk_candles["high"].tail(12).max())
-
-    if side == "BUY":
-        swing = float(closed["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        sl, direction = price - risk, 1
-    elif side == "SELL":
-        swing = float(closed["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        sl, direction = price + risk, -1
-    else:
-        return {
-            "side": "WAIT", "score": 0, "grade": "—", "session": session,
-            "price": price, "candle_time": b.index[-2].isoformat(),
-            "trigger_candle_time": x.name.isoformat(),
-            "reason": market_state if not market_open else "WAIT",
-        }
-
-    target_levels = [v for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)]
-    tps = adaptive_targets(price, sl, direction, volatility, target_levels)
-    grade = grade_for_score(score)
-    return {
-        "side": side, "score": score, "grade": grade, "session": session,
-        "price": price, "entry_low": price - 0.12 * volatility,
-        "entry_high": price + 0.12 * volatility, "sl": sl, "tps": tps,
-        "rr": f"1:{calculate_target_rrs(price, sl, tps)[1]:.2f}",
-        "candle_time": b.index[-2].isoformat(),
-        "trigger_candle_time": x.name.isoformat(),
-        "rsi": float(x.rsi), "adx": float(x.adx),
-        "atr": volatility, "support_level": support, "resistance_level": resistance,
-    }
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise RuntimeError("Supabase returned an invalid signals response.")
+    return rows
 
 
 def fmt(value):
+    if value is None:
+        return "—"
     return f"{float(value):,.2f}"
 
 
-def build_telegram_message(signal, asset):
-    return "\n".join([
-        "🇦🇫 AFG GOLD — RULE-BASED TREND SIGNAL",
+def format_rr(entry, stop, target):
+    risk = abs(float(entry) - float(stop))
+    if risk <= 0:
+        raise ValueError("Stored signal has an invalid entry/stop distance.")
+    reward = abs(float(target) - float(entry))
+    return f"1:{reward / risk:.2f}"
+
+
+def local_generated_time(value):
+    stamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(ZoneInfo("Asia/Kabul")).strftime("%Y-%m-%d %I:%M %p")
+
+
+def build_website_style_message(signal):
+    """Render the saved Supabase values in the same order as the website card."""
+    asset = str(signal.get("asset", "")).upper()
+    profile = str(signal.get("profile", ""))
+    side = str(signal.get("direction", "")).upper()
+    entry_type = str(signal.get("entry_type", "MARKET")).upper()
+
+    if asset not in ALLOWED_ASSETS:
+        raise ValueError(f"Unsupported asset in saved signal: {asset}")
+    if profile not in ALLOWED_PROFILES:
+        raise ValueError(f"Unsupported profile in saved signal: {profile}")
+    if side not in ("BUY", "SELL"):
+        raise ValueError(f"Signal direction is not BUY/SELL: {side}")
+    if entry_type not in ("LIMIT", "MARKET"):
+        raise ValueError(f"Unsupported saved entry type: {entry_type}")
+
+    entry = float(signal["entry_price"])
+    stop = float(signal["stop_loss"])
+    targets = [float(signal["tp1"]), float(signal["tp2"]), float(signal["tp3"])]
+    score = int(round(float(signal["score"])))
+    grade = str(signal.get("grade") or "—")
+    risk_label = str(signal.get("risk_level") or "—")
+    session = str(signal.get("session") or "—")
+    signal_number = signal.get("signal_number")
+    if signal_number is None:
+        raise ValueError("Saved signal has no signal_number; Telegram send blocked.")
+
+    if entry_type == "LIMIT":
+        low = float(signal["zone_low"])
+        high = float(signal["zone_high"])
+        if low > high:
+            raise ValueError("Saved LIMIT zone is invalid.")
+        entry_display = f"{fmt(low)} — {fmt(high)}"
+        entry_note = f"LIMIT ENTRY ZONE · midpoint {fmt(entry)}"
+        ai_status = "WAIT FOR ENTRY ZONE" if not signal.get("trade_opened_at") else "ACTIVE SIGNAL — NEW SETUP CAN REPLACE NOW"
+    else:
+        entry_display = fmt(entry)
+        entry_note = "Twelve Data live quote captured at publication"
+        ai_status = "ACTIVE SIGNAL — NEW SETUP CAN REPLACE NOW" if signal.get("trade_opened_at") else "ACTIVE UNTIL NEXT VALID SETUP"
+
+    rr_values = [format_rr(entry, stop, target) for target in targets]
+    rr_display = rr_values[1]
+    reason = (
+        "Rule-Based Trend conditions aligned"
+        if score >= 85
+        else "Rule-Based Trend setup confirmed"
+    )
+    symbol = "XAUUSD" if asset == "XAU/USD" else "BTC/USD"
+    profile_label = profile.upper()
+    generated = local_generated_time(signal["generated_at"])
+
+    lines = [
+        f"🇦🇫 AFG GOLD — {entry_type} ENTRY",
+        f"Trading Style: {profile_label}",
+        "Setup Type: TREND",
         f"Symbol: {asset}",
-        f"Signal Number: #{signal['signal_number']}",
-        f"Direction: {signal['side']}",
-        f"Score: {signal['score']}/100 | Grade: {signal['grade']}",
-        f"Session: {signal['session']}",
-        "",
-        f"Entry Zone: {fmt(signal['entry_low'])} — {fmt(signal['entry_high'])}",
-        f"Stop Loss: {fmt(signal['sl'])}",
-        f"TP1: {fmt(signal['tps'][0])}",
-        f"TP2: {fmt(signal['tps'][1])}",
-        f"TP3: {fmt(signal['tps'][2])}",
-        f"Risk/Reward (TP2): {signal['rr']}",
-        f"RSI: {signal['rsi']:.1f} | ADX: {signal['adx']:.1f}",
-        f"Completed 15M candle: {signal['candle_time']}",
-        "Engine: Rule-Based Trend Following only",
+        f"Direction: {side}",
+        f"Signal Number: #{signal_number}",
+        f"{symbol} · {session} · SIGNAL #{signal_number} · R:R {rr_display}",
+        f"{grade} — SCORE: {score}/100 — {risk_label}",
+        f"📊 TRENDING · ⏱ {reason}",
+        f"⏳ AI SAYS: {ai_status}",
+        "COUNTDOWN: ACTIVE",
+        "UNTIL THE NEXT VALID STRATEGY SETUP",
+        f"GENERATED (KABUL): {generated}",
+        f"{entry_type} ENTRY PRICE: {entry_display}",
+        entry_note,
+        f"STOP LOSS: {fmt(stop)}",
+        "🎯 3-TARGET PROFIT SYSTEM",
+    ]
+
+    for index, (target, allocation, rr) in enumerate(
+        zip(targets, ALLOCATIONS, rr_values), start=1
+    ):
+        lines.append(
+            f"TP{index} · {allocation}% · R:R {rr} · {fmt(target)}"
+        )
+
+    lines.extend([
+        f"INVALIDATION: {fmt(stop)}",
+        "One entry plan only · No broker order is placed automatically.",
+        "Signal remains active until a new valid strategy setup replaces it.",
+        "Not financial advice. Verify price and risk before trading.",
     ])
+    return "\n".join(lines)
+
+
+def claim_outbox_row(signal_key):
+    """Atomically claim this signal once; a duplicate claim must never send."""
+    response = requests.post(
+        f"{SUPABASE_URL}/rest/v1/telegram_outbox",
+        params={"on_conflict": "signal_key"},
+        json={
+            "signal_key": signal_key,
+            "status": "PENDING",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        },
+        headers=supabase_headers("resolution=ignore-duplicates,return=representation"),
+        timeout=TIMEOUT,
+    )
+    response.raise_for_status()
+    inserted = response.json()
+    return isinstance(inserted, list) and bool(inserted)
+
+
+def update_outbox(signal_key, values):
+    response = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/telegram_outbox",
+        params={"signal_key": f"eq.{signal_key}"},
+        json=values,
+        headers=supabase_headers("return=minimal"),
+        timeout=TIMEOUT,
+    )
+    response.raise_for_status()
 
 
 def send_telegram(message):
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        raise RuntimeError("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID GitHub secret.")
     response = requests.post(
-        f"https://api.telegram.org/bot{token}/sendMessage",
-        data={"chat_id": chat_id, "text": message, "disable_web_page_preview": True},
-        timeout=20,
+        f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+        data={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "text": message,
+            "disable_web_page_preview": True,
+        },
+        timeout=TIMEOUT,
     )
     response.raise_for_status()
     payload = response.json()
@@ -296,101 +221,75 @@ def send_telegram(message):
     return payload.get("result", {})
 
 
-def read_state():
-    if not STATE_FILE.exists():
-        return {}
+def deliver_signal(signal):
+    signal_key = str(signal.get("signal_key") or "").strip()
+    if not signal_key:
+        raise ValueError("Saved signal has no signal_key; Telegram send blocked.")
+
+    message = build_website_style_message(signal)
+    if not claim_outbox_row(signal_key):
+        print(
+            f"{signal.get('asset')} {signal.get('profile')} "
+            f"#{signal.get('signal_number')}: already claimed; duplicate blocked."
+        )
+        return False
+
     try:
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def write_state(state):
-    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
-
-
-def scan_asset(api_key, asset):
-    m1 = fetch_candles(api_key, asset, "1min", OUTPUT_SIZE_1M)
-    m15 = fetch_candles(api_key, asset, "15min", OUTPUT_SIZE_15M)
-    return build_signal(m1, m15, asset)
+        result = send_telegram(message)
+        update_outbox(signal_key, {
+            "status": "SENT",
+            "error": None,
+            "telegram_message_id": result.get("message_id"),
+            "sent_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        print(
+            f"Telegram sent: {signal.get('asset')} / {signal.get('profile')} "
+            f"/ {signal.get('direction')} / #{signal.get('signal_number')}."
+        )
+        return True
+    except requests.exceptions.Timeout as exc:
+        # Delivery is ambiguous after a timeout. Never auto-send again.
+        update_outbox(signal_key, {
+            "status": "UNKNOWN",
+            "error": f"Telegram timeout; delivery ambiguous; resend blocked: {exc}",
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        print(f"Telegram delivery UNKNOWN for signal {signal_key}; resend blocked.")
+        return False
+    except Exception as exc:
+        update_outbox(signal_key, {
+            "status": "FAILED",
+            "error": str(exc)[:1000],
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        })
+        print(f"Telegram delivery failed for signal {signal_key}: {exc}")
+        return False
 
 
 def main():
-    api_key = os.getenv("TWELVE_DATA_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("Missing TWELVE_DATA_API_KEY GitHub secret.")
-
-    state = read_state()
-    state.setdefault("signals", {})
-    existing_numbers = [
-        int(item.get("signal_number", 0))
-        for item in state["signals"].values()
-        if isinstance(item, dict) and str(item.get("signal_number", "")).isdigit()
-    ]
-    state.setdefault("next_signal_number", max(existing_numbers, default=0) + 1)
-    sent_count = 0
-    errors = []
-
-    for asset in ASSETS:
+    rows = supabase_get_recent_active_signals()
+    sent = 0
+    for signal in rows:
         try:
-            signal = scan_asset(api_key, asset)
-            print(f"{asset}: side={signal['side']} score={signal['score']} grade={signal['grade']} candle={signal['candle_time']}")
-            if signal["side"] == "WAIT":
-                print(f"{asset}: no qualifying Rule-Based Trend setup.")
+            if signal.get("asset") not in ALLOWED_ASSETS:
                 continue
-
-            key = f"{signal['side']}|{signal['trigger_candle_time']}"
-            previous = state["signals"].get(asset, {})
-            if previous.get("key") == key:
-                print(f"{asset}: exact same setup already notified; duplicate blocked.")
+            if signal.get("profile") not in ALLOWED_PROFILES:
                 continue
-
-            old_key = f"{signal['side']}|{signal['candle_time']}"
-            if previous.get("key") == old_key:
-                previous["key"] = key
-                previous["trigger_candle_time"] = signal["trigger_candle_time"]
-                state["signals"][asset] = previous
-                print(f"{asset}: same already-notified 15M setup migrated; duplicate blocked once.")
+            if signal.get("direction") not in ("BUY", "SELL"):
                 continue
-
-            legacy_candle = state.get("last_gold_candle") if asset == "XAU/USD" else None
-            if legacy_candle and legacy_candle == signal["candle_time"]:
-                state["signals"][asset] = {
-                    "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
-                    "trigger_candle_time": signal["trigger_candle_time"],
-                    "grade": signal["grade"], "sent_at": "migrated-existing-alert",
-                }
-                state.pop("last_gold_candle", None)
-                print(f"{asset}: previous scanner already alerted this candle; legacy duplicate blocked once.")
-                continue
-
-            signal_number = int(state.get("next_signal_number", 1))
-            signal["signal_number"] = signal_number
-            message = build_telegram_message(signal, asset)
-            result = send_telegram(message)
-            state["signals"][asset] = {
-                "key": key, "side": signal["side"], "candle_time": signal["candle_time"],
-                "trigger_candle_time": signal["trigger_candle_time"],
-                "signal_number": signal_number, "grade": signal["grade"],
-                "telegram_message_id": result.get("message_id"),
-                "sent_at": datetime.now(timezone.utc).isoformat(),
-            }
-            state["next_signal_number"] = signal_number + 1
-            sent_count += 1
-            print(f"{asset}: Telegram alert #{signal_number} sent; previous active setup superseded by latest valid setup.")
+            if deliver_signal(signal):
+                sent += 1
         except Exception as exc:
-            errors.append(f"{asset}: {exc}")
-            print(f"{asset} scan error: {exc}", file=sys.stderr)
-
-    write_state(state)
-    print(f"Scanner finished. Telegram alerts sent: {sent_count}.")
-    if errors:
-        raise RuntimeError("One or more asset scans failed: " + " | ".join(errors))
+            print(
+                "Signal skipped safely "
+                f"({signal.get('asset')} / {signal.get('profile')}): {exc}"
+            )
+    print(
+        f"Notifier finished. Recent active signals checked: {len(rows)}. "
+        f"Telegram messages sent: {sent}."
+    )
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"SCANNER ERROR: {exc}", file=sys.stderr)
-        raise
+    main()
