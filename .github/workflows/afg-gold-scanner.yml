@@ -1,4 +1,4 @@
-name: AFG Gold Telegram Notifier
+name: AFG Gold Independent Market Scanner
 
 on:
   schedule:
@@ -9,12 +9,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: afg-gold-telegram-notifier
+  group: afg-gold-independent-scanner
   cancel-in-progress: false
 
 jobs:
-  notify:
+  scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,11 +27,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install notifier dependency
-        run: pip install requests
+      - name: Install scanner dependencies
+        run: python -m pip install --upgrade pip requests pandas numpy
 
-      - name: Send Telegram notifications for website signals
+      - name: Run independent market scanner
         env:
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
