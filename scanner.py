@@ -1,9 +1,9 @@
 """AFG GOLD standalone GitHub Actions scanner.
 
-Uses the same single Rule-Based Trend Following engine as the latest
-Streamlit source: completed 1M + 15M candles, six weighted checks,
-minimum score 40, and A+/A/B/C grades. No 4H data or alternate strategy.
-Scans XAU/USD and BTC/USD independently and sends Telegram alerts for both.
+Intraday Rule-Based Trend Following scanner for XAU/USD and BTC/USD.
+Uses completed 1M + 15M candles, six weighted checks, minimum score 40,
+minimum ADX 20, and A+/A/B/C grades. Telegram delivery belongs to this
+scanner only; the Streamlit dashboard must have its Telegram publisher disabled.
 """
 import json
 import os
@@ -19,7 +19,7 @@ import requests
 API_URL = "https://api.twelvedata.com/time_series"
 STATE_FILE = Path(".afg_gold_scanner_state.json")
 MIN_SCORE = 40
-MIN_ADX = 16
+MIN_ADX = 20
 USE_SESSION_FILTER = True
 OUTPUT_SIZE_1M = 500
 OUTPUT_SIZE_15M = 300
@@ -42,11 +42,15 @@ def atr(df, n=14):
 
 
 def rsi(series, n=14):
+    """Match the Streamlit engine, including one-sided momentum series."""
     delta = series.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
-    return 100 - (100 / (1 + rs))
+    result = 100 - (100 / (1 + rs))
+    result = result.mask((loss == 0) & (gain > 0), 100.0)
+    result = result.mask((gain == 0) & (loss > 0), 0.0)
+    return result
 
 
 def adx(df, n=14):
@@ -156,12 +160,11 @@ def grade_for_score(score):
 
 
 def build_signal(m1_df, m15_df, asset):
-    """Port of latest Streamlit build_signal: one Rule-Based Trend engine only."""
+    """Rule-Based Trend checks on completed 1M and 15M candles only."""
     a, b = add_indicators(m1_df), add_indicators(m15_df)
     if min(len(a), len(b)) < 5:
         raise ValueError("Not enough historical 1M/15M candles for indicator calculations.")
 
-    # Match Streamlit: evaluate the latest completed 1M and 15M candles.
     x, previous = a.iloc[-2], a.iloc[-3]
     trend = b.iloc[-2]
     now = datetime.now(timezone.utc)
@@ -229,8 +232,12 @@ def build_signal(m1_df, m15_df, asset):
         risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
         sl, direction = price + risk, -1
     else:
-        return {"side": "WAIT", "score": 0, "grade": "—", "session": session,
-                "price": price, "candle_time": b.index[-2].isoformat(), "reason": market_state if not market_open else "WAIT"}
+        return {
+            "side": "WAIT", "score": 0, "grade": "—", "session": session,
+            "price": price, "candle_time": b.index[-2].isoformat(),
+            "trigger_candle_time": x.name.isoformat(),
+            "reason": market_state if not market_open else "WAIT",
+        }
 
     target_levels = [v for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)]
     tps = adaptive_targets(price, sl, direction, volatility, target_levels)
@@ -324,7 +331,6 @@ def main():
     sent_count = 0
     errors = []
 
-    # Scan both assets independently. A BTC error does not suppress a valid gold alert.
     for asset in ASSETS:
         try:
             signal = scan_asset(api_key, asset)
@@ -333,16 +339,12 @@ def main():
                 print(f"{asset}: no qualifying Rule-Based Trend setup.")
                 continue
 
-            # Identify a setup by direction and the completed 1M trigger candle.
-            # Re-running on the same trigger candle is a duplicate; a later valid
-            # trigger candle in the same direction is a new opportunity.
             key = f"{signal['side']}|{signal['trigger_candle_time']}"
             previous = state["signals"].get(asset, {})
             if previous.get("key") == key:
                 print(f"{asset}: exact same setup already notified; duplicate blocked.")
                 continue
 
-            # One-time migration guard for the previous scanner key (side|15M candle).
             old_key = f"{signal['side']}|{signal['candle_time']}"
             if previous.get("key") == old_key:
                 previous["key"] = key
@@ -351,7 +353,6 @@ def main():
                 print(f"{asset}: same already-notified 15M setup migrated; duplicate blocked once.")
                 continue
 
-            # Migrate the legacy XAU-only state key from the previous scanner.
             legacy_candle = state.get("last_gold_candle") if asset == "XAU/USD" else None
             if legacy_candle and legacy_candle == signal["candle_time"]:
                 state["signals"][asset] = {
@@ -363,8 +364,6 @@ def main():
                 print(f"{asset}: previous scanner already alerted this candle; legacy duplicate blocked once.")
                 continue
 
-            # New direction or a later valid 1M trigger candle is a new opportunity.
-            # No TP/SL/expiry wait is imposed.
             signal_number = int(state.get("next_signal_number", 1))
             signal["signal_number"] = signal_number
             message = build_telegram_message(signal, asset)
@@ -383,7 +382,6 @@ def main():
             errors.append(f"{asset}: {exc}")
             print(f"{asset} scan error: {exc}", file=sys.stderr)
 
-    # Save state after processing both assets so one asset's error cannot erase the other's result.
     write_state(state)
     print(f"Scanner finished. Telegram alerts sent: {sent_count}.")
     if errors:
