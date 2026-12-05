@@ -533,7 +533,7 @@ telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 # Telegram delivery is handled only by the GitHub Actions Scanner.
 # The website remains display-only to prevent duplicate Telegram messages.
-TEST_TELEGRAM_ENABLED = False
+TEST_TELEGRAM_ENABLED = True
 
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
