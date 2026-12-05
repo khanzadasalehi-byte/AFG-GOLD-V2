@@ -1,5 +1,5 @@
 
-"""AFG GOLD Telegram notifier - compact website-style messages."""
+"""AFG GOLD Telegram notifier - detailed signal messages."""
 import os
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -122,19 +122,49 @@ def build_website_style_message(signal):
     else:
         entry_display = fmt(entry)
 
-    icon = "🟢" if side == "BUY" else "🔴"
-    generated = local_generated_time(signal["generated_at"])
+    risk = abs(entry - stop)
+    reward = abs(targets[1] - entry)
+    rr = f"1:{reward / risk:.2f}" if risk > 0 else "—"
 
-    return "\n".join([
-        side,
-        f"{asset} · {session} · SIGNAL #{number}",
-        f"{icon} SCORE {score}/100 · {grade}",
-        f"ENTRY: {entry_display}",
-        f"STOP LOSS: {fmt(stop)}",
-        f"TP1: {fmt(targets[0])} · TP2: {fmt(targets[1])} · TP3: {fmt(targets[2])}",
-        f"GENERATED (KABUL): {generated}",
-        "ACTIVE UNTIL NEXT VALID SETUP",
+    asset_label = "GOLD" if asset == "XAU/USD" else "BTC"
+
+    lines = [
+        f"🇦🇫 AFG GOLD / {asset_label} — {entry_type} ENTRY",
+        f"Trading Style: {profile.upper()}",
+    ]
+
+    setup_type = signal.get("setup_type")
+    if setup_type:
+        lines.append(f"Setup Type: {str(setup_type).upper()}")
+
+    lines.extend([
+        f"Symbol: {asset}",
+        f"Direction: {side}",
+        f"Signal Number: #{number}",
+        "",
+        f"Entry: {entry_display}",
+        f"Stop Loss: {fmt(stop)}",
+        f"TP1: {fmt(targets[0])}",
+        f"TP2: {fmt(targets[1])}",
+        f"TP3: {fmt(targets[2])}",
+        "",
+        f"Score: {score}/100 | Grade: {grade}",
+        f"Session: {session} | R:R: {rr}",
     ])
+
+    trend_15m = signal.get("trend_15m") or signal.get("trend_15min")
+    if trend_15m:
+        lines.append(f"15M trend: {str(trend_15m).upper()}")
+
+    lines.extend([
+        "",
+        "Signal remains active until a new valid strategy setup replaces it.",
+        "",
+        "Not financial advice. Verify price and risk before trading.",
+        f"Generated (Kabul): {local_generated_time(signal['generated_at'])}",
+    ])
+
+    return "\n".join(lines)
 
 
 def claim_outbox_row(signal_key):
