@@ -17,8 +17,11 @@ import pandas as pd
 import numpy as np
 
 TIMEOUT = 25
-OUTPUT_M1 = 500
+OUTPUT_M5 = 500
 OUTPUT_M15 = 300
+OUTPUT_H1 = 300
+OUTPUT_H4 = 300
+OUTPUT_D1 = 300
 MIN_SCORE = 40
 PROFILE_ADX = {"Scalping": 18, "Intraday": 20, "Swing": 22}
 ASSETS = ("XAU/USD", "BTC/USD")
@@ -375,15 +378,15 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
-                 entry_label="1M", trend_label="15M", profile="Intraday", asset="XAU/USD"):
-    """The only signal-generation engine: Rule-Based Trend checks on 1M/15M data only."""
+                 entry_label="5M", trend_label="15M", profile="Intraday", asset="XAU/USD"):
+    """Rule-Based Trend engine using profile-specific entry and base-trend timeframes."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
-    if min(len(a), len(b)) < 5:
-        raise ValueError("Not enough historical 1M and 15M candles for indicator calculations.")
+    if min(len(a), len(b)) < 205:
+        raise ValueError(f"Not enough completed {entry_label}/{trend_label} candles for EMA200 and signal checks.")
 
-    # The strategy evaluates the latest completed 1M and 15M candles.
-    # No 4H candle, external strategy, or secondary confirmation is involved.
+    # Only completed candles are used. Higher-timeframe agreement is checked
+    # separately by the profile-specific gate in scan_one().
     x, p = a.iloc[-2], a.iloc[-3]
     trend = b.iloc[-2]
     now = datetime.now(timezone.utc)
@@ -485,32 +488,99 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         "resistance_level": resistance_level,
         "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:])
                                     if np.isfinite(v))),
-        "trend_15m": trend_direction, "trend_1h": trend_direction,
-        "ema20_15m": float(trend.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
+        "trend_15m": trend_direction if trend_label == "15M" else "—",
+        "trend_1h": trend_direction if trend_label == "1H" else "—",
+        "ema20_trend": float(trend.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile, "trend_label": trend_label,
         "setup_type": setup_type if side != "WAIT" else "WAIT",
-        "candle_time": b.index[-2],
+        "candle_time": a.index[-2],
         "signal_number": None,
     }
 
-def build_rule_based_trend_signal(m1_df, m15_df, min_adx, min_score,
-                                 use_session, profile="Intraday", asset="XAU/USD"):
-    """The sole signal engine: Rule-Based Trend Following on 1M and 15M only."""
-    if min(len(m1_df), len(m15_df)) < 40:
-        raise ValueError("Rule-Based Trend Following needs sufficient 1M and 15M candles.")
+def build_rule_based_trend_signal(entry_df, base_trend_df, min_adx, min_score,
+                                 use_session, profile="Intraday", asset="XAU/USD",
+                                 entry_label="5M", base_trend_label="15M"):
+    """Run the unchanged Rule-Based Trend scoring engine on the profile's entry TF."""
+    if min(len(entry_df), len(base_trend_df)) < 205:
+        raise ValueError(f"Rule-Based Trend needs at least 205 {entry_label}/{base_trend_label} candles.")
     signal = build_signal(
-        m1_df, m15_df, min_adx, min_score, use_session,
-        "1M", "15M", profile, asset
+        entry_df, base_trend_df, min_adx, min_score, use_session,
+        entry_label, base_trend_label, profile, asset
     )
     signal["limit_reference_buy"] = np.nan
     signal["limit_reference_sell"] = np.nan
-    signal["entry_label"] = "1M"
-    signal["trend_label"] = "15M"
+    signal["entry_label"] = entry_label
+    signal["trend_label"] = base_trend_label
     signal["profile"] = profile
     signal["asset"] = asset
     signal["setup_type"] = "TREND" if signal.get("side") in ("BUY", "SELL") else "WAIT"
     signal["checks"] = dict(signal.get("checks") or {})
     signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
+    return signal
+
+
+def timeframe_trend(frame, label):
+    """Classify a completed higher timeframe candle using the app's EMA trend rule."""
+    data = add_indicators(frame)
+    if len(data) < 205:
+        raise ValueError(f"Not enough {label} candles for reliable EMA200 trend confirmation.")
+    candle = data.iloc[-2]  # newest provider candle may still be forming
+    if candle.ema20 > candle.ema50 and candle.close > candle.ema200:
+        return "BUY"
+    if candle.ema20 < candle.ema50 and candle.close < candle.ema200:
+        return "SELL"
+    return "NEUTRAL"
+
+
+PROFILE_TIMEFRAMES = {
+    # direction pair, signal-entry timeframe, lower/base trend timeframe
+    "Scalping": {"direction": ("H1", "M15"), "entry": "M5", "base": "M15"},
+    "Intraday": {"direction": ("H4", "H1"), "entry": "M15", "base": "H1"},
+    "Swing": {"direction": ("D1", "H4"), "entry": "H1", "base": "H4"},
+}
+
+
+def apply_profile_direction_gate(signal, profile, candles_by_tf):
+    """Require both designated higher timeframes to agree before allowing a signal."""
+    config = PROFILE_TIMEFRAMES[profile]
+    tf_a, tf_b = config["direction"]
+    direction_a = timeframe_trend(candles_by_tf[tf_a], tf_a)
+    direction_b = timeframe_trend(candles_by_tf[tf_b], tf_b)
+    signal["direction_timeframes"] = {tf_a: direction_a, tf_b: direction_b}
+    signal["trend_1h"] = direction_a if tf_a == "H1" else direction_b if tf_b == "H1" else "—"
+    signal["trend_4h"] = direction_a if tf_a == "H4" else direction_b if tf_b == "H4" else "—"
+    signal["trend_1d"] = direction_a if tf_a == "D1" else direction_b if tf_b == "D1" else "—"
+    agreed = direction_a == direction_b and direction_a in ("BUY", "SELL")
+    if not agreed:
+        signal["side"] = "WAIT"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["sl"] = np.nan
+        signal["tps"] = [np.nan, np.nan, np.nan]
+        signal["rr"] = "—"
+        signal["invalidation"] = np.nan
+        signal["reason"] = f"WAIT: {tf_a} and {tf_b} are not aligned ({direction_a}/{direction_b})"
+        signal["checks"] = dict(signal.get("checks") or {})
+        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = False
+    elif signal.get("side") not in ("BUY", "SELL") or signal["side"] != direction_a:
+        signal["side"] = "WAIT"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["sl"] = np.nan
+        signal["tps"] = [np.nan, np.nan, np.nan]
+        signal["rr"] = "—"
+        signal["invalidation"] = np.nan
+        signal["reason"] = f"WAIT: entry setup does not match {tf_a}/{tf_b} direction ({direction_a})"
+        signal["checks"] = dict(signal.get("checks") or {})
+        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = True
+    else:
+        signal["checks"] = dict(signal.get("checks") or {})
+        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = True
+        signal["reason"] = f"{tf_a}+{tf_b} aligned; {config['entry']} entry setup confirmed"
+    signal["direction_label"] = f"{tf_a}+{tf_b}"
+    signal["entry_label"] = config["entry"]
     return signal
 
 def fmt(v):
@@ -1092,10 +1162,19 @@ def _send_saved_message(saved,message):
         raise
 
 
-def scan_one(asset, profile, m1, m15):
-    signal=build_rule_based_trend_signal(m1,m15,PROFILE_ADX[profile],MIN_SCORE,False,profile=profile,asset=asset)
-    signal["profile"]=profile
-    signal["asset"]=asset
+def scan_one(asset, profile, candles_by_tf):
+    config = PROFILE_TIMEFRAMES[profile]
+    entry_tf = config["entry"]
+    base_tf = config["base"]
+    interval_map = {"M5": "5min", "M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
+    entry_candles = candles_by_tf[entry_tf]
+    signal = build_rule_based_trend_signal(
+        entry_candles, candles_by_tf[base_tf], PROFILE_ADX[profile], MIN_SCORE, False,
+        profile=profile, asset=asset, entry_label=entry_tf, base_trend_label=base_tf
+    )
+    signal = apply_profile_direction_gate(signal, profile, candles_by_tf)
+    signal["profile"] = profile
+    signal["asset"] = asset
     live_quote=None
     if asset=="XAU/USD":
         active=supabase_get_latest_active(asset,profile)
@@ -1103,7 +1182,7 @@ def scan_one(asset, profile, m1, m15):
             try:
                 live_quote,quote_time=get_live_quote(asset)
                 if signal["side"] in ("BUY","SELL"):
-                    signal=apply_live_quote_to_signal(signal,live_quote,quote_time,m1)
+                    signal=apply_live_quote_to_signal(signal,live_quote,quote_time,entry_candles)
             except Exception as exc:
                 if signal["side"] in ("BUY","SELL"):
                     print(f"{asset}/{profile}: live quote unavailable; new signal blocked: {exc}")
@@ -1115,16 +1194,14 @@ def scan_one(asset, profile, m1, m15):
 
     now=datetime.now(timezone.utc)
     if active:
-        # Same lifecycle engine as the website: a genuinely newer valid setup
-        # replaces the old one; SL/TP3 are monitored even while Streamlit is closed.
-        managed,state=manage_active_signal(active,m1,now,live_quote=live_quote,candidate_signal=signal)
+        managed,state=manage_active_signal(active,entry_candles,now,live_quote=live_quote,candidate_signal=signal)
         if managed is not None:
             print(f"{asset}/{profile}: existing signal #{managed.get('signal_number')} remains {state.get('state')}.")
             return False
         print(f"{asset}/{profile}: previous active signal closed/replaced ({state.get('state')}).")
 
     if signal["side"] not in ("BUY","SELL") or (asset=="XAU/USD" and not signal.get("market_open",False)):
-        print(f"{asset}/{profile}: WAIT — no valid setup; market state={signal.get('market_state','24/7')}.")
+        print(f"{asset}/{profile}: WAIT — no valid setup; market state={signal.get('market_state','24/7')}; direction={signal.get('direction_timeframes',{})}.")
         return False
 
     existing=supabase_find_same_setup(asset,profile,signal["side"],signal["candle_time"])
@@ -1138,21 +1215,27 @@ def scan_one(asset, profile, m1, m15):
 
 
 def main():
-    # Fetch each asset's candles once, then evaluate all three profiles against
-    # the exact profile-specific ADX thresholds used by the website.
+    # Fetch shared profile timeframes once per asset. The profile mapping is:
+    # Scalping H1+M15 direction / M5 entry; Intraday H4+H1 / M15 entry;
+    # Swing D1+H4 / H1 entry. M1 is no longer fetched or used for signal gating.
+    interval_specs = {
+        "M5": ("5min", OUTPUT_M5), "M15": ("15min", OUTPUT_M15),
+        "H1": ("1h", OUTPUT_H1), "H4": ("4h", OUTPUT_H4), "D1": ("1day", OUTPUT_D1),
+    }
     total_sent=0
     errors=[]
     for asset in ASSETS:
+        candles_by_tf={}
         try:
-            m1=fetch_candles(asset,"1min",OUTPUT_M1)
-            m15=fetch_candles(asset,"15min",OUTPUT_M15)
+            for label, (interval, outputsize) in interval_specs.items():
+                candles_by_tf[label]=fetch_candles(asset,interval,outputsize)
         except Exception as exc:
             errors.append(f"{asset} market data: {exc}")
             print(f"{asset}: market data unavailable: {exc}",file=sys.stderr)
             continue
         for profile in PROFILES:
             try:
-                if scan_one(asset,profile,m1,m15):
+                if scan_one(asset,profile,candles_by_tf):
                     total_sent+=1
             except Exception as exc:
                 errors.append(f"{asset}/{profile}: {exc}")
