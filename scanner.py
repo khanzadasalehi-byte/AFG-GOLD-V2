@@ -119,6 +119,19 @@ def supabase_get_latest_active(asset, profile):
     return rows[0] if rows else None
 
 
+def supabase_get_active_signals_for_asset(asset):
+    """Return all active profile snapshots for one asset, newest first."""
+    response = requests.get(
+        f"{SUPABASE_URL}/rest/v1/signals",
+        params={"select":"*", "asset":f"eq.{asset}", "status":"eq.ACTIVE",
+                "order":"generated_at.desc", "limit":"20"},
+        headers=supabase_service_headers(), timeout=TIMEOUT,
+    )
+    response.raise_for_status()
+    rows = response.json()
+    return rows if isinstance(rows, list) else []
+
+
 def supabase_find_same_setup(asset, profile, side, candle_time):
     stamp = pd.Timestamp(candle_time).isoformat()
     response = requests.get(
@@ -1091,6 +1104,11 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     profile = str(signal.get("profile", "Intraday"))
     profile_label = {"Scalping": "SCALPING", "Intraday": "INTRADAY", "Swing": "SWING"}.get(profile, profile.upper())
     signal_number = signal.get("signal_number")
+    trend_parts = []
+    for tf, direction in signal.get("direction_timeframes", {}).items():
+        trend_label = "BULLISH" if direction == "BUY" else "BEARISH" if direction == "SELL" else "NEUTRAL"
+        trend_parts.append(f"{tf} {trend_label}")
+    trend_text = " | ".join(trend_parts) or "—"
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Signal Number: #{signal_number if signal_number is not None else 'MISSING'}\n"
@@ -1101,7 +1119,8 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"15M trend: {signal.get('trend_15m', '—')}\n"
+        f"Direction trend ({signal.get('direction_label', '—')}): {trend_text}\n"
+        f"Entry confirmation: {signal.get('entry_label', '—')}\n"
         f"Signal remains active until a new valid strategy setup replaces it.\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1162,7 +1181,7 @@ def _send_saved_message(saved,message):
         raise
 
 
-def scan_one(asset, profile, candles_by_tf):
+def scan_one(asset, profile, candles_by_tf, active_override=None):
     config = PROFILE_TIMEFRAMES[profile]
     entry_tf = config["entry"]
     base_tf = config["base"]
@@ -1176,8 +1195,11 @@ def scan_one(asset, profile, candles_by_tf):
     signal["profile"] = profile
     signal["asset"] = asset
     live_quote=None
-    if asset=="XAU/USD":
+    if active_override is not None:
+        active = active_override if active_override is not False else None
+    else:
         active=supabase_get_latest_active(asset,profile)
+    if asset=="XAU/USD":
         if signal["side"] in ("BUY","SELL") or active:
             try:
                 live_quote,quote_time=get_live_quote(asset)
@@ -1189,12 +1211,12 @@ def scan_one(asset, profile, candles_by_tf):
                     signal["side"]="WAIT"
                     signal["score"]=0
                 live_quote=None
-    else:
-        active=supabase_get_latest_active(asset,profile)
-
     now=datetime.now(timezone.utc)
     if active:
-        managed,state=manage_active_signal(active,entry_candles,now,live_quote=live_quote,candidate_signal=signal)
+        active_profile = str(active.get("profile", profile))
+        active_entry_tf = PROFILE_TIMEFRAMES.get(active_profile, config)["entry"]
+        management_candles = candles_by_tf[active_entry_tf]
+        managed,state=manage_active_signal(active,management_candles,now,live_quote=live_quote,candidate_signal=signal)
         if managed is not None:
             print(f"{asset}/{profile}: existing signal #{managed.get('signal_number')} remains {state.get('state')}.")
             return False
@@ -1215,31 +1237,91 @@ def scan_one(asset, profile, candles_by_tf):
 
 
 def main():
-    # Fetch shared profile timeframes once per asset. The profile mapping is:
-    # Scalping H1+M15 direction / M5 entry; Intraday H4+H1 / M15 entry;
-    # Swing D1+H4 / H1 entry. M1 is no longer fetched or used for signal gating.
+    # Intraday is the primary profile. Scalping and Swing are fallbacks only.
+    # One asset can publish at most one new profile signal per scan cycle.
     interval_specs = {
         "M5": ("5min", OUTPUT_M5), "M15": ("15min", OUTPUT_M15),
         "H1": ("1h", OUTPUT_H1), "H4": ("4h", OUTPUT_H4), "D1": ("1day", OUTPUT_D1),
     }
-    total_sent=0
-    errors=[]
+    profile_priority = ("Intraday", "Scalping", "Swing")
+    total_sent = 0
+    errors = []
+
     for asset in ASSETS:
-        candles_by_tf={}
+        candles_by_tf = {}
         try:
             for label, (interval, outputsize) in interval_specs.items():
-                candles_by_tf[label]=fetch_candles(asset,interval,outputsize)
+                candles_by_tf[label] = fetch_candles(asset, interval, outputsize)
         except Exception as exc:
             errors.append(f"{asset} market data: {exc}")
-            print(f"{asset}: market data unavailable: {exc}",file=sys.stderr)
+            print(f"{asset}: market data unavailable: {exc}", file=sys.stderr)
             continue
-        for profile in PROFILES:
+
+        try:
+            active_rows = supabase_get_active_signals_for_asset(asset)
+        except Exception as exc:
+            errors.append(f"{asset} active-signal lookup: {exc}")
+            print(f"{asset}: cannot verify existing active signals; publication blocked: {exc}", file=sys.stderr)
+            continue
+
+        # Never create a second active signal for the same asset. If legacy
+        # data already contains several, stop and report rather than silently
+        # closing or overwriting an existing advisory signal.
+        if len(active_rows) > 1:
+            profiles = ", ".join(str(row.get("profile", "?")) for row in active_rows)
+            print(f"{asset}: BLOCKED — multiple active profiles already exist ({profiles}); resolve existing active rows before new publication.")
+            continue
+        active = active_rows[0] if active_rows else None
+
+        chosen_profile = None
+        chosen_signal = None
+        for profile in profile_priority:
             try:
-                if scan_one(asset,profile,candles_by_tf):
-                    total_sent+=1
+                cfg = PROFILE_TIMEFRAMES[profile]
+                candidate = build_rule_based_trend_signal(
+                    candles_by_tf[cfg["entry"]], candles_by_tf[cfg["base"]],
+                    PROFILE_ADX[profile], MIN_SCORE, False,
+                    profile=profile, asset=asset,
+                    entry_label=cfg["entry"], base_trend_label=cfg["base"],
+                )
+                candidate = apply_profile_direction_gate(candidate, profile, candles_by_tf)
+                candidate["profile"] = profile
+                candidate["asset"] = asset
+                if candidate["side"] in ("BUY", "SELL") and (asset != "XAU/USD" or candidate.get("market_open", False)):
+                    chosen_profile, chosen_signal = profile, candidate
+                    print(f"{asset}: selected {profile} first-valid setup; score={candidate['score']}.")
+                    break
+                print(f"{asset}/{profile}: no valid setup; direction={candidate.get('direction_timeframes', {})}.")
             except Exception as exc:
                 errors.append(f"{asset}/{profile}: {exc}")
-                print(f"{asset}/{profile} scanner error: {exc}",file=sys.stderr)
+                print(f"{asset}/{profile} candidate check failed: {exc}", file=sys.stderr)
+
+        # If a signal is already active and no higher-priority replacement
+        # exists, run its own profile once to manage its lifecycle only.
+        if chosen_profile is None and active:
+            chosen_profile = str(active.get("profile", "Intraday"))
+            if chosen_profile not in PROFILE_TIMEFRAMES:
+                print(f"{asset}: active row has unknown profile {chosen_profile}; no new signal published.")
+                continue
+            print(f"{asset}: no replacement setup; managing existing {chosen_profile} signal #{active.get('signal_number')}.")
+            try:
+                scan_one(asset, chosen_profile, candles_by_tf, active_override=active)
+            except Exception as exc:
+                errors.append(f"{asset}/{chosen_profile} lifecycle: {exc}")
+                print(f"{asset}/{chosen_profile} lifecycle error: {exc}", file=sys.stderr)
+            continue
+
+        if chosen_profile is None:
+            print(f"{asset}: WAIT — no valid setup in Intraday, Scalping, or Swing.")
+            continue
+
+        try:
+            if scan_one(asset, chosen_profile, candles_by_tf, active_override=active if active else False):
+                total_sent += 1
+        except Exception as exc:
+            errors.append(f"{asset}/{chosen_profile}: {exc}")
+            print(f"{asset}/{chosen_profile} scanner error: {exc}", file=sys.stderr)
+
     print(f"Independent scanner finished. New signals sent: {total_sent}.")
     if errors:
         raise RuntimeError("Some scanner checks failed: " + " | ".join(errors))
