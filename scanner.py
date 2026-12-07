@@ -1249,13 +1249,14 @@ def scan_one(asset, profile, candles_by_tf, active_override=None):
 
 
 def main():
-    # Intraday is the primary profile. Scalping and Swing are fallbacks only.
-    # One asset can publish at most one new profile signal per scan cycle.
+    # Every profile is evaluated independently on every scan cycle.
+    # A valid Scalping, Intraday, and/or Swing setup may each publish its own
+    # Telegram alert; no profile is a fallback for another profile.
     interval_specs = {
         "M1": ("1min", OUTPUT_M1), "M15": ("15min", OUTPUT_M15),
         "H1": ("1h", OUTPUT_H1), "H4": ("4h", OUTPUT_H4), "D1": ("1day", OUTPUT_D1),
     }
-    profile_priority = ("Intraday", "Scalping", "Swing")
+    profiles = ("Intraday", "Scalping", "Swing")
     total_sent = 0
     errors = []
 
@@ -1276,69 +1277,38 @@ def main():
             print(f"{asset}: cannot verify existing active signals; publication blocked: {exc}", file=sys.stderr)
             continue
 
-        # Never create a second active signal for the same asset. If legacy
-        # data already contains several, stop and report rather than silently
-        # closing or overwriting an existing advisory signal.
-        if len(active_rows) > 1:
-            profiles = ", ".join(str(row.get("profile", "?")) for row in active_rows)
-            print(f"{asset}: BLOCKED — multiple active profiles already exist ({profiles}); resolve existing active rows before new publication.")
-            continue
-        active = active_rows[0] if active_rows else None
+        # Keep active signals separate by profile. One active Intraday signal
+        # must never block a valid Scalping or Swing opportunity (and vice versa).
+        active_by_profile = {}
+        duplicate_active_profiles = set()
+        for row in active_rows:
+            profile_name = str(row.get("profile", ""))
+            if profile_name not in PROFILE_TIMEFRAMES:
+                print(f"{asset}: ignoring active row with unknown profile {profile_name!r}.")
+                continue
+            if profile_name in active_by_profile:
+                duplicate_active_profiles.add(profile_name)
+                continue
+            active_by_profile[profile_name] = row
 
-        chosen_profile = None
-        chosen_signal = None
-        for profile in profile_priority:
-            try:
-                cfg = PROFILE_TIMEFRAMES[profile]
-                candidate = build_rule_based_trend_signal(
-                    candles_by_tf[cfg["entry"]], candles_by_tf[cfg["base"]],
-                    PROFILE_ADX[profile], MIN_SCORE, False,
-                    profile=profile, asset=asset,
-                    entry_label=cfg["entry"], base_trend_label=cfg["base"],
-                )
-                candidate = apply_profile_direction_gate(candidate, profile, candles_by_tf)
-                candidate["profile"] = profile
-                candidate["asset"] = asset
-                if candidate["side"] in ("BUY", "SELL") and (asset != "XAU/USD" or candidate.get("market_open", False)):
-                    chosen_profile, chosen_signal = profile, candidate
-                    print(f"{asset}: selected {profile} first-valid setup; score={candidate['score']}.")
-                    break
-                failed_checks = [name for name, passed in (candidate.get("checks") or {}).items() if not passed]
+        for profile in profiles:
+            if profile in duplicate_active_profiles:
                 print(
-                    f"{asset}/{profile}: WAIT — {candidate.get('reason', 'No valid setup')}; "
-                    f"direction={candidate.get('direction_timeframes', {})}; "
-                    f"score={candidate.get('score', 0)}; "
-                    f"failed={failed_checks or ['score/entry conditions']}."
+                    f"{asset}/{profile}: BLOCKED — multiple ACTIVE rows exist for this profile; "
+                    "resolve duplicate active rows before publishing another signal."
                 )
+                continue
+            active = active_by_profile.get(profile)
+            try:
+                sent = scan_one(
+                    asset, profile, candles_by_tf,
+                    active_override=active if active is not None else False,
+                )
+                if sent:
+                    total_sent += 1
             except Exception as exc:
                 errors.append(f"{asset}/{profile}: {exc}")
-                print(f"{asset}/{profile} candidate check failed: {exc}", file=sys.stderr)
-
-        # If a signal is already active and no higher-priority replacement
-        # exists, run its own profile once to manage its lifecycle only.
-        if chosen_profile is None and active:
-            chosen_profile = str(active.get("profile", "Intraday"))
-            if chosen_profile not in PROFILE_TIMEFRAMES:
-                print(f"{asset}: active row has unknown profile {chosen_profile}; no new signal published.")
-                continue
-            print(f"{asset}: no replacement setup; managing existing {chosen_profile} signal #{active.get('signal_number')}.")
-            try:
-                scan_one(asset, chosen_profile, candles_by_tf, active_override=active)
-            except Exception as exc:
-                errors.append(f"{asset}/{chosen_profile} lifecycle: {exc}")
-                print(f"{asset}/{chosen_profile} lifecycle error: {exc}", file=sys.stderr)
-            continue
-
-        if chosen_profile is None:
-            print(f"{asset}: WAIT — no valid setup in Intraday, Scalping, or Swing.")
-            continue
-
-        try:
-            if scan_one(asset, chosen_profile, candles_by_tf, active_override=active if active else False):
-                total_sent += 1
-        except Exception as exc:
-            errors.append(f"{asset}/{chosen_profile}: {exc}")
-            print(f"{asset}/{chosen_profile} scanner error: {exc}", file=sys.stderr)
+                print(f"{asset}/{profile} scanner error: {exc}", file=sys.stderr)
 
     print(f"Independent scanner finished. New signals sent: {total_sent}.")
     if errors:
