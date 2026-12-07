@@ -329,7 +329,7 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 
 PROFILE_TIMEFRAMES = {
     "Scalping": {"entry_interval": "1min", "trend_interval": "15min", "entry_label": "1M", "trend_label": "15M", "entry_output": 500, "trend_output": 300},
-    "Intraday": {"entry_interval": "1h", "trend_interval": "4h", "entry_label": "1H", "trend_label": "4H", "entry_output": 300, "trend_output": 300},
+    "Intraday": {"entry_interval": "15min", "trend_interval": "4h", "entry_label": "15M", "trend_label": "4H", "entry_output": 300, "trend_output": 300},
     "Swing": {"entry_interval": "4h", "trend_interval": "1day", "entry_label": "4H", "trend_label": "1D", "entry_output": 300, "trend_output": 300},
 }
 
@@ -508,6 +508,56 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
     signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
     return signal
 
+
+
+def timeframe_direction(frame, label):
+    """Classify the latest completed candle with the app's EMA trend rule."""
+    data = add_indicators(frame)
+    if len(data) < 205:
+        raise ValueError(f"Not enough {label} candles for EMA200 direction confirmation.")
+    candle = data.iloc[-2]
+    if candle.ema20 > candle.ema50 and candle.close > candle.ema200:
+        return "BUY"
+    if candle.ema20 < candle.ema50 and candle.close < candle.ema200:
+        return "SELL"
+    return "NEUTRAL"
+
+
+def apply_intraday_direction_gate(signal, h1_df):
+    """Intraday uses M15 for entry and requires H4+H1 trend agreement."""
+    if signal.get("profile") != "Intraday":
+        return signal
+    h4_direction = {
+        "BULLISH": "BUY", "BEARISH": "SELL"
+    }.get(str(signal.get("trend_direction", "NEUTRAL")).upper(), "NEUTRAL")
+    h1_direction = timeframe_direction(h1_df, "H1")
+    signal["trend_1h"] = h1_direction
+    signal["trend_4h"] = h4_direction
+    signal["direction_timeframes"] = {"H4": h4_direction, "H1": h1_direction}
+    signal["direction_label"] = "H4+H1"
+    aligned = h4_direction == h1_direction and h4_direction in ("BUY", "SELL")
+    entry_matches = signal.get("side") == h4_direction
+    checks = dict(signal.get("checks") or {})
+    checks["H4+H1 direction agreement"] = aligned
+    checks["M15 entry matches H4+H1 direction"] = bool(aligned and entry_matches)
+    signal["checks"] = checks
+    if not aligned or not entry_matches:
+        signal["side"] = "WAIT"
+        signal["score"] = 0
+        signal["grade"] = "—"
+        signal["risk_label"] = "NO TRADE"
+        signal["sl"] = np.nan
+        signal["tps"] = [np.nan, np.nan, np.nan]
+        signal["rr"] = "—"
+        signal["invalidation"] = np.nan
+        if not aligned:
+            signal["reason"] = f"WAIT: H4 and H1 are not aligned ({h4_direction}/{h1_direction})"
+        else:
+            signal["reason"] = f"WAIT: M15 entry does not match H4+H1 direction ({h4_direction})"
+        signal["setup_type"] = "WAIT"
+    else:
+        signal["reason"] = "H4+H1 direction aligned; M15 entry setup confirmed"
+    return signal
 
 
 def fmt(v):
@@ -1348,6 +1398,17 @@ def send_telegram(message):
     except Exception as exc:
         return False, f"Telegram send failed: {exc}"
 
+def direction_summary(signal):
+    directions = signal.get("direction_timeframes") or {}
+    if directions:
+        parts = []
+        for timeframe, direction in directions.items():
+            label = "BULLISH" if direction == "BUY" else "BEARISH" if direction == "SELL" else "NEUTRAL"
+            parts.append(f"{timeframe} {label}")
+        return " | ".join(parts)
+    return f"{signal.get('trend_label', 'Trend')} {signal.get('trend_direction', '—')}"
+
+
 def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     side = signal["side"]
     label = "MARKET ENTRY" if entry_type == "MARKET" else "LIMIT ENTRY"
@@ -1364,7 +1425,8 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
-        f"{signal.get('trend_label', 'Trend')} trend: {signal.get('trend_direction', '—')}\n"
+        f"Direction trend ({signal.get('direction_label', signal.get('trend_label', '—'))}): {direction_summary(signal)}\n"
+        f"Entry confirmation: {signal.get('entry_label', '—')}\n"
         f"Signal remains active until a new valid strategy setup replaces it.\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1394,7 +1456,7 @@ st.sidebar.caption("Each profile is evaluated using its own completed entry and 
 st.sidebar.caption("One Rule-Based Trend strategy only. Minimum score is 40/100; every valid Rule-Based Trend setup scoring 40 or higher can be published immediately.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. No CHoCH/BOS, MACD, or separate profile strategy generates or confirms signals.")
-st.sidebar.caption(f"Scalping: 1M+15M  ·  Intraday: 1H+4H  ·  Swing: 4H+1D  ·  Minimum score {min_score}/100.")
+st.sidebar.caption(f"Scalping: M1+M15  ·  Intraday: M15 entry + H4/H1 direction  ·  Swing: H4+D1  ·  Minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1467,6 +1529,7 @@ if not api_key:
 try:
     with st.spinner("Loading XAU/USD candles and calculating trend conditions..."):
         entry_data, trend_data, tf_config = load_profile_candles(api_key, profile, "XAU/USD")
+        confirmation_data = get_candles(api_key, "1h", 300, symbol="XAU/USD") if profile == "Intraday" else None
         entry_tf, trend_tf = tf_config["entry_interval"], tf_config["trend_interval"]
         entry_label, trend_label = tf_config["entry_label"], tf_config["trend_label"]
         # Keep the most recent successful real candles in this browser session.
@@ -1476,6 +1539,7 @@ try:
             "profile": profile,
             "entry": entry_data,
             "trend": trend_data,
+            "confirmation": confirmation_data,
             "timeframes": (entry_tf, trend_tf, entry_label, trend_label),
         }
         signal = build_rule_based_trend_signal(
@@ -1483,6 +1547,8 @@ try:
             use_session, profile=profile, asset="XAU/USD",
             entry_label=entry_label, trend_label=trend_label
         )
+        if profile == "Intraday":
+            signal = apply_intraday_direction_gate(signal, confirmation_data)
         live_quote, live_quote_time = None, None
         if (signal["side"] in ("BUY", "SELL")
                 or st.session_state.get("active_signal_key")):
@@ -1498,6 +1564,7 @@ except Exception as exc:
     if last_good and last_good.get("profile") == profile:
         entry_data = last_good["entry"]
         trend_data = last_good["trend"]
+        confirmation_data = last_good.get("confirmation")
         _, _, entry_label, trend_label = last_good["timeframes"]
         m15 = trend_data
         signal = build_rule_based_trend_signal(
@@ -1505,6 +1572,8 @@ except Exception as exc:
             use_session, profile=profile, asset="XAU/USD",
             entry_label=entry_label, trend_label=trend_label
         )
+        if profile == "Intraday" and confirmation_data is not None:
+            signal = apply_intraday_direction_gate(signal, confirmation_data)
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
         st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
         st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
@@ -1856,7 +1925,7 @@ m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
-t1.metric(f"{signal.get('trend_label', 'TREND')} TREND", signal.get("trend_direction", "NEUTRAL"))
+t1.metric("DIRECTION TREND", direction_summary(signal))
 t2.metric("RULE-BASED SCORE", f"{signal.get('score', 0)}/100")
 
 
@@ -1906,12 +1975,15 @@ if profile in ("Scalping", "Intraday", "Swing"):
     try:
         with st.spinner("Loading independent BTC/USD candles..."):
             _btc_entry_data, _btc_trend_data, _ = load_profile_candles(api_key, profile, "BTC/USD")
+            _btc_confirmation_data = get_candles(api_key, "1h", 300, symbol="BTC/USD") if profile == "Intraday" else None
             btc_signal = build_rule_based_trend_signal(
                 _btc_entry_data, _btc_trend_data,
                 min_adx, min_score, use_session,
                 profile=profile, asset="BTC/USD",
                 entry_label=_btc_entry_label, trend_label=_btc_trend_label
             )
+            if profile == "Intraday":
+                btc_signal = apply_intraday_direction_gate(btc_signal, _btc_confirmation_data)
     except Exception as btc_data_exc:
         st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
         st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
@@ -2052,7 +2124,7 @@ if profile in ("Scalping", "Intraday", "Swing"):
             _b3.metric(f"{_btc_entry_label} RSI", f"{btc_signal['rsi']:.1f}")
             st.metric("BTC ATR", fmt(btc_signal["atr"]))
             st.write("**Trend checks**")
-            st.write(f"{_btc_trend_label} RULE-BASED TREND: {btc_signal.get('trend_direction', 'NEUTRAL')}")
+            st.write(f"DIRECTION TREND: {direction_summary(btc_signal)}")
             st.write(btc_signal["reason"])
         with st.expander("Recent BTC/USD candles"):
             st.line_chart(_btc_trend_data.tail(120)["close"], height=220)
