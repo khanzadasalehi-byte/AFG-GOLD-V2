@@ -557,7 +557,7 @@ PROFILE_TIMEFRAMES = {
     "Swing": {"direction": ("D1", "H4"), "entry": "H4", "base": "D1"},
 }
 
-def apply_profile_direction_gate(signal, profile, candles_by_tf):
+
 def apply_profile_direction_gate(signal, profile, candles_by_tf):
     config = PROFILE_TIMEFRAMES[profile]
     tf_a, tf_b = config["direction"]
