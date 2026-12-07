@@ -553,53 +553,96 @@ def timeframe_trend(frame, label):
 PROFILE_TIMEFRAMES = {
     # The entry/base pair and the direction-confirmation pair are identical.
     "Scalping": {"direction": ("M15", "M1"), "entry": "M1", "base": "M15"},
-    "Intraday": {"direction": ("H4", "H1"), "entry": "M15", "base": "H4"},
+    "Intraday": {"direction": ("H4", "H1"), "entry": "H1", "base": "H4"},
     "Swing": {"direction": ("D1", "H4"), "entry": "H4", "base": "D1"},
 }
 
-
 def apply_profile_direction_gate(signal, profile, candles_by_tf):
-    """Require both designated higher timeframes to agree before allowing a signal."""
     config = PROFILE_TIMEFRAMES[profile]
     tf_a, tf_b = config["direction"]
+
     direction_a = timeframe_trend(candles_by_tf[tf_a], tf_a)
     direction_b = timeframe_trend(candles_by_tf[tf_b], tf_b)
+
     signal["direction_timeframes"] = {tf_a: direction_a, tf_b: direction_b}
     signal["trend_1h"] = direction_a if tf_a == "H1" else direction_b if tf_b == "H1" else "—"
     signal["trend_4h"] = direction_a if tf_a == "H4" else direction_b if tf_b == "H4" else "—"
     signal["trend_1d"] = direction_a if tf_a == "D1" else direction_b if tf_b == "D1" else "—"
-    agreed = direction_a == direction_b and direction_a in ("BUY", "SELL")
-    if not agreed:
-        signal["side"] = "WAIT"
-        signal["score"] = 0
-        signal["grade"] = "—"
-        signal["risk_label"] = "NO TRADE"
-        signal["sl"] = np.nan
-        signal["tps"] = [np.nan, np.nan, np.nan]
-        signal["rr"] = "—"
-        signal["invalidation"] = np.nan
-        signal["reason"] = f"WAIT: {tf_a} and {tf_b} are not aligned ({direction_a}/{direction_b})"
-        signal["checks"] = dict(signal.get("checks") or {})
-        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = False
-    elif signal.get("side") not in ("BUY", "SELL") or signal["side"] != direction_a:
-        signal["side"] = "WAIT"
-        signal["score"] = 0
-        signal["grade"] = "—"
-        signal["risk_label"] = "NO TRADE"
-        signal["sl"] = np.nan
-        signal["tps"] = [np.nan, np.nan, np.nan]
-        signal["rr"] = "—"
-        signal["invalidation"] = np.nan
-        signal["reason"] = f"WAIT: entry setup does not match {tf_a}/{tf_b} direction ({direction_a})"
-        signal["checks"] = dict(signal.get("checks") or {})
-        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = True
-    else:
-        signal["checks"] = dict(signal.get("checks") or {})
-        signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = True
-        signal["reason"] = f"{tf_a}+{tf_b} aligned; {config['entry']} entry setup confirmed"
     signal["direction_label"] = f"{tf_a}+{tf_b}"
     signal["entry_label"] = config["entry"]
+    signal["checks"] = dict(signal.get("checks") or {})
+
+    agreed = direction_a == direction_b and direction_a in ("BUY", "SELL")
+    signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = agreed
+
+    if not agreed:
+        signal.update({
+            "side": "WAIT", "score": 0, "grade": "—",
+            "risk_label": "NO TRADE", "sl": np.nan,
+            "tps": [np.nan, np.nan, np.nan], "rr": "—",
+            "invalidation": np.nan,
+            "reason": f"WAIT: {tf_a} and {tf_b} are not aligned ({direction_a}/{direction_b})"
+        })
+        return signal
+
+    if profile == "Intraday":
+        h1 = add_indicators(candles_by_tf["H1"])
+        if len(h1) < 205:
+            raise ValueError("Not enough H1 candles for Intraday.")
+
+        completed = h1.iloc[:-1]
+        candle = completed.iloc[-1]
+        entry = float(candle["close"])
+        atr_value = float(candle["atr"])
+
+        if not np.isfinite(atr_value) or atr_value <= 0:
+            raise ValueError("Invalid H1 ATR.")
+
+        direction = 1 if direction_a == "BUY" else -1
+        recent = completed.tail(8)
+
+        if direction == 1:
+            stop = min(float(recent["low"].min()), entry - 1.35 * atr_value)
+            levels = completed.tail(40)["high"].tolist()
+        else:
+            stop = max(float(recent["high"].max()), entry + 1.35 * atr_value)
+            levels = completed.tail(40)["low"].tolist()
+
+        targets = adaptive_targets(entry, stop, direction, atr_value, levels)
+        rr_values = calculate_target_rrs(entry, stop, targets)
+        adx_value = float(candle["adx"])
+        score = int(max(40, min(90, 50 + min(max(adx_value, 0), 40))))
+
+        signal.update({
+            "side": direction_a,
+            "price": entry,
+            "entry_low": entry,
+            "entry_high": entry,
+            "sl": float(stop),
+            "tps": targets,
+            "rr": format_rr(rr_values[1]),
+            "invalidation": float(stop),
+            "atr": atr_value,
+            "adx": adx_value,
+            "score": score,
+            "grade": "A" if score >= 80 else "B" if score >= 65 else "C",
+            "risk_label": "MODERATE RISK" if score >= 65 else "HIGHER RISK",
+            "reason": "Intraday: H4+H1 aligned; levels from completed H1 candle.",
+            "setup_type": "TREND",
+        })
+        signal["checks"]["M15/M5 entry trigger"] = "NOT USED"
+
+    elif signal.get("side") != direction_a:
+        signal.update({
+            "side": "WAIT", "score": 0, "grade": "—",
+            "risk_label": "NO TRADE", "sl": np.nan,
+            "tps": [np.nan, np.nan, np.nan], "rr": "—",
+            "invalidation": np.nan,
+            "reason": f"WAIT: entry setup does not match {tf_a}+{tf_b}"
+        })
+
     return signal
+
 
 def fmt(v):
     return "—" if pd.isna(v) else f"{v:,.2f}"
