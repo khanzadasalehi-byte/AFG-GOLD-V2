@@ -553,7 +553,7 @@ def timeframe_trend(frame, label):
 PROFILE_TIMEFRAMES = {
     # The entry/base pair and the direction-confirmation pair are identical.
     "Scalping": {"direction": ("M15", "M1"), "entry": "M1", "base": "M15"},
-    "Intraday": {"direction": ("H4", "H1"), "entry": "H1", "base": "H4"},
+    "Intraday": {"direction": ("H4", "H1"), "entry": "M15", "base": "H4"},
     "Swing": {"direction": ("D1", "H4"), "entry": "H4", "base": "D1"},
 }
 
@@ -1228,7 +1228,14 @@ def scan_one(asset, profile, candles_by_tf, active_override=None):
         print(f"{asset}/{profile}: previous active signal closed/replaced ({state.get('state')}).")
 
     if signal["side"] not in ("BUY","SELL") or (asset=="XAU/USD" and not signal.get("market_open",False)):
-        print(f"{asset}/{profile}: WAIT — no valid setup; market state={signal.get('market_state','24/7')}; direction={signal.get('direction_timeframes',{})}.")
+        failed_checks = [name for name, passed in (signal.get("checks") or {}).items() if not passed]
+        print(
+            f"{asset}/{profile}: WAIT — {signal.get('reason', 'No valid setup')}; "
+            f"market state={signal.get('market_state','24/7')}; "
+            f"direction={signal.get('direction_timeframes',{})}; "
+            f"score={signal.get('score', 0)}; "
+            f"failed={failed_checks or ['score/entry conditions']}."
+        )
         return False
 
     existing=supabase_find_same_setup(asset,profile,signal["side"],signal["candle_time"])
@@ -1296,7 +1303,13 @@ def main():
                     chosen_profile, chosen_signal = profile, candidate
                     print(f"{asset}: selected {profile} first-valid setup; score={candidate['score']}.")
                     break
-                print(f"{asset}/{profile}: no valid setup; direction={candidate.get('direction_timeframes', {})}.")
+                failed_checks = [name for name, passed in (candidate.get("checks") or {}).items() if not passed]
+                print(
+                    f"{asset}/{profile}: WAIT — {candidate.get('reason', 'No valid setup')}; "
+                    f"direction={candidate.get('direction_timeframes', {})}; "
+                    f"score={candidate.get('score', 0)}; "
+                    f"failed={failed_checks or ['score/entry conditions']}."
+                )
             except Exception as exc:
                 errors.append(f"{asset}/{profile}: {exc}")
                 print(f"{asset}/{profile} candidate check failed: {exc}", file=sys.stderr)
