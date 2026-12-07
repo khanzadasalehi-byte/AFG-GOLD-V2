@@ -558,6 +558,7 @@ PROFILE_TIMEFRAMES = {
 }
 
 def apply_profile_direction_gate(signal, profile, candles_by_tf):
+def apply_profile_direction_gate(signal, profile, candles_by_tf):
     config = PROFILE_TIMEFRAMES[profile]
     tf_a, tf_b = config["direction"]
 
@@ -573,7 +574,7 @@ def apply_profile_direction_gate(signal, profile, candles_by_tf):
     signal["checks"] = dict(signal.get("checks") or {})
 
     agreed = direction_a == direction_b and direction_a in ("BUY", "SELL")
-    signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = agreed
+    signal["checks"][f"{tf_a}+{tf_b} direction agreement"] = bool(agreed)
 
     if not agreed:
         signal.update({
@@ -587,31 +588,73 @@ def apply_profile_direction_gate(signal, profile, candles_by_tf):
 
     if profile == "Intraday":
         h1 = add_indicators(candles_by_tf["H1"])
-        if len(h1) < 205:
-            raise ValueError("Not enough H1 candles for Intraday.")
+        h4 = add_indicators(candles_by_tf["H4"])
+
+        if len(h1) < 205 or len(h4) < 205:
+            raise ValueError("Not enough completed H1/H4 candles for Intraday.")
 
         completed = h1.iloc[:-1]
-        candle = completed.iloc[-1]
-        entry = float(candle["close"])
-        atr_value = float(candle["atr"])
+        x, previous = completed.iloc[-1], completed.iloc[-2]
+        h4_candle = h4.iloc[-2]
 
-        if not np.isfinite(atr_value) or atr_value <= 0:
-            raise ValueError("Invalid H1 ATR.")
+        entry = float(x.close)
+        atr_value = float(x.atr)
+        adx_value = float(x.adx)
 
-        direction = 1 if direction_a == "BUY" else -1
-        recent = completed.tail(8)
+        if not np.isfinite(entry) or not np.isfinite(atr_value) or atr_value <= 0:
+            raise ValueError("Invalid completed H1 close or ATR.")
 
-        if direction == 1:
-            stop = min(float(recent["low"].min()), entry - 1.35 * atr_value)
-            levels = completed.tail(40)["high"].tolist()
+        if direction_a == "BUY":
+            checks = {
+                "H4 bullish trend": h4_candle.ema20 > h4_candle.ema50 and h4_candle.close > h4_candle.ema200,
+                "H1 bullish EMA alignment": x.ema20 > x.ema50 and x.close > x.ema200,
+                "ADX trend strength": adx_value >= PROFILE_ADX["Intraday"],
+                "RSI bullish momentum": 50 <= x.rsi <= 72,
+                "Bullish candle confirmation": x.close > x.open and x.close > previous.high,
+                "Price above H1 EMA20": x.close > x.ema20,
+            }
+            direction = 1
         else:
-            stop = max(float(recent["high"].max()), entry + 1.35 * atr_value)
-            levels = completed.tail(40)["low"].tolist()
+            checks = {
+                "H4 bearish trend": h4_candle.ema20 < h4_candle.ema50 and h4_candle.close < h4_candle.ema200,
+                "H1 bearish EMA alignment": x.ema20 < x.ema50 and x.close < x.ema200,
+                "ADX trend strength": adx_value >= PROFILE_ADX["Intraday"],
+                "RSI bearish momentum": 28 <= x.rsi <= 50,
+                "Bearish candle confirmation": x.close < x.open and x.close < previous.low,
+                "Price below H1 EMA20": x.close < x.ema20,
+            }
+            direction = -1
 
-        targets = adaptive_targets(entry, stop, direction, atr_value, levels)
+        weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
+        score = int(round(
+            sum(w for w, passed in zip(weights, checks.values()) if passed)
+            / sum(weights) * 100
+        ))
+
+        signal["checks"] = checks
+        signal["checks"]["H4+H1 direction agreement"] = True
+
+        if score < MIN_SCORE:
+            signal.update({
+                "side": "WAIT", "score": 0, "grade": "—",
+                "risk_label": "NO TRADE", "sl": np.nan,
+                "tps": [np.nan, np.nan, np.nan], "rr": "—",
+                "invalidation": np.nan,
+                "reason": f"WAIT: Rule-Based Trend score {score} is below {MIN_SCORE}"
+            })
+            signal["checks"]["Rule-Based Trend Following"] = False
+            return signal
+
+        recent = completed.tail(8)
+        if direction > 0:
+            stop = min(float(recent.low.min()), entry - 1.35 * atr_value)
+        else:
+            stop = max(float(recent.high.max()), entry + 1.35 * atr_value)
+
+        targets = adaptive_targets(
+            entry, stop, direction, atr_value, signal.get("target_levels", ())
+        )
         rr_values = calculate_target_rrs(entry, stop, targets)
-        adx_value = float(candle["adx"])
-        score = int(max(40, min(90, 50 + min(max(adx_value, 0), 40))))
 
         signal.update({
             "side": direction_a,
@@ -625,11 +668,14 @@ def apply_profile_direction_gate(signal, profile, candles_by_tf):
             "atr": atr_value,
             "adx": adx_value,
             "score": score,
-            "grade": "A" if score >= 80 else "B" if score >= 65 else "C",
-            "risk_label": "MODERATE RISK" if score >= 65 else "HIGHER RISK",
-            "reason": "Intraday: H4+H1 aligned; levels from completed H1 candle.",
+            "grade": "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C",
+            "risk_label": "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK",
+            "reason": f"Rule-Based Trend: {sum(bool(v) for v in checks.values())}/6 checks passed; H4+H1 aligned.",
             "setup_type": "TREND",
+            "checks": checks,
         })
+        signal["checks"]["H4+H1 direction agreement"] = True
+        signal["checks"]["Rule-Based Trend Following"] = True
         signal["checks"]["M15/M5 entry trigger"] = "NOT USED"
 
     elif signal.get("side") != direction_a:
