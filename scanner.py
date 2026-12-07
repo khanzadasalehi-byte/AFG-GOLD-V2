@@ -17,7 +17,7 @@ import pandas as pd
 import numpy as np
 
 TIMEOUT = 25
-OUTPUT_M5 = 500
+OUTPUT_M1 = 500
 OUTPUT_M15 = 300
 OUTPUT_H1 = 300
 OUTPUT_H4 = 300
@@ -391,7 +391,7 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
-                 entry_label="5M", trend_label="15M", profile="Intraday", asset="XAU/USD"):
+                 entry_label="1M", trend_label="15M", profile="Intraday", asset="XAU/USD"):
     """Rule-Based Trend engine using profile-specific entry and base-trend timeframes."""
     a = add_indicators(entry_df)
     b = add_indicators(trend_df)
@@ -408,7 +408,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
 
     long_checks = {
         f"{trend_label} bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
-        f"{entry_label} EMA alignment": x.ema20 > x.ema50,
+        f"{entry_label} bullish EMA alignment": x.ema20 > x.ema50 and x.close > x.ema200,
         "ADX trend strength": x.adx >= min_adx,
         "RSI bullish momentum": 50 <= x.rsi <= 72,
         "Bullish candle confirmation": x.close > x.open and x.close > p.high,
@@ -416,7 +416,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     }
     short_checks = {
         f"{trend_label} bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
-        f"{entry_label} EMA alignment": x.ema20 < x.ema50,
+        f"{entry_label} bearish EMA alignment": x.ema20 < x.ema50 and x.close < x.ema200,
         "ADX trend strength": x.adx >= min_adx,
         "RSI bearish momentum": 28 <= x.rsi <= 50,
         "Bearish candle confirmation": x.close < x.open and x.close < p.low,
@@ -490,7 +490,9 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
-    trend_direction = "BULLISH" if trend.ema20 > trend.ema50 else "BEARISH"
+    trend_direction = ("BULLISH" if trend.ema20 > trend.ema50 and trend.close > trend.ema200
+                       else "BEARISH" if trend.ema20 < trend.ema50 and trend.close < trend.ema200
+                       else "NEUTRAL")
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
@@ -503,6 +505,9 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
                                     if np.isfinite(v))),
         "trend_15m": trend_direction if trend_label == "15M" else "—",
         "trend_1h": trend_direction if trend_label == "1H" else "—",
+        "trend_4h": trend_direction if trend_label == "4H" else "—",
+        "trend_1d": trend_direction if trend_label == "1D" else "—",
+        "trend_direction": trend_direction,
         "ema20_trend": float(trend.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile, "trend_label": trend_label,
         "setup_type": setup_type if side != "WAIT" else "WAIT",
@@ -512,7 +517,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
 
 def build_rule_based_trend_signal(entry_df, base_trend_df, min_adx, min_score,
                                  use_session, profile="Intraday", asset="XAU/USD",
-                                 entry_label="5M", base_trend_label="15M"):
+                                 entry_label="1M", base_trend_label="15M"):
     """Run the unchanged Rule-Based Trend scoring engine on the profile's entry TF."""
     if min(len(entry_df), len(base_trend_df)) < 205:
         raise ValueError(f"Rule-Based Trend needs at least 205 {entry_label}/{base_trend_label} candles.")
@@ -546,10 +551,10 @@ def timeframe_trend(frame, label):
 
 
 PROFILE_TIMEFRAMES = {
-    # direction pair, signal-entry timeframe, lower/base trend timeframe
-    "Scalping": {"direction": ("H1", "M15"), "entry": "M5", "base": "M15"},
-    "Intraday": {"direction": ("H4", "H1"), "entry": "M15", "base": "H1"},
-    "Swing": {"direction": ("D1", "H4"), "entry": "H1", "base": "H4"},
+    # The entry/base pair and the direction-confirmation pair are identical.
+    "Scalping": {"direction": ("M15", "M1"), "entry": "M1", "base": "M15"},
+    "Intraday": {"direction": ("H4", "H1"), "entry": "H1", "base": "H4"},
+    "Swing": {"direction": ("D1", "H4"), "entry": "H4", "base": "D1"},
 }
 
 
@@ -1185,7 +1190,7 @@ def scan_one(asset, profile, candles_by_tf, active_override=None):
     config = PROFILE_TIMEFRAMES[profile]
     entry_tf = config["entry"]
     base_tf = config["base"]
-    interval_map = {"M5": "5min", "M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
+    interval_map = {"M1": "1min", "M15": "15min", "H1": "1h", "H4": "4h", "D1": "1day"}
     entry_candles = candles_by_tf[entry_tf]
     signal = build_rule_based_trend_signal(
         entry_candles, candles_by_tf[base_tf], PROFILE_ADX[profile], MIN_SCORE, False,
@@ -1240,7 +1245,7 @@ def main():
     # Intraday is the primary profile. Scalping and Swing are fallbacks only.
     # One asset can publish at most one new profile signal per scan cycle.
     interval_specs = {
-        "M5": ("5min", OUTPUT_M5), "M15": ("15min", OUTPUT_M15),
+        "M1": ("1min", OUTPUT_M1), "M15": ("15min", OUTPUT_M15),
         "H1": ("1h", OUTPUT_H1), "H4": ("4h", OUTPUT_H4), "D1": ("1day", OUTPUT_D1),
     }
     profile_priority = ("Intraday", "Scalping", "Swing")
