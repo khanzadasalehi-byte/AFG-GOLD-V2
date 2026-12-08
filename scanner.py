@@ -191,7 +191,7 @@ def send_once(signal, saved):
             signal["entry_price"], signal["sl"], signal["tps"],
             (f"LIMIT ZONE: {signal['entry_low']:,.2f} — {signal['entry_high']:,.2f}" if signal["entry_type"]=="LIMIT"
              else f"Live MARKET quote: {signal['entry_price']:,.2f}")))
-        supabase_update_outbox(key,{"status":"SENT","error_message":None,
+        supabase_update_outbox(key,{"status":"SENT","error":None,
             "telegram_message_id":result.get("message_id"),"sent_at":datetime.now(timezone.utc).isoformat(),
             "updated_at":datetime.now(timezone.utc).isoformat()})
         print(f"Telegram sent: {saved.get('asset')} / {saved.get('profile')} / {saved.get('direction')} / #{saved.get('signal_number')}")
@@ -199,7 +199,7 @@ def send_once(signal, saved):
     except Exception as exc:
         # A timeout/connection failure can be ambiguous; never auto-resend.
         try:
-            supabase_update_outbox(key,{"status":"UNKNOWN","error_message":str(exc)[:1000],
+            supabase_update_outbox(key,{"status":"UNKNOWN","error":str(exc)[:1000],
                 "updated_at":datetime.now(timezone.utc).isoformat()})
         except Exception as db_exc:
             print(f"WARNING: could not mark outbox UNKNOWN: {db_exc}",file=sys.stderr)
@@ -274,20 +274,21 @@ def calculate_target_rrs(entry, stop, targets):
 def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
-def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
-    """Build three progressive targets using risk, ATR and nearby confirmed structure."""
+def adaptive_targets(entry, stop, direction, atr_value, structural_levels=(), profile="Intraday"):
+    """Set profile-scaled targets, preferring confirmed structure when reachable."""
     risk = abs(float(entry) - float(stop))
     atr_value = max(float(atr_value), 1e-9)
     if not np.isfinite(risk) or risk <= 0:
         raise ValueError("Cannot calculate targets without a valid stop distance.")
-    # Minimum progressions; structure may provide a nearer realistic level,
-    # but never below these risk/volatility floors.
-    floors = [max(1.0 * risk, 0.8 * atr_value),
-              max(1.8 * risk, 1.6 * atr_value),
-              max(2.7 * risk, 2.5 * atr_value)]
-    caps = [max(1.8 * risk, 1.5 * atr_value),
-            max(2.8 * risk, 2.5 * atr_value),
-            max(4.0 * risk, 3.8 * atr_value)]
+    # Short, medium and long holding styles use different volatility objectives.
+    multipliers = {
+        "Scalping": ((0.75, 1.35, 2.0), (1.25, 2.0, 2.8)),
+        "Intraday": ((1.0, 1.8, 2.7), (1.8, 2.8, 4.0)),
+        "Swing": ((1.4, 2.5, 3.8), (2.3, 3.8, 5.5)),
+    }
+    floors_rr, caps_rr = multipliers.get(str(profile), multipliers["Intraday"])
+    floors_atr = {"Scalping": (0.55, 1.0, 1.6), "Intraday": (0.8, 1.6, 2.5), "Swing": (1.2, 2.4, 3.8)}.get(str(profile), (0.8, 1.6, 2.5))
+    caps_atr = {"Scalping": (1.2, 2.0, 2.8), "Intraday": (1.5, 2.5, 3.8), "Swing": (2.2, 3.8, 5.5)}.get(str(profile), (1.5, 2.5, 3.8))
     levels = []
     for value in structural_levels or ():
         try:
@@ -299,32 +300,52 @@ def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
             continue
     levels.sort()
     distances = []
-    for i, floor in enumerate(floors):
-        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
-        cap = max(caps[i], floor)
+    for i in range(3):
+        floor = max(floors_rr[i] * risk, floors_atr[i] * atr_value)
+        floor = max(floor, distances[-1] + 0.12 * atr_value if distances else 0.0)
+        cap = max(caps_rr[i] * risk, caps_atr[i] * atr_value, floor)
         structural = next((d for d in levels if floor <= d <= cap), None)
-        distance = structural if structural is not None else floor
-        distances.append(distance)
+        distances.append(structural if structural is not None else floor)
     return [float(entry) + int(direction) * d for d in distances]
+
+
+def structural_stop(entry, direction, atr_value, candles, profile="Intraday"):
+    """Place SL beyond a confirmed recent swing with a profile-sized volatility buffer."""
+    buffers = {"Scalping": 0.12, "Intraday": 0.20, "Swing": 0.30}
+    windows = {"Scalping": 12, "Intraday": 20, "Swing": 30}
+    buffer = buffers.get(str(profile), 0.20) * float(atr_value)
+    window = windows.get(str(profile), 20)
+    closed = candles.iloc[:-1] if len(candles) > 1 else candles
+    sample = closed.tail(window)
+    if len(sample) < 5:
+        raise ValueError("Not enough completed candles to identify a reliable structural stop.")
+    if int(direction) > 0:
+        swing = float(pd.to_numeric(sample["low"], errors="coerce").min())
+        stop = swing - buffer
+        risk = float(entry) - stop
+    else:
+        swing = float(pd.to_numeric(sample["high"], errors="coerce").max())
+        stop = swing + buffer
+        risk = stop - float(entry)
+    # Reject implausibly wide or too-tight structures rather than inventing a stop.
+    max_atr = {"Scalping": 2.2, "Intraday": 3.2, "Swing": 5.0}.get(str(profile), 3.2)
+    min_atr = {"Scalping": 0.45, "Intraday": 0.60, "Swing": 0.80}.get(str(profile), 0.60)
+    if not np.isfinite(risk) or risk < min_atr * atr_value or risk > max_atr * atr_value:
+        raise ValueError(f"No reliable {profile} structural SL: risk={risk:.4f}, ATR={atr_value:.4f}.")
+    return float(stop)
 
 def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     """Rebase MARKET risk levels and the LIMIT reachability check on the live quote."""
     price = float(quote)
     volatility = float(signal["atr"])
-    closed = entry_candles.iloc[:-1]
-    if len(closed) < 8 or not np.isfinite(volatility) or volatility <= 0:
+    if len(entry_candles) < 9 or not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("Not enough completed candles to calculate risk from the live quote.")
     direction = 1 if signal["side"] == "BUY" else -1
-    if direction > 0:
-        swing = float(closed["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-    else:
-        swing = float(closed["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
+    profile = signal.get("profile", "Intraday")
     signal["price"] = price
-    signal["sl"] = price - direction * risk
+    signal["sl"] = structural_stop(price, direction, volatility, entry_candles, profile)
     signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
-                                      signal.get("target_levels", ()))
+                                      signal.get("target_levels", ()), profile)
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["target_rrs"] = target_rrs
     signal["rr"] = format_rr(target_rrs[1])
@@ -462,24 +483,24 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     above = [v for v in pivot_highs[-30:] if v > price]
     support_level = max(below) if below else float(risk_candles["low"].tail(12).min())
     resistance_level = min(above) if above else float(risk_candles["high"].tail(12).max())
-    if side == "BUY":
-        swing = float(closed_a["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        sl = price - risk
+    if side in ("BUY", "SELL"):
+        direction = 1 if side == "BUY" else -1
+        try:
+            sl = structural_stop(price, direction, volatility, a, profile)
+        except ValueError as stop_error:
+            side = "WAIT"
+            score = 0
+            checks = {}
+            direction = 0
+            sl = np.nan
+            reason = f"WAIT — NO VALID STRUCTURAL STOP: {stop_error}"
         entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
-        direction = 1
-    elif side == "SELL":
-        swing = float(closed_a["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        sl = price + risk
-        entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
-        direction = -1
     else:
         sl = risk = entry_low = entry_high = np.nan
         direction = 0
     if side != "WAIT":
         tps = adaptive_targets(price, sl, direction, volatility,
-                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)])
+                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)], profile)
         rr_values = calculate_target_rrs(price, sl, tps)
         rr_text = format_rr(rr_values[1])
         invalidation = sl
@@ -641,6 +662,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
+    profile = signal.get("profile", "Intraday")
     # A zone is a band around recent support (BUY) or resistance (SELL),
     # with width scaled to current volatility rather than a hard-coded price.
     half_width = max(atr_value * 0.15, abs(market) * 0.00005)
@@ -674,7 +696,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
             row["limit_available"] = False
         else:
             limit_tps = adaptive_targets(midpoint, structural_sl, direction, atr_value,
-                                         signal.get("target_levels", ()))
+                                         signal.get("target_levels", ()), profile)
             row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
                         "stop_loss": structural_sl, "tp1": limit_tps[0],
                         "tp2": limit_tps[1], "tp3": limit_tps[2]})
@@ -1141,12 +1163,12 @@ def _send_saved_message(saved,message):
         return False
     try:
         result=send_telegram(message)
-        supabase_update_outbox(key,{"status":"SENT","error_message":None,"telegram_message_id":result.get("message_id"),
+        supabase_update_outbox(key,{"status":"SENT","error":None,"telegram_message_id":result.get("message_id"),
             "sent_at":datetime.now(timezone.utc).isoformat(),"updated_at":datetime.now(timezone.utc).isoformat()})
         print(f"Telegram sent: BTC/USD / {saved.get('profile')} / {saved.get('direction')} / #{saved.get('signal_number')}")
         return True
     except Exception as exc:
-        try: supabase_update_outbox(key,{"status":"UNKNOWN","error_message":str(exc)[:1000],"updated_at":datetime.now(timezone.utc).isoformat()})
+        try: supabase_update_outbox(key,{"status":"UNKNOWN","error":str(exc)[:1000],"updated_at":datetime.now(timezone.utc).isoformat()})
         except Exception: pass
         raise
 
