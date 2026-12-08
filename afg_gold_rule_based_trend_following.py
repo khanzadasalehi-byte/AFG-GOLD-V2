@@ -523,40 +523,11 @@ def timeframe_direction(frame, label):
     return "NEUTRAL"
 
 
-def apply_intraday_direction_gate(signal, h1_df):
-    """Intraday uses M15 for entry and requires H4+H1 trend agreement."""
-    if signal.get("profile") != "Intraday":
-        return signal
-    h4_direction = {
-        "BULLISH": "BUY", "BEARISH": "SELL"
-    }.get(str(signal.get("trend_direction", "NEUTRAL")).upper(), "NEUTRAL")
-    h1_direction = timeframe_direction(h1_df, "H1")
-    signal["trend_1h"] = h1_direction
-    signal["trend_4h"] = h4_direction
-    signal["direction_timeframes"] = {"H4": h4_direction, "H1": h1_direction}
-    signal["direction_label"] = "H4+H1"
-    aligned = h4_direction == h1_direction and h4_direction in ("BUY", "SELL")
-    entry_matches = signal.get("side") == h4_direction
-    checks = dict(signal.get("checks") or {})
-    checks["H4+H1 direction agreement"] = aligned
-    checks["M15 entry matches H4+H1 direction"] = bool(aligned and entry_matches)
-    signal["checks"] = checks
-    if not aligned or not entry_matches:
-        signal["side"] = "WAIT"
-        signal["score"] = 0
-        signal["grade"] = "—"
-        signal["risk_label"] = "NO TRADE"
-        signal["sl"] = np.nan
-        signal["tps"] = [np.nan, np.nan, np.nan]
-        signal["rr"] = "—"
-        signal["invalidation"] = np.nan
-        if not aligned:
-            signal["reason"] = f"WAIT: H4 and H1 are not aligned ({h4_direction}/{h1_direction})"
-        else:
-            signal["reason"] = f"WAIT: M15 entry does not match H4+H1 direction ({h4_direction})"
-        signal["setup_type"] = "WAIT"
-    else:
-        signal["reason"] = "H4+H1 direction aligned; M15 entry setup confirmed"
+def apply_intraday_direction_gate(signal, h1_df=None):
+    """Compatibility pass-through: no mandatory multi-timeframe agreement."""
+    signal["direction_timeframes"] = {}
+    signal["direction_label"] = "RULE-BASED SCORE ONLY"
+    signal["checks"] = dict(signal.get("checks") or {})
     return signal
 
 
@@ -584,28 +555,22 @@ def directional_zone(signal, side):
 
 
 def render_directional_zones(signal, asset_label):
-    """Show both independently calculated structural zones without inventing prices."""
-    st.markdown(f"### {asset_label} — BUY / SELL ZONES")
+    """Display a Shadow Zone only when a valid structural zone exists."""
     buy_zone = directional_zone(signal, "BUY")
     sell_zone = directional_zone(signal, "SELL")
-    z1, z2 = st.columns(2)
-    with z1:
-        if buy_zone:
-            st.markdown("**🟢 BUY ZONE**")
-            st.metric("Support pullback range", f"{fmt(buy_zone[0])} — {fmt(buy_zone[1])}")
-            st.caption("Based on completed-candle swing support · valid only while price remains above the zone")
-        else:
-            st.markdown("**🟢 BUY ZONE**")
-            st.caption("No valid nearby support zone right now — no artificial level is displayed.")
-    with z2:
-        if sell_zone:
-            st.markdown("**🔴 SELL ZONE**")
-            st.metric("Resistance pullback range", f"{fmt(sell_zone[0])} — {fmt(sell_zone[1])}")
-            st.caption("Based on completed-candle swing resistance · valid only while price remains below the zone")
-        else:
-            st.markdown("**🔴 SELL ZONE**")
-            st.caption("No valid nearby resistance zone right now — no artificial level is displayed.")
-    st.caption(f"Setup mode: {signal.get('setup_type', 'TREND')} · Zones are analysis levels, not broker orders.")
+    if not buy_zone and not sell_zone:
+        return
+
+    st.markdown(f"### {asset_label} — SHADOW ZONE")
+    if buy_zone:
+        st.markdown("**🟢 BUY SHADOW ZONE**")
+        st.metric("Support range", f"{fmt(buy_zone[0])} — {fmt(buy_zone[1])}")
+        st.caption("Based on completed-candle swing support; valid only while price remains above the zone.")
+    if sell_zone:
+        st.markdown("**🔴 SELL SHADOW ZONE**")
+        st.metric("Resistance range", f"{fmt(sell_zone[0])} — {fmt(sell_zone[1])}")
+        st.caption("Based on completed-candle swing resistance; valid only while price remains below the zone.")
+    st.caption("Shadow Zone appears only when a valid structural zone is detected; it is not a separate signal strategy.")
 
 # ----------------------- secure settings --------------------
 
@@ -1547,8 +1512,6 @@ try:
             use_session, profile=profile, asset="XAU/USD",
             entry_label=entry_label, trend_label=trend_label
         )
-        if profile == "Intraday":
-            signal = apply_intraday_direction_gate(signal, confirmation_data)
         live_quote, live_quote_time = None, None
         if (signal["side"] in ("BUY", "SELL")
                 or st.session_state.get("active_signal_key")):
@@ -1572,8 +1535,6 @@ except Exception as exc:
             use_session, profile=profile, asset="XAU/USD",
             entry_label=entry_label, trend_label=trend_label
         )
-        if profile == "Intraday" and confirmation_data is not None:
-            signal = apply_intraday_direction_gate(signal, confirmation_data)
         signal["reason"] = "USING LAST VERIFIED CANDLES — LIVE DATA TEMPORARILY UNAVAILABLE"
         st.warning(f"Twelve Data temporarily unavailable: {html.escape(str(exc))}")
         st.caption("Showing the last successfully received real market candles. The saved active signal is recovered from Supabase below; no new signal is published from stale candles.")
@@ -1982,8 +1943,6 @@ if profile in ("Scalping", "Intraday", "Swing"):
                 profile=profile, asset="BTC/USD",
                 entry_label=_btc_entry_label, trend_label=_btc_trend_label
             )
-            if profile == "Intraday":
-                btc_signal = apply_intraday_direction_gate(btc_signal, _btc_confirmation_data)
     except Exception as btc_data_exc:
         st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
         st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
