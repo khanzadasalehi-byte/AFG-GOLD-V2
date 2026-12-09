@@ -852,31 +852,48 @@ def limit_entry_candle_stop_hit(active_row, candles, touch_time):
     except Exception:
         return False
 
-def terminal_trade_event(active_row, candles):
-    """Return SL or TP3 for a trade, using post-entry completed candles only.
+def trade_progress_event(active_row, candles):
+    """Track TP1/TP2 milestones and terminal SL/TP3 on completed post-entry candles.
 
-    If one OHLC candle spans both SL and TP3, SL is treated as first (conservative)
-    because candle data cannot establish the intrabar price path.
+    When SL and a target occur in the same OHLC candle, SL wins conservatively
+    because candle data cannot prove which price was reached first.
     """
     try:
         direction = str(active_row.get("direction", "")).upper()
         opened = active_row.get("trade_opened_at") or active_row.get("generated_at")
         later = closed_candles_after(candles, opened)
-        if later.empty:
-            return None
+        if later.empty or direction not in ("BUY", "SELL"):
+            return [], None
         sl = float(active_row["stop_loss"])
-        tp3 = float(active_row["tp3"])
+        targets = [float(active_row[k]) for k in ("tp1", "tp2", "tp3")]
+        reached = []
         for ts, candle in later.iterrows():
             lo, hi = float(candle["low"]), float(candle["high"])
             sl_hit = lo <= sl if direction == "BUY" else hi >= sl
-            tp_hit = hi >= tp3 if direction == "BUY" else lo <= tp3
             if sl_hit:
-                return {"status": "INVALIDATED", "reason": "SL HIT — SIGNAL CLOSED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
-            if tp_hit:
-                return {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
-    except Exception:
-        return None
-    return None
+                return reached, {"status": "INVALIDATED", "reason": "SL HIT — SIGNAL CLOSED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
+            for index, target in enumerate(targets, start=1):
+                hit = hi >= target if direction == "BUY" else lo <= target
+                token = f"TP{index} HIT"
+                if hit and token not in reached:
+                    reached.append(token)
+                if index == 3 and token in reached:
+                    return reached, {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
+        return reached, None
+    except (KeyError, TypeError, ValueError, IndexError):
+        return [], None
+
+
+def _saved_target_milestones(active_row):
+    reason = str(active_row.get("last_review_reason") or "").upper()
+    return [f"TP{i} HIT" for i in (1, 2) if f"TP{i} HIT" in reason]
+
+
+def _compose_signal_review(milestones, suffix=None):
+    parts = list(milestones)
+    if suffix:
+        parts.append(suffix)
+    return "; ".join(parts) if parts else (suffix or "TRADE OPEN — OUTCOME PENDING")
 
 def profile_validity_minutes(profile):
     """Compatibility value for the legacy expires_at database field.
@@ -888,113 +905,97 @@ def profile_validity_minutes(profile):
     return 100 * 365 * 24 * 60
 
 def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
-    """Manage Rule-Based Trend signal entry, SL/TP and non-time-based lifecycle.
-
-    Signals are advisory snapshots, not broker orders. Only the Rule-Based
-    Trend engine creates candidates; no timer expires an active signal.
-    """
+    """Persist target milestones and terminal results before replacing an old signal."""
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
-    # Legacy expires_at is deliberately ignored: no countdown-based expiry.
 
-    # A newly confirmed strategy setup has priority over the previous signal's
-    # timer. Close its advisory snapshot and let the caller persist/send the
-    # newly validated Rule-Based Trend setup immediately.
-    # The strategy engine only supplies BUY/SELL here after its full filters pass.
-    if isinstance(candidate_signal, dict):
-        candidate_side = str(candidate_signal.get("side", "WAIT")).upper()
-        candidate_market_open = bool(candidate_signal.get("market_open", True))
-        candidate_candle = candidate_signal.get("candle_time")
-        active_side = str(active_row.get("direction", "")).upper()
-        try:
-            candidate_candle = pd.Timestamp(candidate_candle)
-            active_candle = pd.Timestamp(active_row.get("candle_time"))
-            if candidate_candle.tzinfo is None:
-                candidate_candle = candidate_candle.tz_localize("UTC")
-            else:
-                candidate_candle = candidate_candle.tz_convert("UTC")
-            if active_candle.tzinfo is None:
-                active_candle = active_candle.tz_localize("UTC")
-            else:
-                active_candle = active_candle.tz_convert("UTC")
-            is_new_setup = candidate_candle > active_candle
-        except Exception:
-            is_new_setup = False
-        if (candidate_side in ("BUY", "SELL") and candidate_market_open
-                and (candidate_side != active_side or is_new_setup)):
-            replacement_reason = (
-                f"REPLACED BY NEW VALID {candidate_side} SETUP; "
-                "PREVIOUS SIGNAL CLOSED AND RETAINED IN HISTORY"
-            )
-            supabase_update_signal(active_row["signal_key"], {
-                "status": "INVALIDATED",
-                "closed_at": now_utc.isoformat(),
-                "last_review_at": now_utc.isoformat(),
-                "last_review_reason": replacement_reason,
-            })
-            return None, {
-                "state": "REPLACED_BY_NEW_VALID_SETUP",
-                "reason": replacement_reason,
-                "previous_direction": active_side,
-                "new_direction": candidate_side,
-            }
-
-    # MARKET entries activate immediately; LIMIT entries remain eligible until
-    # touched or replaced by a newer valid strategy setup. No time cutoff.
-    valid_candles = candles
+    # Activate MARKET immediately; LIMIT only after its zone is actually touched.
     if not opened_at and entry_type == "MARKET":
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
     if not opened_at and entry_type == "LIMIT":
-        touch_time = find_limit_entry_touch(active_row, valid_candles)
+        touch_time = find_limit_entry_touch(active_row, candles)
         if touch_time:
-            if limit_entry_candle_stop_hit(active_row, valid_candles, touch_time):
+            if limit_entry_candle_stop_hit(active_row, candles, touch_time):
                 supabase_update_signal(active_row["signal_key"], {
                     "status": "INVALIDATED", "closed_at": touch_time,
                     "last_review_at": now_utc.isoformat(),
-                    "last_review_reason": "STOP LOSS ALSO TOUCHED IN LIMIT ENTRY CANDLE; CONSERVATIVE CLOSE",
+                    "last_review_reason": "SL HIT ON LIMIT ENTRY CANDLE — CONSERVATIVE CLOSE; OUTCOME RECORDED",
                 })
                 return None, {"state": "STOPPED_ON_ENTRY_CANDLE"}
             active_row = supabase_mark_trade_open(active_row["signal_key"], touch_time)
             opened_at = active_row.get("trade_opened_at") or touch_time
 
+    milestones = _saved_target_milestones(active_row)
     if opened_at:
-        # Latest verified quote takes priority for immediate software SL monitoring.
-        live_sl_hit = False
+        newly_reached, candle_terminal = trade_progress_event(active_row, candles)
+        milestones = list(dict.fromkeys(milestones + newly_reached))
+
+        # A completed-candle terminal result is authoritative and is checked
+        # before replacement, so a new signal cannot erase the old outcome.
+        if candle_terminal:
+            terminal_token = "TP3 HIT" if "TP3" in candle_terminal["reason"] else "SL HIT"
+            reason = _compose_signal_review(milestones, terminal_token if terminal_token not in milestones else "")
+            supabase_update_signal(active_row["signal_key"], {
+                "status": "INVALIDATED", "closed_at": candle_terminal["time"],
+                "last_review_at": now_utc.isoformat(),
+                "last_review_reason": reason + "; OUTCOME RECORDED",
+            })
+            candle_terminal["previous_direction"] = str(active_row.get("direction", "")).upper()
+            return None, candle_terminal
+
+        # Current quote can confirm a live SL between completed candles.
         try:
-            q = float(live_quote) if live_quote is not None else np.nan
-            sl_level = float(active_row["stop_loss"])
-            direction = str(active_row.get("direction", "")).upper()
-            if np.isfinite(q) and np.isfinite(sl_level):
-                live_sl_hit = (q <= sl_level) if direction == "BUY" else (q >= sl_level)
+            quote = float(live_quote) if live_quote is not None else np.nan
+            stop = float(active_row["stop_loss"])
+            side = str(active_row.get("direction", "")).upper()
+            live_sl_hit = np.isfinite(quote) and (quote <= stop if side == "BUY" else quote >= stop)
         except (TypeError, ValueError, KeyError):
             live_sl_hit = False
         if live_sl_hit:
-            event = {
-                "status": "INVALIDATED", "reason": "LIVE STOP LOSS HIT",
-                "time": now_utc.isoformat(), "previous_direction": str(active_row.get("direction", "")).upper(),
-                "state": "LIVE_STOP_LOSS_HIT",
-            }
+            reason = _compose_signal_review(milestones, "SL HIT") + "; LIVE QUOTE CROSSED STOP LOSS; OUTCOME RECORDED"
             supabase_update_signal(active_row["signal_key"], {
-                "status": event["status"], "closed_at": event["time"],
-                "last_review_at": now_utc.isoformat(),
-                "last_review_reason": "SL HIT — LIVE QUOTE CROSSED STOP LOSS; OUTCOME RECORDED",
+                "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+                "last_review_at": now_utc.isoformat(), "last_review_reason": reason,
             })
-            return None, event
+            return None, {"state": "LIVE_STOP_LOSS_HIT", "reason": reason,
+                        "previous_direction": str(active_row.get("direction", "")).upper()}
 
-        event = terminal_trade_event(active_row, candles)
-        if event:
-            event["previous_direction"] = str(active_row.get("direction", "")).upper()
+        # Persist newly reached partial targets even while the trade remains open.
+        old_milestones = _saved_target_milestones(active_row)
+        if milestones != old_milestones:
             supabase_update_signal(active_row["signal_key"], {
-                "status": event["status"], "closed_at": event["time"],
                 "last_review_at": now_utc.isoformat(),
-                "last_review_reason": event["reason"] + "; READY FOR A NEW SETUP",
+                "last_review_reason": _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING"),
             })
-            return None, event
+            active_row["last_review_reason"] = _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING")
 
-        return active_row, {"state": "OPEN"}
+    # Only after checking the old trade's candle history/results may a newer
+    # valid setup replace it. Preserve reached TP milestones in the close reason.
+    if isinstance(candidate_signal, dict):
+        candidate_side = str(candidate_signal.get("side", "WAIT")).upper()
+        candidate_market_open = bool(candidate_signal.get("market_open", True))
+        active_side = str(active_row.get("direction", "")).upper()
+        try:
+            candidate_candle = pd.Timestamp(candidate_signal.get("candle_time"))
+            active_candle = pd.Timestamp(active_row.get("candle_time"))
+            candidate_candle = candidate_candle.tz_localize("UTC") if candidate_candle.tzinfo is None else candidate_candle.tz_convert("UTC")
+            active_candle = active_candle.tz_localize("UTC") if active_candle.tzinfo is None else active_candle.tz_convert("UTC")
+            is_new_setup = candidate_candle > active_candle
+        except Exception:
+            is_new_setup = False
+        if candidate_side in ("BUY", "SELL") and candidate_market_open and (candidate_side != active_side or is_new_setup):
+            replacement_reason = _compose_signal_review(
+                milestones, f"REPLACED BY NEW VALID {candidate_side} SETUP — NO TERMINAL SL/TP3 BEFORE REPLACEMENT"
+            )
+            supabase_update_signal(active_row["signal_key"], {
+                "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+                "last_review_at": now_utc.isoformat(), "last_review_reason": replacement_reason,
+            })
+            return None, {"state": "REPLACED_BY_NEW_VALID_SETUP", "reason": replacement_reason,
+                        "previous_direction": active_side, "new_direction": candidate_side}
 
-    return active_row, {"state": "PENDING_LIMIT"}
+    return (active_row, {"state": "OPEN"}) if opened_at else (active_row, {"state": "PENDING_LIMIT"})
 
 def supabase_publish_signal_atomic(snapshot, entry_snapshot):
     """Create the Market row and its immutable Limit companion in one DB transaction."""
