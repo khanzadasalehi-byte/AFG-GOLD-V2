@@ -711,6 +711,37 @@ def supabase_get_signal(signal_key):
     rows = response.json()
     return rows[0] if rows else None
 
+def supabase_load_recent_signal_history(limit=100):
+    """Load saved signal snapshots so refreshes never hide previous outcomes."""
+    if not supabase_ready():
+        raise RuntimeError("Supabase is required to load persistent signal history.")
+    response = requests.get(
+        f"{supabase_url}/rest/v1/signals",
+        params={"select": "signal_number,asset,profile,direction,entry_price,stop_loss,tp1,tp2,tp3,status,generated_at,closed_at,last_review_reason",
+                "order": "generated_at.desc", "limit": str(max(1, min(int(limit), 200)))},
+        headers=supabase_service_headers(), timeout=15)
+    response.raise_for_status()
+    rows = response.json()
+    if not isinstance(rows, list):
+        raise RuntimeError("Supabase returned invalid signal history.")
+    return rows
+
+
+def signal_history_label(row):
+    reason = str(row.get("last_review_reason") or "").upper()
+    status = str(row.get("status") or "UNKNOWN").upper()
+    if "STOP LOSS" in reason or "SL HIT" in reason: return "SL HIT"
+    if "TP3 HIT" in reason or "TARGET COMPLETED" in reason: return "TP3 HIT — COMPLETED"
+    if "TP2 HIT" in reason: return "TP2 HIT"
+    if "TP1 HIT" in reason: return "TP1 HIT"
+    if "REPLACED" in reason: return "REPLACED BY NEW SIGNAL"
+    if "WIN RECORDED" in reason: return "WIN — MANUALLY RECORDED"
+    if "LOSS RECORDED" in reason: return "LOSS — MANUALLY RECORDED"
+    if status == "ACTIVE": return "ACTIVE — OUTCOME PENDING"
+    if status == "INVALIDATED": return "CLOSED — CHECK REVIEW REASON"
+    return status
+
+
 def supabase_load_latest_active_signal(profile, asset="XAU/USD"):
     """Recover ACTIVE signal by BOTH asset and profile; never mix XAU with BTC."""
     if not supabase_ready():
@@ -1901,6 +1932,29 @@ if st.session_state.get("outcome_storage_error"):
     st.error("Trade-result storage error: " + html.escape(st.session_state["outcome_storage_error"]))
 
 # ----------------------- analysis / audit --------------------
+
+st.markdown("### PERSISTENT SIGNAL HISTORY — XAU/USD & BTC/USD")
+st.caption("All saved signals remain visible after refresh and after newer signals are published. ACTIVE means outcome is pending.")
+if supabase_ready():
+    try:
+        _history_rows = supabase_load_recent_signal_history(100)
+        _history_view = [{
+            "Signal": f"#{r.get('signal_number') or '—'}", "Asset": r.get("asset", "—"),
+            "Profile": r.get("profile", "—"), "Direction": r.get("direction", "—"),
+            "Entry": r.get("entry_price"), "SL": r.get("stop_loss"),
+            "TP1": r.get("tp1"), "TP2": r.get("tp2"), "TP3": r.get("tp3"),
+            "Result / Status": signal_history_label(r), "Created (UTC)": r.get("generated_at", "—"),
+            "Closed (UTC)": r.get("closed_at") or "—",
+            "Last review": r.get("last_review_reason") or "Awaiting outcome"
+        } for r in _history_rows]
+        if _history_view:
+            st.dataframe(pd.DataFrame(_history_view), use_container_width=True, hide_index=True)
+        else:
+            st.info("No saved signals are available yet.")
+    except Exception as _history_exc:
+        st.error("Signal history could not be loaded: " + html.escape(str(_history_exc)))
+else:
+    st.warning("Connect Supabase to preserve signal history across refreshes.")
 
 st.markdown("### MARKET FILTERS")
 m1, m2, m3, m4 = st.columns(4)
