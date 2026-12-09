@@ -984,7 +984,11 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             is_new_setup = candidate_candle > active_candle
         except Exception:
             is_new_setup = False
-        if candidate_side in ("BUY", "SELL") and candidate_market_open and (candidate_side != active_side or is_new_setup):
+        # Same-direction candles are continuation, not replacement. Keep the
+        # original signal snapshot active until SL/TP3, or a genuinely valid
+        # opposite-direction setup appears. This prevents 1-minute rescans
+        # from repeatedly replacing an unchanged BUY/SELL trade.
+        if candidate_side in ("BUY", "SELL") and candidate_market_open and candidate_side != active_side:
             replacement_reason = _compose_signal_review(
                 milestones, f"REPLACED BY NEW VALID {candidate_side} SETUP — NO TERMINAL SL/TP3 BEFORE REPLACEMENT"
             )
