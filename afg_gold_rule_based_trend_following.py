@@ -265,6 +265,8 @@ def structural_stop(entry, direction, atr_value, candles, profile="Intraday"):
     min_atr = {"Scalping": 0.45, "Intraday": 0.60, "Swing": 0.80}.get(str(profile), 0.60)
     if not np.isfinite(risk) or risk < min_atr * atr_value or risk > max_atr * atr_value:
         raise ValueError(f"No reliable {profile} structural SL: risk={risk:.4f}, ATR={atr_value:.4f}.")
+    if (int(direction) > 0 and not stop < float(entry)) or (int(direction) < 0 and not stop > float(entry)):
+        raise ValueError("Structural SL is not on the protective side of the entry.")
     return float(stop)
 
 def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
@@ -349,7 +351,7 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
 
 PROFILE_TIMEFRAMES = {
     "Scalping": {"entry_interval": "1min", "trend_interval": "15min", "entry_label": "1M", "trend_label": "15M", "entry_output": 500, "trend_output": 300},
-    "Intraday": {"entry_interval": "15min", "trend_interval": "4h", "entry_label": "15M", "trend_label": "4H", "entry_output": 300, "trend_output": 300},
+    "Intraday": {"entry_interval": "1h", "trend_interval": "4h", "entry_label": "1H", "trend_label": "4H", "entry_output": 300, "trend_output": 300},
     "Swing": {"entry_interval": "4h", "trend_interval": "1day", "entry_label": "4H", "trend_label": "1D", "entry_output": 300, "trend_output": 300},
 }
 
