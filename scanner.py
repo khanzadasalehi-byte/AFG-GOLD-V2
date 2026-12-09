@@ -332,6 +332,8 @@ def structural_stop(entry, direction, atr_value, candles, profile="Intraday"):
     min_atr = {"Scalping": 0.45, "Intraday": 0.60, "Swing": 0.80}.get(str(profile), 0.60)
     if not np.isfinite(risk) or risk < min_atr * atr_value or risk > max_atr * atr_value:
         raise ValueError(f"No reliable {profile} structural SL: risk={risk:.4f}, ATR={atr_value:.4f}.")
+    if (int(direction) > 0 and not stop < float(entry)) or (int(direction) < 0 and not stop > float(entry)):
+        raise ValueError("Structural SL is not on the protective side of the entry.")
     return float(stop)
 
 def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
@@ -452,9 +454,22 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
 
     long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
     side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
-    checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
+    checks = dict(long_checks if side == "BUY" else short_checks if side == "SELL" else {})
     score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
     setup_type = "TREND"
+
+    # Require both completed profile timeframes to confirm the same direction.
+    entry_bullish = bool(x.ema20 > x.ema50 and x.close > x.ema200)
+    entry_bearish = bool(x.ema20 < x.ema50 and x.close < x.ema200)
+    trend_bullish = bool(trend.ema20 > trend.ema50 and trend.close > trend.ema200)
+    trend_bearish = bool(trend.ema20 < trend.ema50 and trend.close < trend.ema200)
+    pair_aligned = ((side == "BUY" and entry_bullish and trend_bullish)
+                    or (side == "SELL" and entry_bearish and trend_bearish))
+    pair_alignment_failed = side in ("BUY", "SELL") and not pair_aligned
+    if side in ("BUY", "SELL"):
+        checks["Entry/trend timeframe direction agreement"] = pair_aligned
+    if pair_alignment_failed:
+        side, score = "WAIT", 0
 
     if use_session and not in_session:
         side = "WAIT"
@@ -510,7 +525,9 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
+        reason = (market_state if not market_open else
+                  "WAIT: entry and higher timeframe directions disagree" if pair_alignment_failed else
+                  "WAIT FOR A VALID TREND SETUP")
     trend_direction = ("BULLISH" if trend.ema20 > trend.ema50 and trend.close > trend.ema200
                        else "BEARISH" if trend.ema20 < trend.ema50 and trend.close < trend.ema200
                        else "NEUTRAL")
