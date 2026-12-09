@@ -871,9 +871,9 @@ def terminal_trade_event(active_row, candles):
             sl_hit = lo <= sl if direction == "BUY" else hi >= sl
             tp_hit = hi >= tp3 if direction == "BUY" else lo <= tp3
             if sl_hit:
-                return {"status": "INVALIDATED", "reason": "STOP LOSS HIT", "time": pd.Timestamp(ts).isoformat()}
+                return {"status": "INVALIDATED", "reason": "SL HIT — SIGNAL CLOSED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
             if tp_hit:
-                return {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED", "time": pd.Timestamp(ts).isoformat()}
+                return {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
     except Exception:
         return None
     return None
@@ -923,8 +923,8 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
         if (candidate_side in ("BUY", "SELL") and candidate_market_open
                 and (candidate_side != active_side or is_new_setup)):
             replacement_reason = (
-                f"REPLACED IMMEDIATELY BY NEW VALID {candidate_side} SETUP; "
-                "NO WAIT FOR PREVIOUS SIGNAL COUNTDOWN"
+                f"REPLACED BY NEW VALID {candidate_side} SETUP; "
+                "PREVIOUS SIGNAL CLOSED AND RETAINED IN HISTORY"
             )
             supabase_update_signal(active_row["signal_key"], {
                 "status": "INVALIDATED",
@@ -978,7 +978,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             supabase_update_signal(active_row["signal_key"], {
                 "status": event["status"], "closed_at": event["time"],
                 "last_review_at": now_utc.isoformat(),
-                "last_review_reason": "LIVE QUOTE CROSSED STOP LOSS; SIGNAL CLOSED",
+                "last_review_reason": "SL HIT — LIVE QUOTE CROSSED STOP LOSS; OUTCOME RECORDED",
             })
             return None, event
 
