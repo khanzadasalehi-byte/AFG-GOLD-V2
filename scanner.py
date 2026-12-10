@@ -275,38 +275,28 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 def adaptive_targets(entry, stop, direction, atr_value, structural_levels=(), profile="Intraday"):
-    """Set profile-scaled targets, preferring confirmed structure when reachable."""
-    risk = abs(float(entry) - float(stop))
-    atr_value = max(float(atr_value), 1e-9)
-    if not np.isfinite(risk) or risk <= 0:
-        raise ValueError("Cannot calculate targets without a valid stop distance.")
-    # Short, medium and long holding styles use different volatility objectives.
-    multipliers = {
-        "Scalping": ((0.75, 1.35, 2.0), (1.25, 2.0, 2.8)),
-        "Intraday": ((1.0, 1.8, 2.7), (1.8, 2.8, 4.0)),
-        "Swing": ((1.4, 2.5, 3.8), (2.3, 3.8, 5.5)),
-    }
-    floors_rr, caps_rr = multipliers.get(str(profile), multipliers["Intraday"])
-    floors_atr = {"Scalping": (0.55, 1.0, 1.6), "Intraday": (0.8, 1.6, 2.5), "Swing": (1.2, 2.4, 3.8)}.get(str(profile), (0.8, 1.6, 2.5))
-    caps_atr = {"Scalping": (1.2, 2.0, 2.8), "Intraday": (1.5, 2.5, 3.8), "Swing": (2.2, 3.8, 5.5)}.get(str(profile), (1.5, 2.5, 3.8))
-    levels = []
-    for value in structural_levels or ():
-        try:
-            value = float(value)
-            distance = (value - float(entry)) * int(direction)
-            if np.isfinite(value) and distance > 0:
-                levels.append(distance)
-        except (TypeError, ValueError):
-            continue
-    levels.sort()
-    distances = []
-    for i in range(3):
-        floor = max(floors_rr[i] * risk, floors_atr[i] * atr_value)
-        floor = max(floor, distances[-1] + 0.12 * atr_value if distances else 0.0)
-        cap = max(caps_rr[i] * risk, caps_atr[i] * atr_value, floor)
-        structural = next((d for d in levels if floor <= d <= cap), None)
-        distances.append(structural if structural is not None else floor)
-    return [float(entry) + int(direction) * d for d in distances]
+    """Return exact TP1=1R, TP2=2R and TP3=3R from the validated structural SL.
+
+    Keep the original signature for compatibility with existing callers.
+    ATR and market structure continue to determine/validate the stop loss;
+    these inputs do not distort the fixed reward multiples.
+    """
+    entry = float(entry)
+    stop = float(stop)
+    direction = int(direction)
+    risk = abs(entry - stop)
+
+    if direction not in (-1, 1):
+        raise ValueError("Direction must be +1 for BUY or -1 for SELL.")
+    if not np.isfinite(entry) or not np.isfinite(stop) or not np.isfinite(risk) or risk <= 0:
+        raise ValueError("Cannot calculate 1R/2R/3R targets without a valid entry and stop.")
+    if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
+        raise ValueError("Stop loss is not on the protective side of the entry.")
+
+    return [
+        round(entry + direction * risk * multiple, 2)
+        for multiple in (1.0, 2.0, 3.0)
+    ]
 
 
 def structural_stop(entry, direction, atr_value, candles, profile="Intraday"):
@@ -350,7 +340,7 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
                                       signal.get("target_levels", ()), profile)
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["target_rrs"] = target_rrs
-    signal["rr"] = format_rr(target_rrs[1])
+    signal["rr"] = format_rr(target_rrs[2])
     signal["entry_low"] = price - 0.12 * volatility
     signal["entry_high"] = price + 0.12 * volatility
     signal["live_quote_time"] = quote_time
@@ -517,7 +507,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         tps = adaptive_targets(price, sl, direction, volatility,
                                [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)], profile)
         rr_values = calculate_target_rrs(price, sl, tps)
-        rr_text = format_rr(rr_values[1])
+        rr_text = format_rr(rr_values[2])
         invalidation = sl
         grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
@@ -1156,7 +1146,7 @@ def publish_and_notify(signal, asset, profile):
     signal["entry_high"] = float(saved["zone_high"]) if saved.get("zone_high") is not None else np.nan
     signal["sl"] = float(saved["stop_loss"])
     signal["tps"] = [float(saved["tp1"]),float(saved["tp2"]),float(saved["tp3"])]
-    signal["rr"] = format_rr(calculate_target_rrs(signal["price"],signal["sl"],signal["tps"])[1])
+    signal["rr"] = format_rr(calculate_target_rrs(signal["price"],signal["sl"],signal["tps"])[2])
     signal["profile"] = profile
     signal["asset"] = asset
     signal["signal_number"] = saved.get("signal_number")
