@@ -472,10 +472,6 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
                              if label == "M1" else get_candles(api_key, interval, size, symbol=asset))
         except Exception as exc:
             failures.append(f"{label}: {exc}")
-            # A 429 is account-level throttling. Stop this asset's remaining
-            # timeframe requests instead of multiplying the rate-limit load.
-            if "rate limit" in str(exc).lower() or "429" in str(exc):
-                break
     labels = list(specs)
     for entry_label in ("M1", "H1", "H4"):
         i = labels.index(entry_label)
@@ -607,32 +603,10 @@ telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 
 
 def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
-    """Fetch OHLC candles with per-session caching and fast rate-limit handling.
-
-    Successful candles are cached for 5 minutes (M1: 45 seconds). A 429 is
-    never retried with long sleeps: the app enters a short account-level
-    cooldown and returns control to Streamlit immediately.
-    """
+    """Fetch and normalize OHLC candles from Twelve Data."""
     key = str(api_key or api_key_secret or "").strip()
     if not key:
         raise RuntimeError("Missing Twelve Data API key (TWELVE_DATA_API_KEY).")
-
-    now = time.time()
-    ttl = 45 if str(interval).lower() in ("1min", "1m") else 300
-    cache = st.session_state.setdefault("_afg_twelve_data_candle_cache", {})
-    key_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
-    cache_key = (key_hash, str(symbol), str(interval), int(outputsize))
-    cached = cache.get(cache_key)
-    if cached and now - cached["fetched_at"] < ttl:
-        return cached["frame"].copy()
-
-    cooldown_until = float(st.session_state.get("_afg_twelve_data_rate_limit_until", 0) or 0)
-    if now < cooldown_until:
-        remaining = int(cooldown_until - now) + 1
-        raise RuntimeError(
-            f"Twelve Data rate limit cooldown ({remaining}s remaining); "
-            f"using no stale {symbol} {interval} candles and generating no new signal."
-        )
 
     params = {
         "symbol": symbol,
@@ -642,24 +616,29 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
         "format": "JSON",
         "timezone": "UTC",
     }
-    try:
+    response = None
+    for attempt in range(3):
         response = requests.get(
-            "https://api.twelvedata.com/time_series", params=params, timeout=(4, 8)
+            "https://api.twelvedata.com/time_series", params=params, timeout=25
         )
-    except requests.RequestException as exc:
-        raise RuntimeError(f"Twelve Data connection failed for {symbol} {interval}: {exc}") from exc
+        if response.status_code != 429:
+            break
+        retry_after = response.headers.get("Retry-After")
+        try:
+            wait_seconds = float(retry_after) if retry_after else 15 * (attempt + 1)
+        except (TypeError, ValueError):
+            wait_seconds = 15 * (attempt + 1)
+        if attempt < 2:
+            time.sleep(min(max(wait_seconds, 5), 45))
 
+    if response is None:
+        raise RuntimeError(f"No response from Twelve Data for {symbol} {interval}.")
     if response.status_code == 429:
-        st.session_state["_afg_twelve_data_rate_limit_until"] = time.time() + 60
-        raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; retry is paused for 60 seconds.")
+        raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; no signal generated.")
     response.raise_for_status()
     payload = response.json()
     if not isinstance(payload, dict) or "values" not in payload:
-        code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
-        message = payload.get("message", code or "no candle data") if isinstance(payload, dict) else "invalid API response"
-        if code == "429" or "rate limit" in str(message).lower():
-            st.session_state["_afg_twelve_data_rate_limit_until"] = time.time() + 60
-            raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; retry is paused for 60 seconds.")
+        message = payload.get("message", payload.get("code", "no candle data")) if isinstance(payload, dict) else "invalid API response"
         raise RuntimeError(f"Twelve Data {symbol} {interval}: {message}")
 
     frame = pd.DataFrame(payload["values"])
@@ -674,10 +653,7 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     if frame.empty:
         raise RuntimeError(f"Twelve Data returned no usable candles for {symbol} {interval}.")
     frame = frame.sort_values("datetime").drop_duplicates(subset=["datetime"])
-    result = frame.set_index("datetime")
-    cache[cache_key] = {"fetched_at": time.time(), "frame": result.copy()}
-    st.session_state["_afg_twelve_data_candle_cache"] = cache
-    return result
+    return frame.set_index("datetime")
 
 
 def get_m1_candles(api_key, interval="1min", outputsize=500, symbol="XAU/USD"):
@@ -1587,7 +1563,7 @@ if hasattr(st, "fragment"):
 else:
     st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
-st.sidebar.caption("Signal lifecycle check: every 1 minute · candle cache: M1 45 seconds / other timeframes 5 minutes · rate-limit cooldown: 60 seconds")
+st.sidebar.caption("Signal lifecycle check: every 1 minute · candle cache: M1 45 seconds / other profiles 5 minutes")
 _last_check_label = st.session_state.get("_afg_market_check_label")
 if _last_check_label:
     st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
