@@ -1769,7 +1769,7 @@ if st.session_state.get("signal_signature") != signature:
             apply_entry_snapshot(signal, signal["limit_snapshot"])
     else:
         st.session_state["signal_generated_at"] = datetime.now(timezone.utc)
-        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=_btc_valid_minutes)
+        st.session_state["signal_expires_at"] = st.session_state["signal_generated_at"] + timedelta(minutes=valid_minutes)
         st.session_state["active_signal_key"] = make_signal_key(profile, signal["side"], signal["candle_time"]) if signal["side"] in ("BUY", "SELL") else None
     if recovered_snapshot:
         signal["signal_number"] = recovered_snapshot.get("signal_number")
