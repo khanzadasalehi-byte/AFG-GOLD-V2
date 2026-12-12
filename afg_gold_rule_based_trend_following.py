@@ -600,6 +600,65 @@ def secret_value(name):
 
 api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
+
+
+def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
+    """Fetch and normalize OHLC candles from Twelve Data."""
+    key = str(api_key or api_key_secret or "").strip()
+    if not key:
+        raise RuntimeError("Missing Twelve Data API key (TWELVE_DATA_API_KEY).")
+
+    params = {
+        "symbol": symbol,
+        "interval": interval,
+        "outputsize": int(outputsize),
+        "apikey": key,
+        "format": "JSON",
+        "timezone": "UTC",
+    }
+    response = None
+    for attempt in range(3):
+        response = requests.get(
+            "https://api.twelvedata.com/time_series", params=params, timeout=25
+        )
+        if response.status_code != 429:
+            break
+        retry_after = response.headers.get("Retry-After")
+        try:
+            wait_seconds = float(retry_after) if retry_after else 15 * (attempt + 1)
+        except (TypeError, ValueError):
+            wait_seconds = 15 * (attempt + 1)
+        if attempt < 2:
+            time.sleep(min(max(wait_seconds, 5), 45))
+
+    if response is None:
+        raise RuntimeError(f"No response from Twelve Data for {symbol} {interval}.")
+    if response.status_code == 429:
+        raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; no signal generated.")
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict) or "values" not in payload:
+        message = payload.get("message", payload.get("code", "no candle data")) if isinstance(payload, dict) else "invalid API response"
+        raise RuntimeError(f"Twelve Data {symbol} {interval}: {message}")
+
+    frame = pd.DataFrame(payload["values"])
+    required = ["datetime", "open", "high", "low", "close"]
+    missing = [column for column in required if column not in frame.columns]
+    if missing:
+        raise RuntimeError(f"Twelve Data {symbol} {interval} response is missing: {', '.join(missing)}.")
+    for column in ("open", "high", "low", "close"):
+        frame[column] = pd.to_numeric(frame[column], errors="coerce")
+    frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
+    frame = frame.dropna(subset=required)
+    if frame.empty:
+        raise RuntimeError(f"Twelve Data returned no usable candles for {symbol} {interval}.")
+    frame = frame.sort_values("datetime").drop_duplicates(subset=["datetime"])
+    return frame.set_index("datetime")
+
+
+def get_m1_candles(api_key, interval="1min", outputsize=500, symbol="XAU/USD"):
+    """M1 adapter used by the automatic timeframe selector."""
+    return get_candles(api_key, interval, outputsize, symbol=symbol)
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 # Telegram delivery is handled only by the GitHub Actions Scanner.
