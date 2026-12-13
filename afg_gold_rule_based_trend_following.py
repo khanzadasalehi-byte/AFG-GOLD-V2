@@ -472,6 +472,8 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
                              if label == "M1" else get_candles(api_key, interval, size, symbol=asset))
         except Exception as exc:
             failures.append(f"{label}: {exc}")
+            if "rate limit" in str(exc).lower() or "retry paused" in str(exc).lower():
+                break  # one account-level throttle: do not fire four more requests
     labels = list(specs)
     for entry_label in ("M1", "H1", "H4"):
         i = labels.index(entry_label)
@@ -505,8 +507,8 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         selected["candidate_count"] = len(candidates)
         selected["candidate_failures"] = failures
         return selected
-    if not frames:
-        raise RuntimeError("No timeframe data could be evaluated: " + " | ".join(failures))
+    if len(frames) < 2:
+        raise RuntimeError("Not enough distinct timeframe data to evaluate a signal: " + " | ".join(failures))
     # Display a genuine WAIT analysis from the broadest available pair.
     entry_label, trend_label = ("H1", "H4") if "H1" in frames and "H4" in frames else (labels[0], labels[1])
     if entry_label not in frames or trend_label not in frames:
@@ -612,6 +614,11 @@ def get_live_quote(api_key, symbol="XAU/USD"):
     if not key:
         raise RuntimeError("Missing Twelve Data API key (TWELVE_DATA_API_KEY).")
 
+    quote_cache = st.session_state.setdefault("_afg_live_quote_cache", {})
+    quote_key = (hashlib.sha256(key.encode("utf-8")).hexdigest()[:12], symbol)
+    cached_quote = quote_cache.get(quote_key)
+    if cached_quote and time.time() - cached_quote[0] <= 10:
+        return cached_quote[1], cached_quote[2]
     params = {"symbol": symbol, "apikey": key, "format": "JSON"}
     try:
         response = requests.get(
@@ -639,53 +646,64 @@ def get_live_quote(api_key, symbol="XAU/USD"):
         raise RuntimeError(f"Twelve Data returned a non-positive or non-finite live price for {symbol}.")
 
     retrieved_at = datetime.now(timezone.utc).isoformat()
+    quote_cache[quote_key] = (time.time(), price, retrieved_at)
     return price, retrieved_at
 
 
 def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
-    """Fetch and normalize OHLC candles from Twelve Data."""
+    """Fetch OHLC candles with per-session caching and a fast 429 circuit breaker.
+
+    Cached candles are used only within their short freshness window. If the
+    provider rate-limits the account, no retry storm is started and no stale
+    cache is returned as fresh data.
+    """
     key = str(api_key or api_key_secret or "").strip()
     if not key:
         raise RuntimeError("Missing Twelve Data API key (TWELVE_DATA_API_KEY).")
 
-    params = {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": int(outputsize),
-        "apikey": key,
-        "format": "JSON",
-        "timezone": "UTC",
-    }
-    response = None
-    for attempt in range(3):
-        response = requests.get(
-            "https://api.twelvedata.com/time_series", params=params, timeout=25
-        )
-        if response.status_code != 429:
-            break
-        retry_after = response.headers.get("Retry-After")
-        try:
-            wait_seconds = float(retry_after) if retry_after else 15 * (attempt + 1)
-        except (TypeError, ValueError):
-            wait_seconds = 15 * (attempt + 1)
-        if attempt < 2:
-            time.sleep(min(max(wait_seconds, 5), 45))
+    now = time.time()
+    cache = st.session_state.setdefault("_afg_candle_cache", {})
+    cooldown_until = float(st.session_state.get("_afg_twelve_data_cooldown_until", 0) or 0)
+    cache_key = (hashlib.sha256(key.encode("utf-8")).hexdigest()[:12], symbol, interval, int(outputsize))
+    ttl = 45 if interval in ("1min", "1m") else 300
+    cached = cache.get(cache_key)
+    if cached and now - cached[0] <= ttl:
+        return cached[1].copy()
+    if now < cooldown_until:
+        remaining = max(1, int(cooldown_until - now))
+        raise RuntimeError(f"Twelve Data account is rate-limited; retry paused for {remaining} seconds.")
 
-    if response is None:
-        raise RuntimeError(f"No response from Twelve Data for {symbol} {interval}.")
+    params = {
+        "symbol": symbol, "interval": interval, "outputsize": int(outputsize),
+        "apikey": key, "format": "JSON", "timezone": "UTC",
+    }
+    try:
+        response = requests.get(
+            "https://api.twelvedata.com/time_series", params=params, timeout=(4, 8)
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Twelve Data candle request failed for {symbol} {interval}: {exc}") from exc
+
     if response.status_code == 429:
-        raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; no signal generated.")
+        st.session_state["_afg_twelve_data_cooldown_until"] = time.time() + 60
+        raise RuntimeError(f"Twelve Data rate limit for {symbol} {interval}; retry paused for 60 seconds.")
     response.raise_for_status()
-    payload = response.json()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Twelve Data returned a non-JSON candle response.") from exc
     if not isinstance(payload, dict) or "values" not in payload:
         message = payload.get("message", payload.get("code", "no candle data")) if isinstance(payload, dict) else "invalid API response"
+        if isinstance(payload, dict) and (str(payload.get("code", "")) == "429" or "rate limit" in str(message).lower()):
+            st.session_state["_afg_twelve_data_cooldown_until"] = time.time() + 60
+            raise RuntimeError("Twelve Data rate limit; retry paused for 60 seconds.")
         raise RuntimeError(f"Twelve Data {symbol} {interval}: {message}")
 
     frame = pd.DataFrame(payload["values"])
     required = ["datetime", "open", "high", "low", "close"]
     missing = [column for column in required if column not in frame.columns]
     if missing:
-        raise RuntimeError(f"Twelve Data {symbol} {interval} response is missing: {', '.join(missing)}.")
+        raise RuntimeError(f"Twelve Data response is missing: {', '.join(missing)}.")
     for column in ("open", "high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
@@ -693,7 +711,9 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     if frame.empty:
         raise RuntimeError(f"Twelve Data returned no usable candles for {symbol} {interval}.")
     frame = frame.sort_values("datetime").drop_duplicates(subset=["datetime"])
-    return frame.set_index("datetime")
+    result = frame.set_index("datetime")
+    cache[cache_key] = (time.time(), result.copy())
+    return result
 
 
 def get_m1_candles(api_key, interval="1min", outputsize=500, symbol="XAU/USD"):
