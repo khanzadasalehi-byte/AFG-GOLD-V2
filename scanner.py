@@ -989,13 +989,30 @@ def timestamp(value):
 
 
 def should_replace(active_row, candidate):
+    """Replace only when a valid candidate is based on a newer completed candle.
+
+    Direction reversals and genuinely newer same-direction setups both qualify;
+    repeated scans of the same candle never replace the active snapshot.
+    """
     if not active_row:
         return True
-    active_side = str(active_row.get("direction", "")).upper()
     new_side = str(candidate.get("side", "WAIT")).upper()
-    if new_side not in ("BUY", "SELL"):
+    if new_side not in ("BUY", "SELL") or not candidate.get("market_open", True):
         return False
-    return new_side != active_side
+    try:
+        new_candle = pd.Timestamp(candidate.get("candle_time"))
+        old_candle = pd.Timestamp(active_row.get("candle_time"))
+        if new_candle.tzinfo is None:
+            new_candle = new_candle.tz_localize("UTC")
+        else:
+            new_candle = new_candle.tz_convert("UTC")
+        if old_candle.tzinfo is None:
+            old_candle = old_candle.tz_localize("UTC")
+        else:
+            old_candle = old_candle.tz_convert("UTC")
+        return new_candle > old_candle
+    except Exception:
+        return False
 
 
 def process_asset_profile(asset, profile, entry_df, trend_df, live_quote=None,
