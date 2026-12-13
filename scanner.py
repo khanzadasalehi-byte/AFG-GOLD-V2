@@ -21,9 +21,13 @@ TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
 ASSETS = ("XAU/USD", "BTC/USD")
 PROFILES = {
-    "Scalping": {"min_adx": 18},
-    "Intraday": {"min_adx": 20},
-    "Swing": {"min_adx": 22},
+    "Scalping": {"entry": "M1", "trend": "M15"},
+    "Intraday": {"entry": "H1", "trend": "H4"},
+    "Swing": {"entry": "H4", "trend": "D1"},
+}
+TIMEFRAMES = {
+    "M1": ("1min", 500), "M15": ("15min", 300),
+    "H1": ("1h", 300), "H4": ("4h", 300), "D1": ("1day", 300),
 }
 MIN_SCORE = 40
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
@@ -238,9 +242,14 @@ def add_indicators(frame):
     frame["rsi"] = rsi(frame["close"])
     frame["atr"] = atr(frame)
     frame["adx"] = adx(frame)
+    macd_line = ema(frame["close"], 12) - ema(frame["close"], 26)
+    macd_signal = ema(macd_line, 9)
+    frame["macd"] = macd_line
+    frame["macd_signal"] = macd_signal
+    frame["macd_hist"] = macd_line - macd_signal
     required = [
         "open", "high", "low", "close", "ema20", "ema50", "ema200",
-        "rsi", "atr", "adx",
+        "rsi", "atr", "adx", "macd", "macd_signal", "macd_hist",
     ]
     return frame.dropna(subset=required).copy()
 
@@ -302,171 +311,170 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
-    risk = abs(float(entry) - float(stop))
-    atr_value = max(float(atr_value), 1e-9)
-    if not np.isfinite(risk) or risk <= 0:
-        raise ValueError("Cannot calculate targets without a valid stop distance")
-    floors = [
-        max(1.0 * risk, 0.8 * atr_value),
-        max(1.8 * risk, 1.6 * atr_value),
-        max(2.7 * risk, 2.5 * atr_value),
-    ]
-    caps = [
-        max(1.8 * risk, 1.5 * atr_value),
-        max(2.8 * risk, 2.5 * atr_value),
-        max(4.0 * risk, 3.8 * atr_value),
-    ]
-    levels = []
-    for value in structural_levels or ():
-        try:
-            value = float(value)
-            distance = (value - float(entry)) * int(direction)
-            if np.isfinite(value) and distance > 0:
-                levels.append(distance)
-        except (TypeError, ValueError):
-            continue
-    levels.sort()
-    distances = []
-    for i, floor in enumerate(floors):
-        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
-        cap = max(caps[i], floor)
-        structural = next((d for d in levels if floor <= d <= cap), None)
-        distances.append(structural if structural is not None else floor)
-    return [float(entry) + int(direction) * d for d in distances]
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=()):
+    """Website-compatible fixed Rule-Based Trend targets: 1R, 1.5R and 2R."""
+    entry, stop, direction = float(entry), float(stop), int(direction)
+    risk = abs(entry - stop)
+    if not np.isfinite(risk) or risk <= 0 or direction not in (-1, 1):
+        raise ValueError("Cannot calculate R-multiple targets without valid entry/SL")
+    if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
+        raise ValueError("Stop loss is not on the protective side of entry")
+    return [entry + direction * risk * multiple for multiple in (1.0, 1.5, 2.0)]
 
 
-def build_signal(entry_df, trend_df, min_adx, min_score, asset):
-    a = add_indicators(entry_df)
-    b = add_indicators(trend_df)
-    if min(len(a), len(b)) < 5:
-        raise ValueError("Not enough historical 1M and 15M candles")
-    x, previous = a.iloc[-2], a.iloc[-3]
-    trend = b.iloc[-2]
+def structural_stop(entry, direction, atr_value, candles, profile="Intraday"):
+    """Confirmed 5-candle swing +/- 0.3 ATR, with the app's 0.5–4 ATR risk gate."""
+    entry, direction, atr_value = float(entry), int(direction), float(atr_value)
+    closed = candles.iloc[:-1].tail(50) if len(candles) > 1 else candles.tail(50)
+    if len(closed) < 5 or not np.isfinite(atr_value) or atr_value <= 0:
+        raise ValueError("Insufficient completed candles or invalid ATR for structural SL")
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(float)
+    if direction == 1:
+        pivots = [i for i in range(2, len(lows)-2) if np.isfinite(lows[i])
+                  and lows[i] <= np.nanmin(lows[i-2:i+3]) and lows[i] < entry]
+        swing = float(lows[pivots[-1]]) if pivots else float(np.nanmin(lows[-12:]))
+        stop = swing - 0.30 * atr_value
+        risk = entry - stop
+    elif direction == -1:
+        pivots = [i for i in range(2, len(highs)-2) if np.isfinite(highs[i])
+                  and highs[i] >= np.nanmax(highs[i-2:i+3]) and highs[i] > entry]
+        swing = float(highs[pivots[-1]]) if pivots else float(np.nanmax(highs[-12:]))
+        stop = swing + 0.30 * atr_value
+        risk = stop - entry
+    else:
+        raise ValueError("Direction must be BUY=1 or SELL=-1")
+    if not np.isfinite(risk) or risk < 0.50 * atr_value or risk > 4.00 * atr_value:
+        raise ValueError("No valid structural SL within the 0.5–4.0 ATR risk range")
+    return float(stop)
+
+def build_signal(entry_df, trend_df, min_adx, min_score, asset, profile="Intraday",
+                 entry_label="1M", trend_label="15M"):
+    """Same mandatory Rule-Based Trend engine and risk model as the Streamlit app."""
+    a, b = add_indicators(entry_df), add_indicators(trend_df)
+    if min(len(a), len(b)) < 40:
+        raise ValueError(f"Not enough historical {entry_label}/{trend_label} candles")
+    x, previous, trend = a.iloc[-2], a.iloc[-3], b.iloc[-2]
     now = utc_now()
     session, in_session = market_session(now)
-    market_open, market_state = (
-        gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    )
+    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
 
+    trend_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
+    trend_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
+    entry_bull = bool(x.ema20 > x.ema50 > x.ema200 and x.close > x.ema200)
+    entry_bear = bool(x.ema20 < x.ema50 < x.ema200 and x.close < x.ema200)
+    recent = a.iloc[-5:-2]
+    pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
+    pullback_sell = bool((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]).any())
+    macd_buy = bool(x.macd > x.macd_signal and x.macd_hist > 0)
+    macd_sell = bool(x.macd < x.macd_signal and x.macd_hist < 0)
     long_checks = {
-        "15M bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
-        "1M EMA alignment": x.ema20 > x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bullish momentum": 50 <= x.rsi <= 72,
-        "Bullish candle confirmation": x.close > x.open and x.close > previous.high,
-        "Price above 1M EMA20": x.close > x.ema20,
+        f"{entry_label} bullish EMA20/50/200 alignment": entry_bull,
+        "ADX(14) >= 20": bool(x.adx >= 20),
+        "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
+        "MACD(12,26,9) bullish confirmation": macd_buy,
+        "Recent pullback toward EMA20": pullback_buy,
+        "Bullish trend-momentum resumption": bool(x.close > x.open and x.close > previous.close and x.close > x.ema20),
+        "Price above EMA20": bool(x.close > x.ema20),
     }
     short_checks = {
-        "15M bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
-        "1M EMA alignment": x.ema20 < x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bearish momentum": 28 <= x.rsi <= 50,
-        "Bearish candle confirmation": x.close < x.open and x.close < previous.low,
-        "Price below 1M EMA20": x.close < x.ema20,
+        f"{entry_label} bearish EMA20/50/200 alignment": entry_bear,
+        "ADX(14) >= 20": bool(x.adx >= 20),
+        "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
+        "MACD(12,26,9) bearish confirmation": macd_sell,
+        "Recent pullback toward EMA20": pullback_sell,
+        "Bearish trend-momentum resumption": bool(x.close < x.open and x.close < previous.close and x.close < x.ema20),
+        "Price below EMA20": bool(x.close < x.ema20),
     }
-    weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
+    def score_for(rules, direction):
+        vals = list(rules.values())
+        ideal = 59.0 if direction == "BUY" else 41.0
+        rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - ideal) / 18.0)
+        adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
+        # Companion timeframe is informational only; no same-direction gate.
+        return int(round(sum((20.0 * bool(vals[0]), 20.0 * adx_quality,
+            10.0 * rsi_quality, 15.0 * bool(vals[3]), 10.0 * bool(vals[4]),
+            15.0 * bool(vals[5]), 10.0 * bool(vals[6])))))
 
-    def weighted_score(rules):
-        values = list(rules.values())
-        return sum(w for w, passed in zip(weights, values) if passed) / sum(weights) * 100
-
-    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
-    side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
+    buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
+    side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-    score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
+    score = max(buy_score, sell_score) if side != "WAIT" else 0
     if USE_SESSION_FILTER and not in_session:
         side = "WAIT"
-    if not market_open:
-        side = "WAIT"
-    if score < min_score or not checks:
+    if not market_open or score < min_score or not checks or not all(checks.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
 
-    price = float(x.close)
-    volatility = float(x.atr)
+    price, volatility = float(x.close), float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated")
-    closed_a = a.iloc[:-1]
-    risk_candles = closed_a.iloc[-20:]
+    closed = a.iloc[:-1]
+    risk_candles = closed.iloc[-20:]
     if len(risk_candles) < 5:
-        raise ValueError("Not enough completed candles for market structure")
-    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [
-        lows[i] for i in range(2, len(lows)-2)
-        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])
-    ]
-    pivot_highs = [
-        highs[i] for i in range(2, len(highs)-2)
-        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])
-    ]
-    below = [v for v in pivot_lows[-30:] if v < price]
-    above = [v for v in pivot_highs[-30:] if v > price]
+        raise ValueError("Not enough completed candles for structural SL")
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2)
+                  if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2)
+                   if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
+    below, above = [v for v in pivot_lows if v < price], [v for v in pivot_highs if v > price]
     support = max(below) if below else float(risk_candles["low"].tail(12).min())
     resistance = min(above) if above else float(risk_candles["high"].tail(12).max())
-
-    if side == "BUY":
-        swing = float(closed_a["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        stop, direction = price - risk, 1
-    elif side == "SELL":
-        swing = float(closed_a["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        stop, direction = price + risk, -1
-    else:
-        stop, direction = np.nan, 0
-
-    if side != "WAIT":
-        targets = adaptive_targets(
-            price, stop, direction, volatility,
-            [v for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)],
-        )
-        rr = format_rr(calculate_target_rrs(price, stop, targets)[1])
+    stop, direction = np.nan, 0
+    if side in ("BUY", "SELL"):
+        direction = 1 if side == "BUY" else -1
+        stop_lows = pd.to_numeric(closed.tail(50)["low"], errors="coerce").to_numpy(float)
+        stop_highs = pd.to_numeric(closed.tail(50)["high"], errors="coerce").to_numpy(float)
+        if direction > 0:
+            pivots = [i for i in range(2, len(stop_lows)-2) if np.isfinite(stop_lows[i])
+                      and stop_lows[i] <= np.nanmin(stop_lows[i-2:i+3]) and stop_lows[i] < price]
+            swing = float(stop_lows[pivots[-1]]) if pivots else float(np.nanmin(stop_lows[-12:]))
+            stop = swing - 0.30 * volatility
+            risk = price - stop
+        else:
+            pivots = [i for i in range(2, len(stop_highs)-2) if np.isfinite(stop_highs[i])
+                      and stop_highs[i] >= np.nanmax(stop_highs[i-2:i+3]) and stop_highs[i] > price]
+            swing = float(stop_highs[pivots[-1]]) if pivots else float(np.nanmax(stop_highs[-12:]))
+            stop = swing + 0.30 * volatility
+            risk = stop - price
+        if not np.isfinite(risk) or risk < 0.50 * volatility or risk > 4.00 * volatility:
+            side, score, checks, direction, stop = "WAIT", 0, {}, 0, np.nan
+    if side in ("BUY", "SELL"):
+        risk = abs(price - stop)
+        targets = [price + direction * risk * r for r in (1.0, 1.5, 2.0)]
+        rr = format_rr(2.0)
         grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
-        reason = "Rule-Based Trend conditions aligned" if score >= 85 else "Rule-Based Trend setup confirmed"
+        reason = "Rule-Based Trend conditions aligned"
     else:
-        targets = [np.nan, np.nan, np.nan]
-        rr, grade, risk_label = "—", "—", "NO TRADE"
+        targets, rr, grade, risk_label = [np.nan]*3, "—", "—", "NO TRADE"
         reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
-
+    trend_dir = "BULLISH" if trend_bull else "BEARISH" if trend_bear else "NEUTRAL"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
-        "price": price, "sl": stop, "tps": targets, "rr": rr,
-        "reason": reason, "checks": checks, "rsi": float(x.rsi),
-        "adx": float(x.adx), "atr": volatility, "support_level": support,
-        "resistance_level": resistance,
-        "target_levels": sorted(set(
-            float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)
-        )),
-        "trend_15m": "BULLISH" if trend.ema20 > trend.ema50 else "BEARISH",
-        "candle_time": b.index[-2], "profile": None, "asset": asset,
-        "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
+        "price": price, "sl": stop, "tps": targets, "rr": rr, "reason": reason,
+        "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx), "atr": volatility,
+        "support_level": support, "resistance_level": resistance,
+        "target_levels": sorted(set(float(v) for v in pivot_lows + pivot_highs if np.isfinite(v))),
+        "trend_15m": trend_dir if trend_label == "15M" else "—",
+        "trend_1h": trend_dir if trend_label == "H1" else "—",
+        "trend_4h": trend_dir if trend_label == "H4" else "—",
+        "trend_1d": trend_dir if trend_label == "D1" else "—",
+        "trend_direction": trend_dir, "candle_time": a.index[-2],
+        "profile": profile, "asset": asset, "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
     }
 
-
 def apply_live_quote_to_signal(signal, quote, entry_candles):
-    price = float(quote)
-    volatility = float(signal["atr"])
-    closed = entry_candles.iloc[:-1]
-    if len(closed) < 8 or not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("Not enough completed candles for live-quote risk levels")
+    price, volatility = float(quote), float(signal["atr"])
     direction = 1 if signal["side"] == "BUY" else -1
-    if direction > 0:
-        swing = float(closed["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-    else:
-        swing = float(closed["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-    signal["price"] = price
-    signal["sl"] = price - direction * risk
-    signal["tps"] = adaptive_targets(
-        price, signal["sl"], direction, volatility, signal.get("target_levels", ())
-    )
-    signal["rr"] = format_rr(calculate_target_rrs(price, signal["sl"], signal["tps"])[1])
+    stop = structural_stop(price, direction, volatility, entry_candles, signal.get("profile", "Intraday"))
+    targets = adaptive_targets(price, stop, direction, volatility)
+    signal["price"], signal["sl"], signal["tps"] = price, stop, targets
+    signal["rr"] = format_rr(calculate_target_rrs(price, stop, targets)[2])
     signal["live_quote_time"] = utc_now()
     return signal
 
@@ -824,7 +832,7 @@ def build_telegram_message(row):
     else:
         entry_text = format_price(entry)
     risk = abs(entry - stop)
-    rr = f"1:{abs(targets[1] - entry) / risk:.2f}" if risk > 0 else "—"
+    rr = f"1:{abs(targets[2] - entry) / risk:.2f}" if risk > 0 else "—"
     asset_label = "GOLD" if asset == "XAU/USD" else "BTC"
     generated = pd.Timestamp(row["generated_at"])
     if generated.tzinfo is None:
@@ -853,7 +861,7 @@ def build_telegram_message(row):
 
 
 def update_outbox(signal_key, values):
-    # Actual Supabase schema uses error_message (not error).
+    # Actual Supabase schema uses error (not error).
     response = requests.patch(
         f"{SUPABASE_URL}/rest/v1/telegram_outbox",
         params={"signal_key": f"eq.{signal_key}"},
@@ -903,7 +911,7 @@ def claim_outbox(signal_key):
         f"{SUPABASE_URL}/rest/v1/telegram_outbox",
         params={"signal_key": f"eq.{signal_key}", "status": "eq.FAILED"},
         json={
-            "status": "PENDING", "error_message": None,
+            "status": "PENDING", "error": None,
             "telegram_message_id": None, "sent_at": None,
             "updated_at": now,
         },
@@ -931,7 +939,7 @@ def deliver_signal(row):
         try:
             update_outbox(key, {
                 "status": "UNKNOWN",
-                "error_message": f"Telegram timeout; delivery ambiguous; resend blocked: {exc}"[:1000],
+                "error": f"Telegram timeout; delivery ambiguous; resend blocked: {exc}"[:1000],
                 "updated_at": utc_now().isoformat(),
             })
         except Exception as db_exc:
@@ -941,7 +949,7 @@ def deliver_signal(row):
     except requests.exceptions.HTTPError as exc:
         # A Telegram HTTP rejection is a definite failure and can be retried.
         update_outbox(key, {
-            "status": "FAILED", "error_message": str(exc)[:1000],
+            "status": "FAILED", "error": str(exc)[:1000],
             "updated_at": utc_now().isoformat(),
         })
         print(f"Telegram rejected message: {exc}")
@@ -951,7 +959,7 @@ def deliver_signal(row):
         try:
             update_outbox(key, {
                 "status": "UNKNOWN",
-                "error_message": f"Network outcome uncertain; resend blocked: {exc}"[:1000],
+                "error": f"Network outcome uncertain; resend blocked: {exc}"[:1000],
                 "updated_at": utc_now().isoformat(),
             })
         except Exception:
@@ -962,7 +970,7 @@ def deliver_signal(row):
     # subsequent database update fails; doing so could permit a duplicate.
     update_outbox(key, {
         "status": "SENT",
-        "error_message": None,
+        "error": None,
         "telegram_message_id": result.get("message_id"),
         "sent_at": utc_now().isoformat(),
         "updated_at": utc_now().isoformat(),
@@ -987,18 +995,15 @@ def should_replace(active_row, candidate):
     new_side = str(candidate.get("side", "WAIT")).upper()
     if new_side not in ("BUY", "SELL"):
         return False
-    if new_side != active_side:
-        return True
-    try:
-        return timestamp(candidate["candle_time"]) > timestamp(active_row["candle_time"])
-    except Exception:
-        return False
+    return new_side != active_side
 
 
-def process_asset_profile(asset, profile, entry_df, trend_df, live_quote=None):
+def process_asset_profile(asset, profile, entry_df, trend_df, live_quote=None,
+                          candidate_signal=None, allow_publish=True, force_retire=False):
     cfg = PROFILES[profile]
-    candidate = build_signal(
-        entry_df, trend_df, cfg["min_adx"], MIN_SCORE, asset
+    candidate = candidate_signal or build_signal(
+        entry_df, trend_df, 20, MIN_SCORE, asset, profile,
+        cfg["entry"], cfg["trend"]
     )
     candidate["profile"] = profile
 
@@ -1012,28 +1017,32 @@ def process_asset_profile(asset, profile, entry_df, trend_df, live_quote=None):
 
     active = get_active_signal(asset, profile)
     if active:
-        if should_replace(active, candidate) and candidate["market_open"]:
+        # Do not close/replace an old trade until its completed candles and SL/TP3
+        # outcome have been reviewed first.
+        if asset == "XAU/USD" and not candidate["market_open"]:
+            return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
+        managed, lifecycle = manage_active_trade(
+            active, entry_df,
+            live_quote=live_quote if asset == "XAU/USD" else None,
+        )
+        if managed is None:
+            print(f"{asset}/{profile}: previous signal closed ({lifecycle})")
+            active = None
+        elif candidate["market_open"] and (should_replace(active, candidate) or force_retire):
             close_time = utc_now().isoformat()
             reason = (
-                f"REPLACED BY INDEPENDENT SCANNER: NEW VALID {candidate['side']} "
-                "RULE-BASED TREND SETUP"
+                f"REPLACED BY NEW VALID {candidate['side']} RULE-BASED TREND SETUP"
+                if should_replace(active, candidate) else
+                "RETIRED — A SINGLE STRONGER PROFILE WAS SELECTED FOR THIS ASSET"
             )
             update_signal_lifecycle(active["signal_key"], "INVALIDATED", reason, close_time)
-            print(f"Previous signal closed for replacement: {active['signal_key']}")
+            print(f"{asset}/{profile}: previous ACTIVE snapshot closed after lifecycle review")
             active = None
         else:
-            # Keep gold snapshots unchanged during market closure, but continue
-            # to monitor active BTC and open XAU trades when data is available.
-            if asset == "XAU/USD" and not candidate["market_open"]:
-                return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
-            managed, lifecycle = manage_active_trade(
-                active, entry_df,
-                live_quote=live_quote if asset == "XAU/USD" else None,
-            )
-            if managed is not None:
-                return f"{asset}/{profile}: existing ACTIVE signal retained ({lifecycle})"
-            print(f"{asset}/{profile}: previous signal closed ({lifecycle})")
+            return f"{asset}/{profile}: existing ACTIVE signal retained ({lifecycle})"
 
+    if not allow_publish:
+        return f"{asset}/{profile}: evaluated for lifecycle only; not selected for publication"
     if candidate["side"] not in ("BUY", "SELL"):
         return f"{asset}/{profile}: WAIT; no signal created"
     if not candidate["market_open"]:
@@ -1048,74 +1057,122 @@ def process_asset_profile(asset, profile, entry_df, trend_df, live_quote=None):
 
 
 def deliver_recent_active_signals():
-    # Recovery path: if a run stopped after DB publication but before Telegram,
-    # re-check recent ACTIVE rows. Outbox dedupe prevents double delivery.
-    cutoff = (utc_now() - timedelta(minutes=60)).isoformat()
+    """Send only newest active XAU; hold BTC while gold is open and release newest when closed."""
     rows = sb_get("signals", {
-        "select": "*",
-        "status": "eq.ACTIVE",
-        "generated_at": f"gte.{cutoff}",
-        "order": "generated_at.asc",
-        "limit": "200",
+        "select": "*", "status": "eq.ACTIVE", "order": "generated_at.desc", "limit": "300",
     })
+    gold_open, _ = gold_market_is_open(utc_now())
+    def eligible(row, asset):
+        return (row.get("asset") == asset and row.get("profile") in PROFILES
+                and row.get("direction") in ("BUY", "SELL")
+                and row.get("signal_number") is not None)
+    xau_rows = [r for r in rows if eligible(r, "XAU/USD")]
+    btc_rows = [r for r in rows if eligible(r, "BTC/USD")]
+    selected = xau_rows[:1]
+    selected_btc = [] if gold_open else btc_rows[:1]
+    selected += selected_btc
     sent = 0
-    for row in rows:
-        if row.get("asset") not in ASSETS or row.get("profile") not in PROFILES:
-            continue
-        if row.get("direction") not in ("BUY", "SELL") or row.get("signal_number") is None:
-            continue
+    for row in reversed(selected):
         try:
             if deliver_signal(row):
                 sent += 1
         except Exception as exc:
             print(f"Signal delivery safely skipped: {row.get('signal_key')} | {exc}")
-    return len(rows), sent
-
+    print(f"BTC Telegram policy: {'HELD — GOLD OPEN' if gold_open else ('LATEST ACTIVE BTC RELEASED' if selected_btc else 'NO ACTIVE BTC TO RELEASE')}")
+    return len(selected), sent
 
 def main():
     print(f"AFG independent scanner started: {utc_now().astimezone(KABUL):%Y-%m-%d %H:%M:%S} Kabul")
-    market_data = {}
     for asset in ASSETS:
-        try:
-            # Fetch once per asset and reuse candles for its three profiles.
-            entry = fetch_candles(asset, "1min", OUTPUTSIZE_M1)
-            trend = fetch_candles(asset, "15min", OUTPUTSIZE_M15)
-            if min(len(entry), len(trend)) < 40:
-                raise RuntimeError("Not enough Twelve Data candles for strategy")
-            market_data[asset] = (entry, trend)
-            print(f"{asset}: received {len(entry)} M1 and {len(trend)} M15 candles")
-        except TwelveDataRateLimit as exc:
-            print(f"{asset}: ACCOUNT-WIDE RATE LIMIT; stopping all market scans: {exc}")
-            break
-        except Exception as exc:
-            print(f"{asset}: market scan skipped safely: {exc}")
-
-    if TWELVE_DATA_RATE_LIMITED:
-        print("No new signals will be evaluated or published in this run because fresh market data is unavailable.")
-
-    for asset, (entry, trend) in market_data.items():
         if TWELVE_DATA_RATE_LIMITED:
             break
+        frames = {}
+        # Fetch each unique timeframe once. A rate-limit response halts all further calls.
+        for label in ("H1", "H4", "D1", "M15", "M1"):
+            interval, size = TIMEFRAMES[label]
+            try:
+                frames[label] = fetch_candles(asset, interval, size)
+                print(f"{asset}: {label} loaded ({len(frames[label])} candles)")
+            except TwelveDataRateLimit as exc:
+                print(f"{asset}: ACCOUNT-WIDE RATE LIMIT; stopping all market scans: {exc}")
+                break
+            except Exception as exc:
+                print(f"{asset}: {label} unavailable: {exc}")
+        if TWELVE_DATA_RATE_LIMITED:
+            break
+
         shared_quote = None
         if asset == "XAU/USD":
             try:
                 shared_quote, _ = fetch_live_quote(asset)
-            except TwelveDataRateLimit as quote_exc:
-                print(f"{asset}: ACCOUNT-WIDE RATE LIMIT during quote; stopping publication: {quote_exc}")
+            except TwelveDataRateLimit as exc:
+                print(f"{asset}: ACCOUNT-WIDE RATE LIMIT during quote; publication halted: {exc}")
                 break
-            except Exception as quote_exc:
-                print(f"{asset}: live quote unavailable; new XAU signals blocked: {quote_exc}")
-        if TWELVE_DATA_RATE_LIMITED:
-            break
-        for profile in PROFILES:
+            except Exception as exc:
+                print(f"{asset}: live quote unavailable; new XAU publications blocked: {exc}")
+
+        candidates = {}
+        for profile, cfg in PROFILES.items():
+            entry_label, trend_label = cfg["entry"], cfg["trend"]
+            if entry_label not in frames or trend_label not in frames:
+                print(f"{asset}/{profile}: WAIT — required pair {entry_label}/{trend_label} unavailable")
+                continue
+            try:
+                candidate = build_signal(frames[entry_label], frames[trend_label], 20,
+                                         MIN_SCORE, asset, profile, entry_label, trend_label)
+                candidate["profile"] = profile
+                if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
+                    if shared_quote is None:
+                        candidate["side"] = "WAIT"
+                        candidate["score"] = 0
+                        candidate["reason"] = "LIVE QUOTE UNAVAILABLE — NEW XAU SIGNAL BLOCKED"
+                    else:
+                        candidate = apply_live_quote_to_signal(candidate, shared_quote, frames[entry_label])
+                candidates[profile] = candidate
+                print(f"{asset}/{profile}: {candidate['side']} score={candidate['score']} ({entry_label}/{trend_label})")
+            except Exception as exc:
+                print(f"{asset}/{profile}: evaluation failed safely: {exc}")
+
+        valid = [(p, c) for p, c in candidates.items() if c.get("side") in ("BUY", "SELL")]
+        rank = {"Intraday": 0, "Scalping": 1, "Swing": 2}
+        selected_profile = (sorted(valid, key=lambda item: (-int(item[1].get("score", 0)), rank[item[0]]))[0][0]
+                            if valid else None)
+        if selected_profile is None:
+            # If there is no fresh setup, keep only the newest existing profile
+            # snapshot for this asset; retire legacy parallel profile snapshots
+            # after each one has received its lifecycle review.
+            existing = []
+            for old_profile in PROFILES:
+                try:
+                    old_row = get_active_signal(asset, old_profile)
+                    if old_row:
+                        existing.append((old_profile, old_row))
+                except Exception as exc:
+                    print(f"{asset}/{old_profile}: active snapshot lookup failed: {exc}")
+            if existing:
+                selected_profile = max(existing, key=lambda item: item[1].get("generated_at", ""))[0]
+                print(f"{asset}: no new setup; retaining newest existing profile {selected_profile}")
+        if selected_profile and valid:
+            print(f"{asset}: selected ONE profile for publication: {selected_profile}")
+        # Review every profile's existing ACTIVE row, but publish only the single
+        # strongest candidate for this asset. This prevents three simultaneous profiles.
+        for profile, cfg in PROFILES.items():
+            if profile not in candidates:
+                # If no fresh pair, do not alter an active snapshot without lifecycle candles.
+                continue
             try:
                 result = process_asset_profile(
-                    asset, profile, entry, trend, live_quote=shared_quote
+                    asset, profile, frames[cfg["entry"]], frames[cfg["trend"]],
+                    live_quote=shared_quote, candidate_signal=candidates[profile],
+                    allow_publish=(profile == selected_profile),
+                    force_retire=bool(selected_profile and profile != selected_profile),
                 )
                 print(result)
             except Exception as exc:
-                print(f"{asset}/{profile}: scanner error; no unsafe publication: {exc}")
+                print(f"{asset}/{profile}: scanner lifecycle/publication error: {exc}")
 
+    if TWELVE_DATA_RATE_LIMITED:
+        print("Fresh market data unavailable; no new signal was evaluated or published in this run.")
     checked, sent = deliver_recent_active_signals()
     print(f"Recent active signals checked: {checked} | Telegram messages sent: {sent}")
     print("AFG independent scanner finished")
