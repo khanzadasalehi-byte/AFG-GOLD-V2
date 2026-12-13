@@ -292,8 +292,9 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
 
-    # Mandatory Rule-Based Trend conditions. The engine may test different
-    # timeframe pairs; no single pair is hard-coded as the only valid choice.
+    # Mandatory Rule-Based Trend conditions are evaluated on the selected
+    # entry timeframe. The second timeframe is informational only and does not
+    # impose a mandatory same-direction confirmation gate.
     recent = a.iloc[-5:-2]
     trend_bullish = trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200
     trend_bearish = trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200
@@ -304,7 +305,6 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     macd_buy = x.macd > x.macd_signal and x.macd_hist > 0
     macd_sell = x.macd < x.macd_signal and x.macd_hist < 0
     long_checks = {
-        f"{trend_label} bullish EMA20/50/200 trend": bool(trend_bullish),
         f"{entry_label} bullish EMA20/50/200 alignment": bool(entry_bullish),
         "ADX(14) >= 20": bool(x.adx >= 20),
         "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
@@ -314,7 +314,6 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         "Price above EMA20": bool(x.close > x.ema20),
     }
     short_checks = {
-        f"{trend_label} bearish EMA20/50/200 trend": bool(trend_bearish),
         f"{entry_label} bearish EMA20/50/200 alignment": bool(entry_bearish),
         "ADX(14) >= 20": bool(x.adx >= 20),
         "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
@@ -330,11 +329,13 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         rsi_ideal = 59.0 if direction == "BUY" else 41.0
         rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - rsi_ideal) / 18.0)
         adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
+        # Trend timeframe is contextual only; it is not a directional gate.
+        # Score the seven actual entry-strategy checks, totaling 100 points.
         parts = [
-            20.0 * bool(values[0]), 15.0 * bool(values[1]),
-            15.0 * adx_quality, 10.0 * rsi_quality,
-            10.0 * bool(values[4]), 10.0 * bool(values[5]),
-            10.0 * bool(values[6]), 10.0 * bool(values[7]),
+            20.0 * bool(values[0]), 20.0 * adx_quality,
+            10.0 * rsi_quality, 15.0 * bool(values[3]),
+            10.0 * bool(values[4]), 15.0 * bool(values[5]),
+            10.0 * bool(values[6]),
         ]
         return int(round(sum(parts)))
 
@@ -344,7 +345,6 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = max(long_score, short_score) if side != "WAIT" else 0
     setup_type = "TREND"
-    pair_alignment_failed = side in ("BUY", "SELL") and not ((side == "BUY" and entry_bullish and trend_bullish) or (side == "SELL" and entry_bearish and trend_bearish))
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
@@ -402,8 +402,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         reason = (market_state if not market_open else
-                  "WAIT: selected entry and trend timeframe directions are not aligned" if pair_alignment_failed else
-                  "WAIT FOR A VALID TREND SETUP")
+                  "WAIT FOR A VALID RULE-BASED TREND SETUP")
     trend_direction = ("BULLISH" if trend.ema20 > trend.ema50 and trend.close > trend.ema200
                        else "BEARISH" if trend.ema20 < trend.ema50 and trend.close < trend.ema200
                        else "NEUTRAL")
@@ -455,21 +454,19 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Select the strongest valid Rule-Based Trend setup from available TF pairs.
-
-    Timeframes are candidates, not mandatory fixed profile pairings. A pair is
-    eligible only when the same Rule-Based Trend rules pass on both frames.
-    """
+    """Evaluate only the three approved profile timeframe pairs and select one best setup."""
     specs = {
         "M1": ("1min", 500), "M15": ("15min", 300),
         "H1": ("1h", 300), "H4": ("4h", 300), "D1": ("1day", 300),
     }
-    rank = {"Intraday": 0, "Scalping": 1, "Swing": 2}
+    pairs = (
+        ("Scalping", "M1", "M15"),
+        ("Intraday", "H1", "H4"),
+        ("Swing", "H4", "D1"),
+    )
     frames, failures, candidates = {}, [], []
-    # Fetch the higher timeframes first. Intraday (H1/H4) and Swing (H4/D1)
-    # remain evaluable even when the optional M1 request is rate-limited.
-    fetch_order = ("H1", "H4", "D1", "M15", "M1")
-    for label in fetch_order:
+    # Fetch each required timeframe once and reuse it across profiles.
+    for label in ("H1", "H4", "D1", "M15", "M1"):
         interval, size = specs[label]
         try:
             frames[label] = (get_m1_candles(api_key, interval, size, symbol=asset)
@@ -477,56 +474,51 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         except Exception as exc:
             failures.append(f"{label}: {exc}")
             if "rate limit" in str(exc).lower() or "retry paused" in str(exc).lower():
-                # Stop additional provider calls, but retain all higher-TF data
-                # already obtained and evaluate it below when sufficient.
                 break
-    labels = list(specs)
-    for entry_label in ("M1", "H1", "H4"):
-        i = labels.index(entry_label)
-        for trend_label in labels[i+1:]:
-            if entry_label not in frames or trend_label not in frames:
-                continue
-            profile = ("Scalping" if entry_label in ("M1", "M15") else
-                       "Intraday" if entry_label == "H1" else "Swing")
-            try:
-                signal = build_rule_based_trend_signal(
-                    frames[entry_label], frames[trend_label], 20, min_score, use_session,
-                    profile=profile, asset=asset, entry_label=entry_label,
-                    trend_label=trend_label
-                )
-                signal["selected_entry_timeframe"] = entry_label
-                signal["selected_trend_timeframe"] = trend_label
-                signal["_entry_data"] = frames[entry_label]
-                signal["_trend_data"] = frames[trend_label]
-                signal["_tf_config"] = {
-                    "entry_interval": specs[entry_label][0],
-                    "trend_interval": specs[trend_label][0],
-                    "entry_label": entry_label, "trend_label": trend_label,
-                    "entry_output": specs[entry_label][1], "trend_output": specs[trend_label][1],
-                }
-                if signal.get("side") in ("BUY", "SELL"):
-                    candidates.append(signal)
-            except Exception as exc:
-                failures.append(f"{entry_label}->{trend_label}: {exc}")
+
+    for profile_name, entry_label, trend_label in pairs:
+        if entry_label not in frames or trend_label not in frames:
+            continue
+        try:
+            signal = build_rule_based_trend_signal(
+                frames[entry_label], frames[trend_label], 20, min_score, use_session,
+                profile=profile_name, asset=asset,
+                entry_label=entry_label, trend_label=trend_label,
+            )
+            signal["selected_entry_timeframe"] = entry_label
+            signal["selected_trend_timeframe"] = trend_label
+            signal["_entry_data"] = frames[entry_label]
+            signal["_trend_data"] = frames[trend_label]
+            signal["_tf_config"] = {
+                "entry_interval": specs[entry_label][0],
+                "trend_interval": specs[trend_label][0],
+                "entry_label": entry_label, "trend_label": trend_label,
+                "entry_output": specs[entry_label][1], "trend_output": specs[trend_label][1],
+            }
+            if signal.get("side") in ("BUY", "SELL"):
+                candidates.append(signal)
+        except Exception as exc:
+            failures.append(f"{profile_name} {entry_label}->{trend_label}: {exc}")
+
     if candidates:
-        selected = sorted(candidates, key=lambda x: (-int(x.get("score", 0)), rank.get(x.get("profile"), 99)))[0]
+        rank = {"Intraday": 0, "Scalping": 1, "Swing": 2}
+        selected = sorted(candidates, key=lambda x: (-int(x.get("score", 0)), rank[x["profile"]]))[0]
         selected["candidate_count"] = len(candidates)
         selected["candidate_failures"] = failures
-        # Reuse these already-fetched frames for active-trade lifecycle checks.
-        # This avoids a second Twelve Data request for the previous profile.
         selected["_available_frames"] = frames
         return selected
-    if len(frames) < 2:
-        raise RuntimeError("Not enough distinct timeframe data to evaluate a signal: " + " | ".join(failures))
-    # Display a genuine WAIT analysis from the broadest available pair.
-    entry_label, trend_label = ("H1", "H4") if "H1" in frames and "H4" in frames else (labels[0], labels[1])
+
+    # Prefer the main Intraday pair for an honest WAIT display when available.
+    entry_label, trend_label = ("H1", "H4") if "H1" in frames and "H4" in frames else ("M1", "M15")
     if entry_label not in frames or trend_label not in frames:
-        available = list(frames)
-        entry_label, trend_label = available[0], available[-1]
-    profile = "Scalping" if entry_label in ("M1", "M15") else "Intraday" if entry_label == "H1" else "Swing"
+        available_pairs = [(a, b) for _, a, b in pairs if a in frames and b in frames]
+        if not available_pairs:
+            raise RuntimeError("No complete approved timeframe pair could be evaluated: " + " | ".join(failures))
+        entry_label, trend_label = available_pairs[0]
+    profile_name = next(name for name, a, b in pairs if a == entry_label and b == trend_label)
     waiting = build_rule_based_trend_signal(
         frames[entry_label], frames[trend_label], 20, min_score, use_session,
-        profile=profile, asset=asset, entry_label=entry_label, trend_label=trend_label
+        profile=profile_name, asset=asset, entry_label=entry_label, trend_label=trend_label,
     )
     waiting["selected_entry_timeframe"] = entry_label
     waiting["selected_trend_timeframe"] = trend_label
@@ -534,10 +526,9 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     waiting["_tf_config"] = {"entry_interval": specs[entry_label][0], "trend_interval": specs[trend_label][0],
                              "entry_label": entry_label, "trend_label": trend_label,
                              "entry_output": specs[entry_label][1], "trend_output": specs[trend_label][1]}
-    waiting["candidate_count"], waiting["candidate_failures"] = 0, failures
     waiting["_available_frames"] = frames
+    waiting["candidate_failures"] = failures
     return waiting
-
 
 def timeframe_direction(frame, label):
     """Classify the latest completed candle with the app's EMA trend rule."""
@@ -733,7 +724,7 @@ telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 # Telegram delivery is handled only by the GitHub Actions Scanner.
 # The website remains display-only to prevent duplicate Telegram messages.
-TEST_TELEGRAM_ENABLED = True
+TEST_TELEGRAM_ENABLED = False  # Telegram delivery is owned by the independent scanner only.
 
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
@@ -1594,7 +1585,7 @@ profile = "Intraday"  # safe fallback until live candidates are evaluated
 # The Rule-Based Trend score uses eight weighted mandatory checks.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: AUTOMATIC — evaluates available timeframe combinations and publishes the best valid setup.")
+st.sidebar.caption("Trading profile: AUTOMATIC — Scalping M1 · Intraday H1 · Swing H4. Higher timeframe direction is informational, not a mandatory alignment gate.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1602,7 +1593,7 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Available timeframe combinations are evaluated automatically. One best valid Rule-Based Trend signal per asset is selected.")
+st.sidebar.caption("The profile entry timeframe evaluates the Rule-Based Trend conditions. The companion timeframe is informational only. One best valid setup per asset is selected.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. MACD is used only as a confirmation indicator inside Rule-Based Trend.")
@@ -1861,8 +1852,8 @@ if st.session_state.get("signal_signature") != signature:
         st.session_state["signal_expires_at"] = pd.Timestamp(recovered_snapshot["expires_at"]).to_pydatetime()
     # Send one alert for each persisted signal; telegram_outbox unique key prevents duplicates.
     if not TEST_TELEGRAM_ENABLED:
-        st.session_state["telegram_market_status"] = (False, "TEST BRANCH — Telegram sending is intentionally disabled.")
-        st.session_state["telegram_limit_status"] = (False, "TEST BRANCH — no Telegram message is sent.")
+        st.session_state["telegram_market_status"] = (False, "Telegram delivery is handled by the independent scanner only.")
+        st.session_state["telegram_limit_status"] = (False, "Independent scanner only; website does not send Telegram.")
     elif signal["side"] in ("BUY", "SELL") and signal.get("market_open", False):
         signal["profile"] = profile
         signal["valid_minutes"] = valid_minutes
