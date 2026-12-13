@@ -344,13 +344,17 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = max(long_score, short_score) if side != "WAIT" else 0
     setup_type = "TREND"
-    pair_alignment_failed = side in ("BUY", "SELL") and not ((side == "BUY" and entry_bullish and trend_bullish) or (side == "SELL" and entry_bearish and trend_bearish))
+    # H4 is context and contributes to the score, but does not veto an otherwise
+    # valid H1 setup. H1 alignment, momentum, ADX, RSI, MACD and pullback checks
+    # remain mandatory. This prevents a contradictory H4 label from being hidden
+    # while preserving the agreed no-timeframe-alignment-gate design.
+    mandatory_checks = {k: v for k, v in checks.items()
+                        if not k.startswith(f"{trend_label} ")}
     if use_session and not in_session:
         side = "WAIT"
     if not market_open:
         side = "WAIT"
-    # Score threshold is an additional gate; every listed strategy condition is mandatory.
-    if score < min_score or not checks or not all(bool(passed) for passed in checks.values()):
+    if score < min_score or not mandatory_checks or not all(bool(passed) for passed in mandatory_checks.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
@@ -401,9 +405,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
-        reason = (market_state if not market_open else
-                  "WAIT: selected entry and trend timeframe directions are not aligned" if pair_alignment_failed else
-                  "WAIT FOR A VALID TREND SETUP")
+        reason = market_state if not market_open else "WAIT FOR A VALID H1 RULE-BASED TREND SETUP"
     trend_direction = ("BULLISH" if trend.ema20 > trend.ema50 and trend.close > trend.ema200
                        else "BEARISH" if trend.ema20 < trend.ema50 and trend.close < trend.ema200
                        else "NEUTRAL")
@@ -424,7 +426,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         "trend_direction": trend_direction,
         "ema20_trend": float(trend.ema20), "ema20_entry": float(x.ema20), "entry_label": entry_label,
         "profile": profile, "trend_label": trend_label,
-        "setup_type": setup_type if side != "WAIT" else "WAIT",
+        "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
         "candle_time": a.index[-2],
         "signal_number": None,
     }
@@ -1514,7 +1516,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Signal Number: #{signal_number if signal_number is not None else 'MISSING'}\n"
         f"Trading Style: {profile_label}\n"
-        f"Setup Type: {str(signal.get('setup_type', 'TREND')).upper()}\n"
+        f"Setup Type: {'TREND' if side in ('BUY', 'SELL') else 'WAIT'}\n"
         f"Symbol: XAU/USD\nDirection: {side}\n"
         f"Entry: {fmt(entry)}\nStop Loss: {fmt(sl)}\n"
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
