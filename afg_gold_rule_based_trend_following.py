@@ -1242,13 +1242,17 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             is_new_setup = candidate_candle > active_candle
         except Exception:
             is_new_setup = False
-        # Same-direction candles are continuation, not replacement. Keep the
-        # original signal snapshot active until SL/TP3, or a genuinely valid
-        # opposite-direction setup appears. This prevents 1-minute rescans
-        # from repeatedly replacing an unchanged BUY/SELL trade.
-        if candidate_side in ("BUY", "SELL") and candidate_market_open and candidate_side != active_side:
+        # A genuinely newer completed-candle setup may replace the old snapshot
+        # even when direction is unchanged. Repeated evaluations of the same
+        # candle do not replace it. Opposite-direction valid setups also replace.
+        is_new_valid_setup = (
+            candidate_side in ("BUY", "SELL")
+            and candidate_market_open
+            and is_new_setup
+        )
+        if is_new_valid_setup:
             replacement_reason = _compose_signal_review(
-                milestones, f"REPLACED BY NEW VALID {candidate_side} SETUP — NO TERMINAL SL/TP3 BEFORE REPLACEMENT"
+                milestones, f"REPLACED BY NEWER VALID {candidate_side} RULE-BASED TREND SETUP — NO TERMINAL SL/TP3 BEFORE REPLACEMENT"
             )
             supabase_update_signal(active_row["signal_key"], {
                 "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
