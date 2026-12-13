@@ -506,6 +506,9 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         selected = sorted(candidates, key=lambda x: (-int(x.get("score", 0)), rank.get(x.get("profile"), 99)))[0]
         selected["candidate_count"] = len(candidates)
         selected["candidate_failures"] = failures
+        # Reuse these already-fetched frames for active-trade lifecycle checks.
+        # This avoids a second Twelve Data request for the previous profile.
+        selected["_available_frames"] = frames
         return selected
     if len(frames) < 2:
         raise RuntimeError("Not enough distinct timeframe data to evaluate a signal: " + " | ".join(failures))
@@ -526,6 +529,7 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
                              "entry_label": entry_label, "trend_label": trend_label,
                              "entry_output": specs[entry_label][1], "trend_output": specs[trend_label][1]}
     waiting["candidate_count"], waiting["candidate_failures"] = 0, failures
+    waiting["_available_frames"] = frames
     return waiting
 
 
@@ -1671,8 +1675,9 @@ try:
         signal = evaluate_best_rule_based_candidate(api_key, "XAU/USD", min_score, use_session)
         profile = signal["profile"]
         min_adx = 20
+        _xau_frames = signal.pop("_available_frames", {})
         entry_data, trend_data, tf_config = signal.pop("_entry_data"), signal.pop("_trend_data"), signal.pop("_tf_config")
-        confirmation_data = get_candles(api_key, "1h", 300, symbol="XAU/USD") if profile == "Intraday" else None
+        confirmation_data = None  # No separate confirmation request; selected TF frames are already loaded.
         entry_tf, trend_tf = tf_config["entry_interval"], tf_config["trend_interval"]
         entry_label, trend_label = tf_config["entry_label"], tf_config["trend_label"]
         # Keep the most recent successful real candles in this browser session.
@@ -1738,9 +1743,20 @@ if supabase_ready():
         if active_row:
             now_utc = datetime.now(timezone.utc)
             active_profile = str(active_row.get("profile", profile))
-            active_entry_data = entry_data
-            if active_profile != profile:
-                active_entry_data, _, _ = load_profile_candles(api_key, active_profile, "XAU/USD")
+            active_entry_label = {
+                "Scalping": "M1", "Intraday": "H1", "Swing": "H4"
+            }.get(active_profile)
+            active_entry_data = _xau_frames.get(active_entry_label) if active_entry_label else None
+            if (active_entry_data is None and active_profile == profile
+                    and entry_label == active_entry_label):
+                active_entry_data = entry_data
+            if active_entry_data is None:
+                raise RuntimeError(
+                    f"Lifecycle candles for active XAU {active_profile} "
+                    f"({active_entry_label or 'unknown timeframe'}) were not available "
+                    "in the current Twelve Data response. No extra API request was made; "
+                    "active signal was left unchanged."
+                )
             market_is_open_now = bool(signal.get("market_open", False))
             managed_row, lifecycle_state = manage_active_signal(active_row, active_entry_data, now_utc, live_quote=live_quote, candidate_signal=signal)
             if managed_row is None:
@@ -2138,7 +2154,8 @@ if profile in ("Scalping", "Intraday", "Swing"):
             _btc_trend_data = btc_signal.pop("_trend_data")
             _btc_tf_config = btc_signal.pop("_tf_config")
             _btc_entry_label, _btc_trend_label = _btc_tf_config["entry_label"], _btc_tf_config["trend_label"]
-            _btc_confirmation_data = get_candles(api_key, "1h", 300, symbol="BTC/USD") if _btc_profile == "Intraday" else None
+            _btc_frames = btc_signal.pop("_available_frames", {})
+            _btc_confirmation_data = None  # Avoid an unused duplicate H1 API request.
     except Exception as btc_data_exc:
         st.error("BTC/USD data error: " + html.escape(str(btc_data_exc)))
         st.caption("Gold remains independent. Check whether your Twelve Data plan supports BTC/USD.")
@@ -2155,10 +2172,30 @@ if profile in ("Scalping", "Intraday", "Swing"):
                 _btc_active_row = supabase_load_latest_active_signal(None, asset="BTC/USD")
                 if _btc_active_row:
                     _btc_active_profile = str(_btc_active_row.get("profile", _btc_profile))
-                    _btc_management_candles = _btc_entry_data
-                    if _btc_active_profile != _btc_profile:
-                        _btc_management_candles, _, _ = load_profile_candles(api_key, _btc_active_profile, "BTC/USD")
-                    _btc_managed, _btc_lifecycle_state = manage_active_signal(_btc_active_row, _btc_management_candles, _btc_now, candidate_signal=btc_signal)
+                    _btc_active_entry_label = {
+                        "Scalping": "M1", "Intraday": "H1", "Swing": "H4"
+                    }.get(_btc_active_profile)
+                    _btc_management_candles = (
+                        _btc_frames.get(_btc_active_entry_label)
+                        if _btc_active_entry_label else None
+                    )
+                    # The selected pair is also a valid fallback only when its entry
+                    # timeframe exactly matches the active signal's profile.
+                    if (_btc_management_candles is None
+                            and _btc_active_profile == _btc_profile
+                            and _btc_entry_label == _btc_active_entry_label):
+                        _btc_management_candles = _btc_entry_data
+                    if _btc_management_candles is None:
+                        raise RuntimeError(
+                            f"Lifecycle candles for active BTC { _btc_active_profile } "
+                            f"({ _btc_active_entry_label or 'unknown timeframe' }) "
+                            "were not available in the current Twelve Data response. "
+                            "No extra API request was made; active signal was left unchanged."
+                        )
+                    _btc_managed, _btc_lifecycle_state = manage_active_signal(
+                        _btc_active_row, _btc_management_candles, _btc_now,
+                        candidate_signal=btc_signal
+                    )
                     if _btc_managed is None:
                         _btc_decision_due = True
                         st.session_state["_afg_btc_last_decision_review"] = _btc_now
