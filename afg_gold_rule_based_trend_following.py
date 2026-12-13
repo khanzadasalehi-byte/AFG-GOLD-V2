@@ -602,6 +602,46 @@ api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 
 
+def get_live_quote(api_key, symbol="XAU/USD"):
+    """Fetch a fresh spot quote from Twelve Data for live stop monitoring.
+
+    Returns (price, retrieved_at_utc_iso). The timestamp records when this
+    app retrieved the quote; it is not represented as an exchange timestamp.
+    """
+    key = str(api_key or api_key_secret or "").strip()
+    if not key:
+        raise RuntimeError("Missing Twelve Data API key (TWELVE_DATA_API_KEY).")
+
+    params = {"symbol": symbol, "apikey": key, "format": "JSON"}
+    try:
+        response = requests.get(
+            "https://api.twelvedata.com/price", params=params, timeout=(4, 8)
+        )
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Twelve Data live quote request failed: {exc}") from exc
+
+    if response.status_code == 429:
+        raise RuntimeError(f"Twelve Data rate limit while requesting live quote for {symbol}.")
+    response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("Twelve Data returned a non-JSON live quote response.") from exc
+
+    if not isinstance(payload, dict) or "price" not in payload:
+        message = payload.get("message", payload.get("code", "price field missing")) if isinstance(payload, dict) else "invalid response"
+        raise RuntimeError(f"Twelve Data live quote for {symbol}: {message}")
+    try:
+        price = float(payload["price"])
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Twelve Data returned an invalid live price for {symbol}.") from exc
+    if not np.isfinite(price) or price <= 0:
+        raise RuntimeError(f"Twelve Data returned a non-positive or non-finite live price for {symbol}.")
+
+    retrieved_at = datetime.now(timezone.utc).isoformat()
+    return price, retrieved_at
+
+
 def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     """Fetch and normalize OHLC candles from Twelve Data."""
     key = str(api_key or api_key_secret or "").strip()
