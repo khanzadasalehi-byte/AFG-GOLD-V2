@@ -231,9 +231,13 @@ def add_indicators(frame):
     frame["rsi"] = rsi(frame["close"])
     frame["atr"] = atr(frame)
     frame["adx"] = adx(frame)
+    macd_line = ema(frame["close"], 12) - ema(frame["close"], 26)
+    frame["macd_signal"] = ema(macd_line, 9)
+    frame["macd"] = macd_line
+    frame["macd_hist"] = macd_line - frame["macd_signal"]
     required = [
         "open", "high", "low", "close", "ema20", "ema50", "ema200",
-        "rsi", "atr", "adx",
+        "rsi", "atr", "adx", "macd", "macd_signal", "macd_hist",
     ]
     return frame.dropna(subset=required).copy()
 
@@ -295,171 +299,172 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value, structural_levels=()):
-    risk = abs(float(entry) - float(stop))
-    atr_value = max(float(atr_value), 1e-9)
-    if not np.isfinite(risk) or risk <= 0:
-        raise ValueError("Cannot calculate targets without a valid stop distance")
-    floors = [
-        max(1.0 * risk, 0.8 * atr_value),
-        max(1.8 * risk, 1.6 * atr_value),
-        max(2.7 * risk, 2.5 * atr_value),
-    ]
-    caps = [
-        max(1.8 * risk, 1.5 * atr_value),
-        max(2.8 * risk, 2.5 * atr_value),
-        max(4.0 * risk, 3.8 * atr_value),
-    ]
-    levels = []
-    for value in structural_levels or ():
-        try:
-            value = float(value)
-            distance = (value - float(entry)) * int(direction)
-            if np.isfinite(value) and distance > 0:
-                levels.append(distance)
-        except (TypeError, ValueError):
-            continue
-    levels.sort()
-    distances = []
-    for i, floor in enumerate(floors):
-        floor = max(floor, (distances[-1] + 0.15 * atr_value) if distances else 0.0)
-        cap = max(caps[i], floor)
-        structural = next((d for d in levels if floor <= d <= cap), None)
-        distances.append(structural if structural is not None else floor)
-    return [float(entry) + int(direction) * d for d in distances]
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=()):
+    entry, stop = float(entry), float(stop)
+    risk = abs(entry - stop)
+    direction = int(direction)
+    if not np.isfinite(risk) or risk <= 0 or direction not in (-1, 1):
+        raise ValueError("Cannot calculate R-multiple targets without a valid stop")
+    if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
+        raise ValueError("Stop loss is not on the protective side of entry")
+    return [entry + direction * risk * multiple for multiple in (1.0, 1.5, 2.0)]
+
+
+def structural_stop(entry, direction, atr_value, candles):
+    entry, atr_value, direction = float(entry), float(atr_value), int(direction)
+    if not np.isfinite(entry) or not np.isfinite(atr_value) or atr_value <= 0 or direction not in (-1, 1):
+        raise ValueError("Invalid entry, ATR or direction for structural stop")
+    closed = candles.iloc[:-1].tail(50) if len(candles) > 1 else candles.tail(50)
+    if len(closed) < 5:
+        raise ValueError("Not enough completed candles for a structural stop")
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
+    if direction > 0:
+        pivots = [i for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3]) and lows[i] < entry]
+        swing = float(lows[pivots[-1]]) if pivots else float(np.nanmin(lows[-12:]))
+        stop = swing - 0.30 * atr_value
+        if not np.isfinite(stop) or stop >= entry:
+            raise ValueError("No valid protective swing-low stop")
+    else:
+        pivots = [i for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3]) and highs[i] > entry]
+        swing = float(highs[pivots[-1]]) if pivots else float(np.nanmax(highs[-12:]))
+        stop = swing + 0.30 * atr_value
+        if not np.isfinite(stop) or stop <= entry:
+            raise ValueError("No valid protective swing-high stop")
+    risk = abs(entry - stop)
+    if not np.isfinite(risk) or risk < 0.50 * atr_value or risk > 4.00 * atr_value:
+        raise ValueError(
+            f"No valid structural SL: risk={risk:.4f}, ATR(14)={atr_value:.4f}; "
+            "skip this setup rather than forcing an unsuitable stop"
+        )
+    return float(stop)
 
 
 def build_signal(entry_df, trend_df, min_adx, min_score, asset):
-    a = add_indicators(entry_df)
-    b = add_indicators(trend_df)
+    """Same Unified Rule-Based Trend checks as the website: H1 entry, H4 context."""
+    a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5:
-        raise ValueError("Not enough historical 1M and 15M candles")
+        raise ValueError("Not enough completed H1/H4 candles for strategy evaluation")
     x, previous = a.iloc[-2], a.iloc[-3]
     trend = b.iloc[-2]
     now = utc_now()
     session, in_session = market_session(now)
-    market_open, market_state = (
-        gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    )
+    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
 
+    h4_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
+    h4_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
+    h1_bull = bool(x.ema20 > x.ema50 > x.ema200 and x.close > x.ema200)
+    h1_bear = bool(x.ema20 < x.ema50 < x.ema200 and x.close < x.ema200)
+    recent = a.iloc[-5:-2]
+    pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
+    pullback_sell = bool((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]).any())
     long_checks = {
-        "15M bullish trend": trend.ema20 > trend.ema50 and trend.close > trend.ema200,
-        "1M EMA alignment": x.ema20 > x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bullish momentum": 50 <= x.rsi <= 72,
-        "Bullish candle confirmation": x.close > x.open and x.close > previous.high,
-        "Price above 1M EMA20": x.close > x.ema20,
+        "H4 bullish context": h4_bull,
+        "H1 bullish EMA20/50/200 alignment": h1_bull,
+        "ADX(14) >= 20": bool(x.adx >= min_adx),
+        "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
+        "MACD bullish confirmation": bool(x.macd > x.macd_signal and x.macd_hist > 0),
+        "Recent pullback toward EMA20": pullback_buy,
+        "Bullish trend-momentum resumption": bool(x.close > x.open and x.close > previous.close and x.close > x.ema20),
+        "Price above EMA20": bool(x.close > x.ema20),
     }
     short_checks = {
-        "15M bearish trend": trend.ema20 < trend.ema50 and trend.close < trend.ema200,
-        "1M EMA alignment": x.ema20 < x.ema50,
-        "ADX trend strength": x.adx >= min_adx,
-        "RSI bearish momentum": 28 <= x.rsi <= 50,
-        "Bearish candle confirmation": x.close < x.open and x.close < previous.low,
-        "Price below 1M EMA20": x.close < x.ema20,
+        "H4 bearish context": h4_bear,
+        "H1 bearish EMA20/50/200 alignment": h1_bear,
+        "ADX(14) >= 20": bool(x.adx >= min_adx),
+        "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
+        "MACD bearish confirmation": bool(x.macd < x.macd_signal and x.macd_hist < 0),
+        "Recent pullback toward EMA20": pullback_sell,
+        "Bearish trend-momentum resumption": bool(x.close < x.open and x.close < previous.close and x.close < x.ema20),
+        "Price below EMA20": bool(x.close < x.ema20),
     }
-    weights = [2.5, 1.5, 1.5, 1.0, 1.5, 1.0]
-
-    def weighted_score(rules):
-        values = list(rules.values())
-        return sum(w for w, passed in zip(weights, values) if passed) / sum(weights) * 100
-
-    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
-    side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
+    def score_for(rules, side):
+        vals = list(rules.values())
+        ideal = 59.0 if side == "BUY" else 41.0
+        rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - ideal) / 18.0)
+        adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
+        return int(round(sum([
+            20.0 * bool(vals[0]), 15.0 * bool(vals[1]), 15.0 * adx_quality,
+            10.0 * rsi_quality, 10.0 * bool(vals[4]), 10.0 * bool(vals[5]),
+            10.0 * bool(vals[6]), 10.0 * bool(vals[7]),
+        ])))
+    buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
+    side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-    score = int(round(max(long_score, short_score))) if side != "WAIT" else 0
+    score = max(buy_score, sell_score) if side != "WAIT" else 0
+    # H4 is a scored context only. All H1/entry rules are mandatory.
+    mandatory = {k: v for k, v in checks.items() if not k.startswith("H4 ")}
     if USE_SESSION_FILTER and not in_session:
         side = "WAIT"
     if not market_open:
         side = "WAIT"
-    if score < min_score or not checks:
+    if score < min_score or not mandatory or not all(bool(v) for v in mandatory.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
 
-    price = float(x.close)
-    volatility = float(x.atr)
+    price, volatility = float(x.close), float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("ATR could not be calculated")
-    closed_a = a.iloc[:-1]
-    risk_candles = closed_a.iloc[-20:]
-    if len(risk_candles) < 5:
+    closed = a.iloc[:-1]
+    if len(closed.tail(20)) < 5:
         raise ValueError("Not enough completed candles for market structure")
-    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [
-        lows[i] for i in range(2, len(lows)-2)
-        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])
-    ]
-    pivot_highs = [
-        highs[i] for i in range(2, len(highs)-2)
-        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])
-    ]
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
     below = [v for v in pivot_lows[-30:] if v < price]
     above = [v for v in pivot_highs[-30:] if v > price]
-    support = max(below) if below else float(risk_candles["low"].tail(12).min())
-    resistance = min(above) if above else float(risk_candles["high"].tail(12).max())
-
-    if side == "BUY":
-        swing = float(closed_a["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-        stop, direction = price - risk, 1
-    elif side == "SELL":
-        swing = float(closed_a["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
-        stop, direction = price + risk, -1
+    support = max(below) if below else float(closed["low"].tail(12).min())
+    resistance = min(above) if above else float(closed["high"].tail(12).max())
+    if side in ("BUY", "SELL"):
+        direction = 1 if side == "BUY" else -1
+        try:
+            stop = structural_stop(price, direction, volatility, a)
+            targets = adaptive_targets(price, stop, direction, volatility)
+            rr = format_rr(calculate_target_rrs(price, stop, targets)[2])
+        except ValueError as exc:
+            side, score, stop, direction = "WAIT", 0, np.nan, 0
+            targets, rr = [np.nan, np.nan, np.nan], "—"
+            reason = f"WAIT — NO VALID STRUCTURAL STOP: {exc}"
     else:
         stop, direction = np.nan, 0
-
-    if side != "WAIT":
-        targets = adaptive_targets(
-            price, stop, direction, volatility,
-            [v for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)],
-        )
-        rr = format_rr(calculate_target_rrs(price, stop, targets)[1])
+        targets, rr = [np.nan, np.nan, np.nan], "—"
+    if side in ("BUY", "SELL"):
         grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
-        reason = "Rule-Based Trend conditions aligned" if score >= 85 else "Rule-Based Trend setup confirmed"
+        reason = "Rule-Based Trend setup confirmed"
     else:
-        targets = [np.nan, np.nan, np.nan]
-        rr, grade, risk_label = "—", "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID TREND SETUP"
-
+        grade, risk_label = "—", "NO TRADE"
+        reason = market_state if not market_open else "WAIT FOR A VALID H1 RULE-BASED TREND SETUP"
+    h4_direction = "BULLISH" if h4_bull else "BEARISH" if h4_bear else "NEUTRAL"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
         "price": price, "sl": stop, "tps": targets, "rr": rr,
-        "reason": reason, "checks": checks, "rsi": float(x.rsi),
-        "adx": float(x.adx), "atr": volatility, "support_level": support,
-        "resistance_level": resistance,
-        "target_levels": sorted(set(
-            float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v)
-        )),
-        "trend_15m": "BULLISH" if trend.ema20 > trend.ema50 else "BEARISH",
-        "candle_time": b.index[-2], "profile": None, "asset": asset,
+        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
+        "atr": volatility, "support_level": support, "resistance_level": resistance,
+        "target_levels": sorted(set(float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v))),
+        "trend_4h": h4_direction, "trend_direction": h4_direction,
+        "entry_label": "H1", "trend_label": "H4", "candle_time": a.index[-2],
+        "profile": PROFILE, "asset": asset,
         "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
     }
 
 
 def apply_live_quote_to_signal(signal, quote, entry_candles):
+    """Use the same confirmed swing + 0.3 ATR SL and 1R/1.5R/2R targets as the site."""
     price = float(quote)
     volatility = float(signal["atr"])
-    closed = entry_candles.iloc[:-1]
-    if len(closed) < 8 or not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("Not enough completed candles for live-quote risk levels")
+    if len(entry_candles) < 9 or not np.isfinite(volatility) or volatility <= 0:
+        raise ValueError("Not enough completed candles to calculate risk from the live quote")
     direction = 1 if signal["side"] == "BUY" else -1
-    if direction > 0:
-        swing = float(closed["low"].tail(8).min())
-        risk = max(price - min(swing, price - 1.35 * volatility), 0.65 * volatility)
-    else:
-        swing = float(closed["high"].tail(8).max())
-        risk = max(max(swing, price + 1.35 * volatility) - price, 0.65 * volatility)
     signal["price"] = price
-    signal["sl"] = price - direction * risk
-    signal["tps"] = adaptive_targets(
-        price, signal["sl"], direction, volatility, signal.get("target_levels", ())
-    )
-    signal["rr"] = format_rr(calculate_target_rrs(price, signal["sl"], signal["tps"])[1])
+    signal["sl"] = structural_stop(price, direction, volatility, entry_candles)
+    signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
+                                      signal.get("target_levels", ()))
+    target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
+    signal["rr"] = format_rr(target_rrs[2])
     signal["live_quote_time"] = utc_now()
     return signal
 
@@ -562,7 +567,7 @@ def closed_candles_after(candles, value):
 
 
 def find_limit_entry_touch(active_row, candles):
-    """Find the first completed M1 candle intersecting the saved LIMIT zone."""
+    """Find the first completed H1 candle intersecting the saved LIMIT zone."""
     try:
         low = float(active_row["zone_low"])
         high = float(active_row["zone_high"])
@@ -652,7 +657,7 @@ def manage_active_trade(active_row, candles, live_quote=None):
                 {
                     "trade_opened_at": touch_time,
                     "last_review_at": utc_now().isoformat(),
-                    "last_review_reason": "ENTRY ACTIVATED BY COMPLETED M1 CANDLE TOUCH",
+                    "last_review_reason": "ENTRY ACTIVATED BY COMPLETED H1 CANDLE TOUCH",
                 },
             )
             if rows:
@@ -826,6 +831,7 @@ def build_telegram_message(row):
     return "\n".join([
         f"🇦🇫 AFG GOLD / {asset_label} — {entry_type} ENTRY",
         f"Trading Style: {"UNIFIED"}",
+        f"Setup Type: {'TREND' if side in ('BUY', 'SELL') else 'WAIT'}",
         f"Symbol: {asset}",
         f"Direction: {side}",
         f"Signal Number: #{number}",
@@ -838,6 +844,8 @@ def build_telegram_message(row):
         "",
         f"Score: {int(round(float(row['score'])))}/100 | Grade: {row.get('grade') or '—'}",
         f"Session: {row.get('session') or '—'} | R:R: {rr}",
+        "Direction trend (H4): context only; H1 entry rules determine setup validity.",
+        "Entry confirmation: H1",
         "",
         "Signal remains active until a new valid strategy setup replaces it.",
         "Not financial advice. Verify price and risk before trading.",
