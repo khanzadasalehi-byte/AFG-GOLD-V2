@@ -466,14 +466,20 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     }
     rank = {"Intraday": 0, "Scalping": 1, "Swing": 2}
     frames, failures, candidates = {}, [], []
-    for label, (interval, size) in specs.items():
+    # Fetch the higher timeframes first. Intraday (H1/H4) and Swing (H4/D1)
+    # remain evaluable even when the optional M1 request is rate-limited.
+    fetch_order = ("H1", "H4", "D1", "M15", "M1")
+    for label in fetch_order:
+        interval, size = specs[label]
         try:
             frames[label] = (get_m1_candles(api_key, interval, size, symbol=asset)
                              if label == "M1" else get_candles(api_key, interval, size, symbol=asset))
         except Exception as exc:
             failures.append(f"{label}: {exc}")
             if "rate limit" in str(exc).lower() or "retry paused" in str(exc).lower():
-                break  # one account-level throttle: do not fire four more requests
+                # Stop additional provider calls, but retain all higher-TF data
+                # already obtained and evaluate it below when sufficient.
+                break
     labels = list(specs)
     for entry_label in ("M1", "H1", "H4"):
         i = labels.index(entry_label)
