@@ -9,6 +9,9 @@ import json
 import hashlib
 import time
 
+# H1/H4 entry signals are not fresh entry opportunities indefinitely.
+MAX_SIGNAL_AGE_HOURS = 24
+
 # ============================================================
 # AFG GOLD | RULE-BASED TREND FOLLOWING
 # One-file Streamlit app. Data: Twelve Data (XAU/USD).
@@ -806,6 +809,8 @@ def signal_history_label(row):
         return "TP3 HIT — COMPLETED"
     if "REPLACED" in reason:
         return (", ".join(reached) + " HIT — REPLACED; NO FINAL SL/TP3") if reached else "REPLACED — NO FINAL SL/TP3"
+    if "STALE SIGNAL" in reason or "ENTRY WINDOW EXPIRED" in reason:
+        return "STALE — ENTRY WINDOW EXPIRED; OUTCOME UNVERIFIED"
     if "TP2 HIT" in reason:
         return "TP2 HIT — TRADE CONTINUED"
     if "TP1 HIT" in reason:
@@ -1181,6 +1186,28 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
                 "last_review_reason": _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING"),
             })
             active_row["last_review_reason"] = _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING")
+
+    # H1/H4 signals are entry opportunities, not perpetual entry instructions.
+    # After 24 hours retire the old signal snapshot from the ACTIVE stream.
+    # This does NOT close any broker position; the trade outcome remains unverified.
+    try:
+        generated_at = pd.Timestamp(active_row.get("generated_at"))
+        generated_at = (generated_at.tz_localize("UTC") if generated_at.tzinfo is None
+                        else generated_at.tz_convert("UTC"))
+        signal_age_hours = (now_utc - generated_at).total_seconds() / 3600.0
+    except Exception:
+        signal_age_hours = 0.0
+    if signal_age_hours >= MAX_SIGNAL_AGE_HOURS:
+        reason = (
+            f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; "
+            "BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED"
+        )
+        supabase_update_signal(active_row["signal_key"], {
+            "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
+            "last_review_at": now_utc.isoformat(), "last_review_reason": reason,
+        })
+        return None, {"state": "STALE_SIGNAL_EXPIRED", "reason": reason,
+                    "previous_direction": str(active_row.get("direction", "")).upper()}
 
     # Only after checking the old trade's candle history/results may a newer
     # valid setup replace it. Preserve reached TP milestones in the close reason.
@@ -1578,7 +1605,7 @@ if hasattr(st, "fragment"):
 else:
     st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
-st.sidebar.caption("Signal lifecycle check: every 1 minute · candle cache: M1 45 seconds / other profiles 5 minutes")
+st.sidebar.caption("Signal lifecycle: every 1 minute · H1/H4 entry signal maximum age: 24 hours · older signals move to history as STALE")
 _last_check_label = st.session_state.get("_afg_market_check_label")
 if _last_check_label:
     st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
