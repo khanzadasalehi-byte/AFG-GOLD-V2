@@ -19,6 +19,7 @@ ASSETS = ("XAU/USD", "BTC/USD")
 PROFILE = "Unified"
 MIN_ADX = 20
 MIN_SCORE = 40
+MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
@@ -689,8 +690,23 @@ def manage_active_trade(active_row, candles, live_quote=None):
             )
             return None, event["reason"]
 
-        return active_row, "OPEN"
+    # Retire stale H1/H4 entry snapshots consistently with the website.
+    # This changes the signal record only; it never closes a broker position.
+    try:
+        age_hours = (utc_now() - timestamp(active_row["generated_at"])).total_seconds() / 3600.0
+    except Exception:
+        age_hours = 0.0
+    if age_hours >= MAX_SIGNAL_AGE_HOURS:
+        close_time = utc_now().isoformat()
+        reason = (
+            f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; "
+            "BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED"
+        )
+        update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_time)
+        return None, "STALE_SIGNAL_EXPIRED"
 
+    if opened_at:
+        return active_row, "OPEN"
     return active_row, "PENDING_LIMIT"
 
 def calculate_limit_snapshot(signal, signal_key, created_at):
