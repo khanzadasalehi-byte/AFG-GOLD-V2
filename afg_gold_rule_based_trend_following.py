@@ -313,8 +313,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
         "MACD(12,26,9) bullish confirmation": bool(macd_buy),
         "Recent pullback toward EMA20": pullback_buy,
-        "Bullish trend-momentum resumption": bool(x.close > x.open and x.close > p.close and x.close > x.ema20),
-        "Price above EMA20": bool(x.close > x.ema20),
+        "Bullish trend-momentum resumption after pullback": bool(x.close > x.open and x.close > p.close),
     }
     short_checks = {
         f"{trend_label} bearish EMA20/50/200 trend": bool(trend_bearish),
@@ -323,8 +322,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
         "MACD(12,26,9) bearish confirmation": bool(macd_sell),
         "Recent pullback toward EMA20": pullback_sell,
-        "Bearish trend-momentum resumption": bool(x.close < x.open and x.close < p.close and x.close < x.ema20),
-        "Price below EMA20": bool(x.close < x.ema20),
+        "Bearish trend-momentum resumption after pullback": bool(x.close < x.open and x.close < p.close),
     }
     def weighted_score(rules, direction):
         values = list(rules.values())
@@ -334,10 +332,10 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - rsi_ideal) / 18.0)
         adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
         parts = [
-            20.0 * bool(values[0]), 15.0 * bool(values[1]),
+            15.0 * bool(values[0]), 20.0 * bool(values[1]),
             15.0 * adx_quality, 10.0 * rsi_quality,
-            10.0 * bool(values[4]), 10.0 * bool(values[5]),
-            10.0 * bool(values[6]), 10.0 * bool(values[7]),
+            10.0 * bool(values[4]), 15.0 * bool(values[5]),
+            15.0 * bool(values[6]),
         ]
         return int(round(sum(parts)))
 
@@ -349,7 +347,11 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     setup_type = "TREND"
     # H4 is context and contributes to the score, but does not veto an otherwise
     # valid H1 setup. H1 alignment, momentum, ADX, RSI, MACD and pullback checks
-    # remain mandatory. This prevents a contradictory H4 label from being hidden
+    # remain mandatory. EMA20 is used to detect the pullback area, not as a
+    # separate close-above/below veto; momentum resumption confirms rejection.
+    # This avoids rejecting a valid pullback rejection solely because price has
+    # not yet crossed EMA20 on the same completed candle.
+    # This prevents a contradictory H4 label from being hidden
     # while preserving the agreed no-timeframe-alignment-gate design.
     mandatory_checks = {k: v for k, v in checks.items()
                         if not k.startswith(f"{trend_label} ")}
@@ -454,8 +456,9 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
     signal["profile"] = profile
     signal["asset"] = asset
     signal["setup_type"] = "TREND" if signal.get("side") in ("BUY", "SELL") else "WAIT"
+    # The strategy name is the overall decision, not an extra indicator gate.
+    # Keep the checklist limited to measurable Rule-Based Trend conditions.
     signal["checks"] = dict(signal.get("checks") or {})
-    signal["checks"]["Rule-Based Trend Following"] = signal.get("side") in ("BUY", "SELL")
     return signal
 
 
