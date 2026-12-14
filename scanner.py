@@ -15,7 +15,9 @@ import requests
 
 TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
-ASSETS = ("XAU/USD", "BTC/USD")
+# Scan BTC first so an XAU-specific quota/quote failure cannot prevent BTC
+# from being evaluated and published in the same run.
+ASSETS = ("BTC/USD", "XAU/USD")
 PROFILE = "Unified"
 MIN_ADX = 20
 MIN_SCORE = 40
@@ -1114,22 +1116,30 @@ def main():
             print(f"{asset}: market scan skipped safely: {exc}")
 
     if TWELVE_DATA_RATE_LIMITED:
-        print("No new signals will be evaluated or published in this run because fresh market data is unavailable.")
+        print(
+            "Twelve Data quota was reached while loading market data. "
+            "The scanner will still evaluate any asset whose complete fresh "
+            "H1/H4 data was already retrieved; assets without fresh data are skipped."
+        )
 
+    # Process every asset with a complete fresh data pair, even if a later
+    # asset hit the account-wide API limit during the download phase.
+    # BTC is deliberately first (see ASSETS above). Never use stale candles
+    # or fabricate a signal for an asset whose data could not be fetched.
     for asset, (entry, trend) in market_data.items():
-        if TWELVE_DATA_RATE_LIMITED:
-            break
         shared_quote = None
         if asset == "XAU/USD":
             try:
                 shared_quote, _ = fetch_live_quote(asset)
             except TwelveDataRateLimit as quote_exc:
-                print(f"{asset}: ACCOUNT-WIDE RATE LIMIT during quote; stopping publication: {quote_exc}")
-                break
+                print(
+                    f"{asset}: account-wide rate limit during live quote; "
+                    f"XAU publication skipped safely: {quote_exc}"
+                )
+                continue
             except Exception as quote_exc:
                 print(f"{asset}: live quote unavailable; new XAU signals blocked: {quote_exc}")
-        if TWELVE_DATA_RATE_LIMITED:
-            break
+                continue
         try:
             result = process_asset(asset, entry, trend, live_quote=shared_quote)
             print(result)
