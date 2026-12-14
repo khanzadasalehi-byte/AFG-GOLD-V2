@@ -366,8 +366,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
         "MACD bullish confirmation": bool(x.macd > x.macd_signal and x.macd_hist > 0),
         "Recent pullback toward EMA20": pullback_buy,
-        "Bullish trend-momentum resumption": bool(x.close > x.open and x.close > previous.close and x.close > x.ema20),
-        "Price above EMA20": bool(x.close > x.ema20),
+        "Bullish trend-momentum resumption after pullback": bool(x.close > x.open and x.close > previous.close),
     }
     short_checks = {
         "H4 bearish context": h4_bear,
@@ -376,8 +375,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
         "MACD bearish confirmation": bool(x.macd < x.macd_signal and x.macd_hist < 0),
         "Recent pullback toward EMA20": pullback_sell,
-        "Bearish trend-momentum resumption": bool(x.close < x.open and x.close < previous.close and x.close < x.ema20),
-        "Price below EMA20": bool(x.close < x.ema20),
+        "Bearish trend-momentum resumption after pullback": bool(x.close < x.open and x.close < previous.close),
     }
     def score_for(rules, side):
         vals = list(rules.values())
@@ -385,9 +383,9 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - ideal) / 18.0)
         adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
         return int(round(sum([
-            20.0 * bool(vals[0]), 15.0 * bool(vals[1]), 15.0 * adx_quality,
-            10.0 * rsi_quality, 10.0 * bool(vals[4]), 10.0 * bool(vals[5]),
-            10.0 * bool(vals[6]), 10.0 * bool(vals[7]),
+            15.0 * bool(vals[0]), 20.0 * bool(vals[1]), 15.0 * adx_quality,
+            10.0 * rsi_quality, 10.0 * bool(vals[4]), 15.0 * bool(vals[5]),
+            15.0 * bool(vals[6]),
         ])))
     buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
     side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
