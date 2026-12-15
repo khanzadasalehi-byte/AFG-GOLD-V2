@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-H1 execution candles + H4 context, minimum score 40 and ADX threshold 20.
+Automatic M15/H1, H1/H4 or H4/1D selection, minimum score 40 and ADX threshold 20.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -15,9 +15,7 @@ import requests
 
 TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
-# Scan BTC first so an XAU-specific quota/quote failure cannot prevent BTC
-# from being evaluated and published in the same run.
-ASSETS = ("BTC/USD", "XAU/USD")
+ASSETS = ("XAU/USD", "BTC/USD")
 PROFILE = "Unified"
 MIN_ADX = 20
 MIN_SCORE = 40
@@ -25,6 +23,7 @@ MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
+AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"), ("4h", "1day", "H4", "1D"))
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -343,11 +342,11 @@ def structural_stop(entry, direction, atr_value, candles):
     return float(stop)
 
 
-def build_signal(entry_df, trend_df, min_adx, min_score, asset):
-    """Same Unified Rule-Based Trend checks as the website: H1 entry, H4 context."""
+def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1", trend_label="H4"):
+    """Same Unified Rule-Based Trend checks as the website for selected TF pair."""
     a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5:
-        raise ValueError("Not enough completed H1/H4 candles for strategy evaluation")
+        raise ValueError(f"Not enough completed {entry_label}/{trend_label} candles for strategy evaluation")
     x, previous = a.iloc[-2], a.iloc[-3]
     trend = b.iloc[-2]
     now = utc_now()
@@ -362,8 +361,8 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
     pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
     pullback_sell = bool((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]).any())
     long_checks = {
-        "H4 bullish context": h4_bull,
-        "H1 bullish EMA20/50/200 alignment": h1_bull,
+        f"{trend_label} bullish context": h4_bull,
+        f"{entry_label} bullish EMA20/50/200 alignment": h1_bull,
         "ADX(14) >= 20": bool(x.adx >= min_adx),
         "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
         "MACD bullish confirmation": bool(x.macd > x.macd_signal and x.macd_hist > 0),
@@ -371,8 +370,8 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         "Bullish trend-momentum resumption after pullback": bool(x.close > x.open and x.close > previous.close),
     }
     short_checks = {
-        "H4 bearish context": h4_bear,
-        "H1 bearish EMA20/50/200 alignment": h1_bear,
+        f"{trend_label} bearish context": h4_bear,
+        f"{entry_label} bearish EMA20/50/200 alignment": h1_bear,
         "ADX(14) >= 20": bool(x.adx >= min_adx),
         "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
         "MACD bearish confirmation": bool(x.macd < x.macd_signal and x.macd_hist < 0),
@@ -394,7 +393,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = max(buy_score, sell_score) if side != "WAIT" else 0
     # H4 is a scored context only. All H1/entry rules are mandatory.
-    mandatory = {k: v for k, v in checks.items() if not k.startswith("H4 ")}
+    mandatory = {k: v for k, v in checks.items() if not k.startswith(f"{trend_label} ")}
     if USE_SESSION_FILTER and not in_session:
         side = "WAIT"
     if not market_open:
@@ -437,7 +436,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         reason = "Rule-Based Trend setup confirmed"
     else:
         grade, risk_label = "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID H1 RULE-BASED TREND SETUP"
+        reason = market_state if not market_open else "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
     h4_direction = "BULLISH" if h4_bull else "BEARISH" if h4_bear else "NEUTRAL"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
@@ -447,7 +446,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset):
         "atr": volatility, "support_level": support, "resistance_level": resistance,
         "target_levels": sorted(set(float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v))),
         "trend_4h": h4_direction, "trend_direction": h4_direction,
-        "entry_label": "H1", "trend_label": "H4", "candle_time": a.index[-2],
+        "entry_label": entry_label, "trend_label": trend_label, "candle_time": a.index[-2],
         "profile": PROFILE, "asset": asset,
         "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
     }
@@ -690,7 +689,7 @@ def manage_active_trade(active_row, candles, live_quote=None):
             )
             return None, event["reason"]
 
-    # Retire stale H1/H4 entry snapshots consistently with the website.
+    # Retire stale selected-timeframe entry snapshots consistently with the website.
     # This changes the signal record only; it never closes a broker position.
     try:
         age_hours = (utc_now() - timestamp(active_row["generated_at"])).total_seconds() / 3600.0
@@ -802,6 +801,8 @@ def persist_signal(signal, asset, profile):
         "tp1": selected["tps"][0], "tp2": selected["tps"][1], "tp3": selected["tps"][2],
         "score": float(signal["score"]), "grade": str(signal["grade"]),
         "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
+        "entry_timeframe": str(signal.get("entry_label", "—")),
+        "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now_iso,
         "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile))).isoformat(),
@@ -860,8 +861,8 @@ def build_telegram_message(row):
         "",
         f"Score: {int(round(float(row['score'])))}/100 | Grade: {row.get('grade') or '—'}",
         f"Session: {row.get('session') or '—'} | R:R: {rr}",
-        "Direction trend (H4): context only; H1 entry rules determine setup validity.",
-        "Entry confirmation: H1",
+        f"Selected entry timeframe: {row.get('entry_timeframe') or '—'}",
+        f"Trend context timeframe: {row.get('trend_timeframe') or '—'}",
         "",
         "Signal remains active until a new valid strategy setup replaces it.",
         "Not financial advice. Verify price and risk before trading.",
@@ -1016,9 +1017,9 @@ def should_replace(active_row, candidate):
         return False
 
 
-def process_asset(asset, entry_df, trend_df, live_quote=None):
+def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
     profile = PROFILE
-    candidate = build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
+    candidate = prebuilt_candidate or build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
     candidate["profile"] = profile
 
     # Website XAU flow rebases the setup on a real Twelve Data quote before
@@ -1051,8 +1052,11 @@ def process_asset(asset, entry_df, trend_df, live_quote=None):
             # to monitor active BTC and open XAU trades when data is available.
             if asset == "XAU/USD" and not candidate["market_open"]:
                 return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
+            active_tf = str(active.get("entry_timeframe") or "H1")
+            lifecycle_frames = candidate.get("_available_frames") or {}
+            lifecycle_candles = lifecycle_frames.get(active_tf, entry_df)
             managed, lifecycle = manage_active_trade(
-                active, entry_df,
+                active, lifecycle_candles,
                 live_quote=live_quote if asset == "XAU/USD" else None,
             )
             if managed is not None:
@@ -1097,51 +1101,83 @@ def deliver_recent_active_signals():
     return len(rows), sent
 
 
+def evaluate_auto_timeframe(asset):
+    """Fetch shared TF frames once and choose the highest-scoring valid setup."""
+    frames, failures, candidates = {}, [], []
+    intervals = ("15min", "1h", "4h", "1day")
+    for interval in intervals:
+        try:
+            frame = fetch_candles(asset, interval, 300)
+            label = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
+            if len(frame) < 205:
+                raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
+            frames[interval] = frame
+        except Exception as exc:
+            failures.append(f"{interval}: {exc}")
+            if isinstance(exc, TwelveDataRateLimit):
+                raise
+    for entry_interval, trend_interval, entry_label, trend_label in AUTO_TIMEFRAME_SPECS:
+        entry, trend = frames.get(entry_interval), frames.get(trend_interval)
+        if entry is None or trend is None:
+            continue
+        try:
+            candidate = build_signal(entry, trend, MIN_ADX, MIN_SCORE, asset,
+                                     entry_label=entry_label, trend_label=trend_label)
+            candidate["selected_entry_timeframe"] = entry_label
+            candidate["selected_trend_timeframe"] = trend_label
+            candidate["_entry_data"] = entry
+            candidates.append(candidate)
+        except Exception as exc:
+            failures.append(f"{entry_label}/{trend_label}: {exc}")
+    if not candidates:
+        raise RuntimeError("No timeframe pair could be evaluated: " + " | ".join(failures))
+    valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
+    slower_preference = {"M15": 0, "H1": 1, "H4": 2}
+    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), slower_preference.get(c["entry_label"], -1))) if valid else candidates[0]
+    if not valid:
+        chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
+        chosen["selected_entry_timeframe"] = "SCANNING"
+        chosen["selected_trend_timeframe"] = "—"
+    chosen["candidate_count"] = len(valid)
+    chosen["candidate_failures"] = failures
+    chosen["_available_frames"] = {"M15": frames.get("15min"), "H1": frames.get("1h"),
+                                   "H4": frames.get("4h"), "1D": frames.get("1day")}
+    return chosen
+
+
 def main():
     print(f"AFG independent scanner started: {utc_now().astimezone(KABUL):%Y-%m-%d %H:%M:%S} Kabul")
     market_data = {}
     for asset in ASSETS:
         try:
-            # One unified H1/H4 evaluation per asset; no profile fan-out.
-            entry = fetch_candles(asset, "1h", OUTPUTSIZE_H1)
-            trend = fetch_candles(asset, "4h", OUTPUTSIZE_H4)
-            if min(len(entry), len(trend)) < 205:
-                raise RuntimeError("Not enough H1/H4 candles for EMA200 strategy evaluation")
-            market_data[asset] = (entry, trend)
-            print(f"{asset}: received {len(entry)} H1 and {len(trend)} H4 candles")
+            market_data[asset] = evaluate_auto_timeframe(asset)
+            chosen = market_data[asset]
+            print(f"{asset}: selected {chosen['entry_label']} entry / {chosen['trend_label']} context; valid candidates={chosen['candidate_count']}")
         except TwelveDataRateLimit as exc:
-            print(f"{asset}: ACCOUNT-WIDE RATE LIMIT; stopping all market scans: {exc}")
+            print(f"{asset}: Twelve Data account-wide rate limit; remaining API scans paused: {exc}")
             break
         except Exception as exc:
             print(f"{asset}: market scan skipped safely: {exc}")
 
-    if TWELVE_DATA_RATE_LIMITED:
-        print(
-            "Twelve Data quota was reached while loading market data. "
-            "The scanner will still evaluate any asset whose complete fresh "
-            "H1/H4 data was already retrieved; assets without fresh data are skipped."
-        )
-
-    # Process every asset with a complete fresh data pair, even if a later
-    # asset hit the account-wide API limit during the download phase.
-    # BTC is deliberately first (see ASSETS above). Never use stale candles
-    # or fabricate a signal for an asset whose data could not be fetched.
-    for asset, (entry, trend) in market_data.items():
+    for asset, candidate in market_data.items():
+        if TWELVE_DATA_RATE_LIMITED:
+            break
         shared_quote = None
-        if asset == "XAU/USD":
+        if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
             try:
                 shared_quote, _ = fetch_live_quote(asset)
             except TwelveDataRateLimit as quote_exc:
-                print(
-                    f"{asset}: account-wide rate limit during live quote; "
-                    f"XAU publication skipped safely: {quote_exc}"
-                )
-                continue
+                print(f"{asset}: account-wide rate limit during quote; publication paused: {quote_exc}")
+                break
             except Exception as quote_exc:
                 print(f"{asset}: live quote unavailable; new XAU signals blocked: {quote_exc}")
-                continue
+        if TWELVE_DATA_RATE_LIMITED:
+            break
         try:
-            result = process_asset(asset, entry, trend, live_quote=shared_quote)
+            result = process_asset(
+                asset, candidate["_entry_data"], None,
+                live_quote=shared_quote, prebuilt_candidate=candidate
+            )
             print(result)
         except Exception as exc:
             print(f"{asset}/{PROFILE}: scanner error; no unsafe publication: {exc}")
