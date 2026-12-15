@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-Automatic M15/H1, H1/H4 or H4/1D selection, minimum score 40 and ADX threshold 20.
+Automatic M15/H1 or H1/H4 selection. EMA structure and ADX define trend context; entry timeframe confirms pullback and resumption. RSI/MACD are display-only diagnostics. Minimum score 40 and ADX threshold 20.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -23,7 +23,7 @@ MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
-AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"), ("4h", "1day", "H4", "1D"))
+AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"))
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -239,7 +239,7 @@ def add_indicators(frame):
     frame["macd_hist"] = macd_line - frame["macd_signal"]
     required = [
         "open", "high", "low", "close", "ema20", "ema50", "ema200",
-        "rsi", "atr", "adx", "macd", "macd_signal", "macd_hist",
+        "atr", "adx",
     ]
     return frame.dropna(subset=required).copy()
 
@@ -343,7 +343,7 @@ def structural_stop(entry, direction, atr_value, candles):
 
 
 def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1", trend_label="H4"):
-    """Same Unified Rule-Based Trend checks as the website for selected TF pair."""
+    """Rule-Based Trend: higher-TF filters determine direction; entry TF times setup."""
     a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5:
         raise ValueError(f"Not enough completed {entry_label}/{trend_label} candles for strategy evaluation")
@@ -353,52 +353,43 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1"
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
 
-    h4_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
-    h4_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
-    h1_bull = bool(x.ema20 > x.ema50 > x.ema200 and x.close > x.ema200)
-    h1_bear = bool(x.ema20 < x.ema50 < x.ema200 and x.close < x.ema200)
+    trend_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
+    trend_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
+    adx_ok = bool(trend.adx >= float(min_adx))
+
     recent = a.iloc[-5:-2]
     pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
     pullback_sell = bool((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]).any())
+    resume_buy = bool(x.close > x.open and x.close > previous.close)
+    resume_sell = bool(x.close < x.open and x.close < previous.close)
+
     long_checks = {
-        f"{trend_label} bullish context": h4_bull,
-        f"{entry_label} bullish EMA20/50/200 alignment": h1_bull,
-        "ADX(14) >= 20": bool(x.adx >= min_adx),
-        "RSI(14) bullish zone 50-68": bool(50 <= x.rsi <= 68),
-        "MACD bullish confirmation": bool(x.macd > x.macd_signal and x.macd_hist > 0),
-        "Recent pullback toward EMA20": pullback_buy,
-        "Bullish trend-momentum resumption after pullback": bool(x.close > x.open and x.close > previous.close),
+        f"{trend_label} EMA20 > EMA50 > EMA200 and close > EMA200": trend_bull,
+        f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
+        f"{entry_label} recent pullback toward EMA20": pullback_buy,
+        f"{entry_label} bullish momentum resumption": resume_buy,
     }
     short_checks = {
-        f"{trend_label} bearish context": h4_bear,
-        f"{entry_label} bearish EMA20/50/200 alignment": h1_bear,
-        "ADX(14) >= 20": bool(x.adx >= min_adx),
-        "RSI(14) bearish zone 32-50": bool(32 <= x.rsi <= 50),
-        "MACD bearish confirmation": bool(x.macd < x.macd_signal and x.macd_hist < 0),
-        "Recent pullback toward EMA20": pullback_sell,
-        "Bearish trend-momentum resumption after pullback": bool(x.close < x.open and x.close < previous.close),
+        f"{trend_label} EMA20 < EMA50 < EMA200 and close < EMA200": trend_bear,
+        f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
+        f"{entry_label} recent pullback toward EMA20": pullback_sell,
+        f"{entry_label} bearish momentum resumption": resume_sell,
     }
-    def score_for(rules, side):
+
+    def score_for(rules):
         vals = list(rules.values())
-        ideal = 59.0 if side == "BUY" else 41.0
-        rsi_quality = max(0.5, 1.0 - abs(float(x.rsi) - ideal) / 18.0)
-        adx_quality = min(max(float(x.adx) / 35.0, 0.0), 1.0)
-        return int(round(sum([
-            15.0 * bool(vals[0]), 20.0 * bool(vals[1]), 15.0 * adx_quality,
-            10.0 * rsi_quality, 10.0 * bool(vals[4]), 15.0 * bool(vals[5]),
-            15.0 * bool(vals[6]),
-        ])))
-    buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
+        adx_quality = min(max(float(trend.adx) / 40.0, 0.0), 1.0)
+        return int(round(20.0 * bool(vals[0]) + 20.0 * adx_quality
+                         + 30.0 * bool(vals[2]) + 30.0 * bool(vals[3])))
+
+    buy_score, sell_score = score_for(long_checks), score_for(short_checks)
     side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = max(buy_score, sell_score) if side != "WAIT" else 0
-    # H4 is a scored context only. All H1/entry rules are mandatory.
-    mandatory = {k: v for k, v in checks.items() if not k.startswith(f"{trend_label} ")}
-    if USE_SESSION_FILTER and not in_session:
-        side = "WAIT"
+    # Session does not block valid setups; XAU market closure still blocks XAU only.
     if not market_open:
         side = "WAIT"
-    if score < min_score or not mandatory or not all(bool(v) for v in mandatory.values()):
+    if score < min_score or not checks or not all(bool(v) for v in checks.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
@@ -408,7 +399,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1"
         raise ValueError("ATR could not be calculated")
     closed = a.iloc[:-1]
     if len(closed.tail(20)) < 5:
-        raise ValueError("Not enough completed candles for market structure")
+        raise ValueError("Not enough completed entry candles for market structure")
     lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
     highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
     pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
@@ -433,23 +424,24 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1"
     if side in ("BUY", "SELL"):
         grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
-        reason = "Rule-Based Trend setup confirmed"
+        reason = "Higher-timeframe trend filters and entry confirmation aligned"
     else:
         grade, risk_label = "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
-    h4_direction = "BULLISH" if h4_bull else "BEARISH" if h4_bear else "NEUTRAL"
+        reason = market_state if not market_open else "WAIT — ALL RULE-BASED TREND CONDITIONS NOT SATISFIED"
+    trend_direction = "BULLISH" if trend_bull else "BEARISH" if trend_bear else "NEUTRAL"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
         "price": price, "sl": stop, "tps": targets, "rr": rr,
-        "reason": reason, "checks": checks, "rsi": float(x.rsi), "adx": float(x.adx),
+        "reason": reason, "checks": checks, "rsi": float(trend.rsi), "adx": float(trend.adx),
         "atr": volatility, "support_level": support, "resistance_level": resistance,
         "target_levels": sorted(set(float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v))),
-        "trend_4h": h4_direction, "trend_direction": h4_direction,
+        "trend_4h": trend_direction, "trend_direction": trend_direction,
         "entry_label": entry_label, "trend_label": trend_label, "candle_time": a.index[-2],
         "profile": PROFILE, "asset": asset,
         "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
     }
+
 
 
 def apply_live_quote_to_signal(signal, quote, entry_candles):
@@ -1104,11 +1096,11 @@ def deliver_recent_active_signals():
 def evaluate_auto_timeframe(asset):
     """Fetch shared TF frames once and choose the highest-scoring valid setup."""
     frames, failures, candidates = {}, [], []
-    intervals = ("15min", "1h", "4h", "1day")
+    intervals = ("15min", "1h", "4h")
     for interval in intervals:
         try:
             frame = fetch_candles(asset, interval, 300)
-            label = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
+            label = {"15min": "M15", "1h": "H1", "4h": "H4"}[interval]
             if len(frame) < 205:
                 raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
             frames[interval] = frame
@@ -1132,16 +1124,23 @@ def evaluate_auto_timeframe(asset):
     if not candidates:
         raise RuntimeError("No timeframe pair could be evaluated: " + " | ".join(failures))
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
+    directions = {c.get("side") for c in valid}
     slower_preference = {"M15": 0, "H1": 1, "H4": 2}
     chosen = max(valid, key=lambda c: (int(c.get("score", 0)), slower_preference.get(c["entry_label"], -1))) if valid else candidates[0]
-    if not valid:
+    if len(directions) > 1:
+        chosen = dict(chosen)
+        chosen.update({"side": "WAIT", "score": 0, "grade": "—", "risk_label": "NO TRADE",
+                       "sl": np.nan, "tps": [np.nan, np.nan, np.nan], "rr": "—",
+                       "setup_type": "WAIT", "reason": "WAIT — VALID TIMEFRAME CANDIDATES DISAGREE ON DIRECTION",
+                       "checks": {"Timeframe candidates agree on direction": False}})
+    elif not valid:
         chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
         chosen["selected_entry_timeframe"] = "SCANNING"
         chosen["selected_trend_timeframe"] = "—"
     chosen["candidate_count"] = len(valid)
     chosen["candidate_failures"] = failures
     chosen["_available_frames"] = {"M15": frames.get("15min"), "H1": frames.get("1h"),
-                                   "H4": frames.get("4h"), "1D": frames.get("1day")}
+                                   "H4": frames.get("4h")}
     return chosen
 
 
