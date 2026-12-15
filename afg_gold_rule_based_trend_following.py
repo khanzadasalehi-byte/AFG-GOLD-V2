@@ -9,7 +9,7 @@ import json
 import hashlib
 import time
 
-# H1/H4 entry signals are not fresh entry opportunities indefinitely.
+# Selected-timeframe entry signals are not fresh entry opportunities indefinitely.
 MAX_SIGNAL_AGE_HOURS = 24
 
 # ============================================================
@@ -410,7 +410,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
     else:
         tps = [np.nan, np.nan, np.nan]
         rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
-        reason = market_state if not market_open else "WAIT FOR A VALID H1 RULE-BASED TREND SETUP"
+        reason = market_state if not market_open else "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
     trend_direction = ("BULLISH" if trend.ema20 > trend.ema50 and trend.close > trend.ema200
                        else "BEARISH" if trend.ema20 < trend.ema50 and trend.close < trend.ema200
                        else "NEUTRAL")
@@ -463,31 +463,62 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Evaluate one unified Rule-Based Trend setup using H1 execution and H4 context.
+    """Select the strongest valid Rule-Based Trend setup across available TF pairs.
 
-    This is one strategy and one signal stream per asset. No Scalping/Intraday/Swing
-    profile competition or timeframe-direction agreement gate is used.
+    Candidate entry/context pairs are M15/H1, H1/H4 and H4/1D. The strategy
+    rules and 40-point floor are identical for every pair; timeframe is selected
+    only after evaluating completed candles. No profile fan-out or direction gate.
     """
-    entry_label, trend_label = "H1", "H4"
-    entry_cfg = {"entry_interval": "1h", "trend_interval": "4h",
-                 "entry_label": entry_label, "trend_label": trend_label,
-                 "entry_output": 300, "trend_output": 300}
-    entry = get_candles(api_key, "1h", 300, symbol=asset)
-    trend = get_candles(api_key, "4h", 300, symbol=asset)
-    signal = build_rule_based_trend_signal(
-        entry, trend, 20, min_score, use_session,
-        profile="Unified", asset=asset,
-        entry_label=entry_label, trend_label=trend_label
-    )
-    signal["profile"] = "Unified"
-    signal["selected_entry_timeframe"] = entry_label
-    signal["selected_trend_timeframe"] = trend_label
-    signal["_entry_data"], signal["_trend_data"] = entry, trend
-    signal["_tf_config"] = entry_cfg
-    signal["_available_frames"] = {"H1": entry, "H4": trend}
-    signal["candidate_count"] = int(signal.get("side") in ("BUY", "SELL"))
-    signal["candidate_failures"] = []
-    return signal
+    specs = [
+        ("15min", "1h", "M15", "H1"),
+        ("1h", "4h", "H1", "H4"),
+        ("4h", "1day", "H4", "1D"),
+    ]
+    frames, failures, candidates = {}, [], []
+    for interval, _, label, _ in specs:
+        try:
+            frames[label] = get_candles(api_key, interval, 300, symbol=asset)
+            if len(frames[label]) < 205:
+                raise ValueError(f"Only {len(frames[label])} {label} candles; 205 required for EMA200")
+        except Exception as exc:
+            failures.append(f"{label}: {exc}")
+    for entry_interval, trend_interval, entry_label, trend_label in specs:
+        entry, trend = frames.get(entry_label), frames.get(trend_label)
+        if entry is None or trend is None:
+            continue
+        try:
+            candidate = build_rule_based_trend_signal(
+                entry, trend, 20, min_score, use_session,
+                profile="Unified", asset=asset,
+                entry_label=entry_label, trend_label=trend_label
+            )
+            candidate["selected_entry_timeframe"] = entry_label
+            candidate["selected_trend_timeframe"] = trend_label
+            candidate["_entry_data"], candidate["_trend_data"] = entry, trend
+            candidate["_tf_config"] = {
+                "entry_interval": entry_interval, "trend_interval": trend_interval,
+                "entry_label": entry_label, "trend_label": trend_label,
+                "entry_output": 300, "trend_output": 300,
+            }
+            candidate["_available_frames"] = frames
+            candidates.append(candidate)
+        except Exception as exc:
+            failures.append(f"{entry_label}/{trend_label}: {exc}")
+    if not candidates:
+        raise RuntimeError("No timeframe pair could be evaluated. " + " | ".join(failures))
+    valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
+    # Prefer the highest-scoring valid setup; tie-break toward the slower frame
+    # to avoid choosing a faster, noisier chart when quality is equal.
+    order = {"M15": 0, "H1": 1, "H4": 2}
+    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), order.get(c.get("entry_label"), -1))) if valid else candidates[0]
+    if not valid:
+        chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
+        chosen["selected_entry_timeframe"] = "SCANNING"
+        chosen["selected_trend_timeframe"] = "—"
+    chosen["profile"] = "Unified"
+    chosen["candidate_count"] = len(valid)
+    chosen["candidate_failures"] = failures
+    return chosen
 
 
 def timeframe_direction(frame, label):
@@ -1475,6 +1506,8 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "tp1": selected["tps"][0], "tp2": selected["tps"][1], "tp3": selected["tps"][2],
         "score": float(signal["score"]), "grade": str(signal["grade"]),
         "risk_level": str(signal["risk_label"]), "session": str(signal["session"]),
+        "entry_timeframe": str(signal.get("entry_label", "—")),
+        "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now.isoformat(),
         # Legacy schema compatibility only; the application does not expire signals by time.
@@ -1553,7 +1586,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
         f"Session: {signal['session']} | R:R: {signal['rr']}\n"
         f"Direction trend ({signal.get('direction_label', signal.get('trend_label', '—'))}): {direction_summary(signal)}\n"
-        f"Entry confirmation: {signal.get('entry_label', '—')}\n"
+        f"Selected entry timeframe: {signal.get('entry_label', '—')}\n"
         f"Signal remains active until a new valid strategy setup replaces it.\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1569,7 +1602,7 @@ profile = "Unified"  # one unified strategy stream per asset
 # The Rule-Based Trend score uses eight weighted mandatory checks.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: UNIFIED — one Rule-Based Trend signal per asset (H1/H4).")
+st.sidebar.caption("Trading profile: UNIFIED — one Rule-Based Trend signal per asset; timeframe selected automatically.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1577,11 +1610,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("One fixed evaluation pair: H1 execution + H4 trend context. One valid signal per asset.")
+st.sidebar.caption("Automatic timeframe selection: M15, H1 or H4 entry with higher-timeframe context.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. MACD is used only as a confirmation indicator inside Rule-Based Trend.")
-st.sidebar.caption(f"Unified H1/H4 evaluation · minimum score {min_score}/100. No mandatory timeframe-direction agreement gate.")
+st.sidebar.caption(f"Automatic M15/H1, H1/H4 and H4/1D evaluation · minimum score {min_score}/100. No mandatory timeframe-direction agreement gate.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1608,7 +1641,7 @@ if hasattr(st, "fragment"):
 else:
     st.sidebar.caption("Automatic lifecycle checks need Streamlit fragment scheduling. Dashboard reload uses cached candles.")
 
-st.sidebar.caption("Signal lifecycle: every 1 minute · H1/H4 entry signal maximum age: 24 hours · older signals move to history as STALE")
+st.sidebar.caption("Signal lifecycle: every 1 minute · selected timeframe is saved with each signal · older signals move to history as STALE")
 _last_check_label = st.session_state.get("_afg_market_check_label")
 if _last_check_label:
     st.sidebar.caption(f"Last market check (Kabul): {_last_check_label}")
@@ -1724,7 +1757,7 @@ if supabase_ready():
         if active_row:
             now_utc = datetime.now(timezone.utc)
             active_profile = str(active_row.get("profile", profile))
-            active_entry_label = "H1"
+            active_entry_label = str(active_row.get("entry_timeframe") or "H1")
             active_entry_data = _xau_frames.get(active_entry_label) if active_entry_label else None
             if (active_entry_data is None and active_profile == profile
                     and entry_label == active_entry_label):
@@ -2077,7 +2110,7 @@ else:
 st.markdown("### MARKET FILTERS")
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("XAU/USD", fmt(signal["price"]))
-m2.metric(f"{signal['entry_label']} ADX", f"{signal['adx']:.1f}")
+m2.metric("SELECTED ENTRY TF", signal.get("selected_entry_timeframe") or signal.get("entry_label", "—"))
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
@@ -2091,7 +2124,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption("Only the Rule-Based Trend Following checklist determines BUY / SELL / WAIT. Scores measure checklist alignment, not win probability.")
+    st.caption((f"Automatically selected pair: {signal.get('entry_label', '—')} entry / {signal.get('trend_label', '—')} context. " if signal.get('side') in ('BUY', 'SELL') else "Scanning available timeframes; no valid setup has been selected. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -2151,7 +2184,7 @@ if profile == "Unified":
                 _btc_active_row = supabase_load_latest_active_signal(None, asset="BTC/USD")
                 if _btc_active_row:
                     _btc_active_profile = str(_btc_active_row.get("profile", _btc_profile))
-                    _btc_active_entry_label = "H1"
+                    _btc_active_entry_label = str(_btc_active_row.get("entry_timeframe") or "H1")
                     _btc_management_candles = (
                         _btc_frames.get(_btc_active_entry_label)
                         if _btc_active_entry_label else None
