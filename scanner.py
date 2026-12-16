@@ -88,6 +88,51 @@ def supabase_headers(prefer=None):
     return headers
 
 
+# Shared Twelve Data candle cache. The website uses the same table and key
+# format, so only one side normally spends a credit for a given candle set.
+SHARED_CANDLE_TABLE = "market_data_cache"
+# Match the website TTLs; candles are cached until shortly before the next bar close.
+SHARED_CANDLE_TTLS = {"1min": 50, "1m": 50, "15min": 885, "1h": 3585, "4h": 14385, "1day": 86385}
+
+
+def shared_candle_cache_key(symbol, interval, outputsize):
+    import hashlib
+    material = f"{TWELVE_DATA_API_KEY}|{symbol}|{interval}|{int(outputsize)}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def shared_candle_cache_read(cache_key, ttl_seconds):
+    try:
+        rows = sb_get(SHARED_CANDLE_TABLE, {
+            "select": "payload,fetched_at", "cache_key": f"eq.{cache_key}", "limit": "1"
+        })
+        if not rows:
+            return None
+        row = rows[0]
+        fetched_at = datetime.fromisoformat(str(row["fetched_at"]).replace("Z", "+00:00"))
+        age = (utc_now() - fetched_at).total_seconds()
+        payload = row.get("payload")
+        if age <= ttl_seconds and isinstance(payload, dict) and isinstance(payload.get("values"), list):
+            return payload
+    except Exception as exc:
+        print(f"Shared candle cache read skipped: {exc}")
+    return None
+
+
+def shared_candle_cache_write(cache_key, payload):
+    try:
+        response = requests.post(
+            f"{SUPABASE_URL}/rest/v1/{SHARED_CANDLE_TABLE}",
+            params={"on_conflict": "cache_key"},
+            json={"cache_key": cache_key, "payload": payload, "fetched_at": utc_now().isoformat()},
+            headers=supabase_headers("resolution=merge-duplicates,return=minimal"),
+            timeout=(2, 4),
+        )
+        response.raise_for_status()
+    except Exception as exc:
+        print(f"Shared candle cache write skipped: {exc}")
+
+
 def sb_get(table, params):
     response = requests.get(
         f"{SUPABASE_URL}/rest/v1/{table}",
@@ -115,8 +160,35 @@ def sb_patch(table, params, payload, prefer="return=representation"):
     return []
 
 
+def reserve_twelve_data_credit():
+    """Atomically reserve a shared per-minute slot also used by Streamlit."""
+    response = requests.post(
+        f"{SUPABASE_URL}/rest/v1/rpc/afg_reserve_twelve_data_credit",
+        json={"p_limit": 7, "p_window_seconds": 60},
+        headers=supabase_headers(), timeout=(2, 4),
+    )
+    response.raise_for_status()
+    if response.json() is not True:
+        raise RuntimeError("Shared Twelve Data limit reached (7 requests per rolling minute); this scan cycle is deferred.")
+
+
 def fetch_candles(symbol, interval, outputsize):
+    """Read shared fresh candles first; call Twelve Data only on a cache miss."""
     _raise_if_twelve_data_paused()
+    cache_key = shared_candle_cache_key(symbol, interval, outputsize)
+    cached_payload = shared_candle_cache_read(
+        cache_key, SHARED_CANDLE_TTLS.get(interval, 120)
+    )
+    if cached_payload:
+        frame = pd.DataFrame(cached_payload["values"])
+        for column in ("open", "high", "low", "close"):
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
+        frame = frame.dropna(subset=["datetime", "open", "high", "low", "close"])
+        if not frame.empty:
+            print(f"{symbol} {interval}: shared Supabase candle cache hit")
+            return frame.sort_values("datetime").drop_duplicates(subset=["datetime"]).set_index("datetime")
+
     params = {
         "symbol": symbol,
         "interval": interval,
@@ -125,6 +197,8 @@ def fetch_candles(symbol, interval, outputsize):
         "format": "JSON",
         "timezone": "UTC",
     }
+    # Cache hits consume no credits; reserve only immediately before a real API call.
+    reserve_twelve_data_credit()
     try:
         response = requests.get(
             f"{TWELVE_DATA_URL}/time_series",
@@ -143,7 +217,6 @@ def fetch_candles(symbol, interval, outputsize):
     except ValueError as exc:
         raise RuntimeError(f"Twelve Data returned invalid JSON for {symbol} {interval}") from exc
 
-    # Twelve Data can report quota exhaustion inside a JSON error payload too.
     message = str(payload.get("message", "")) if isinstance(payload, dict) else ""
     code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
     if code in {"429", "4290"} or "rate limit" in message.lower() or "api credits" in message.lower():
@@ -153,16 +226,24 @@ def fetch_candles(symbol, interval, outputsize):
             f"Twelve Data {symbol} {interval}: "
             f"{message or code or 'No candle values'}"
         )
+
     frame = pd.DataFrame(payload["values"])
     for column in ("open", "high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
     frame["datetime"] = pd.to_datetime(frame["datetime"], utc=True, errors="coerce")
     frame = frame.dropna(subset=["datetime", "open", "high", "low", "close"])
-    return frame.sort_values("datetime").set_index("datetime")
+    frame = frame.sort_values("datetime").drop_duplicates(subset=["datetime"])
+    if frame.empty:
+        raise RuntimeError(f"Twelve Data returned no usable candles for {symbol} {interval}")
+    shared_values = frame.copy()
+    shared_values["datetime"] = shared_values["datetime"].dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+    shared_candle_cache_write(cache_key, {"values": shared_values.to_dict(orient="records")})
+    return frame.set_index("datetime")
 
 
 def fetch_live_quote(symbol):
     _raise_if_twelve_data_paused()
+    reserve_twelve_data_credit()
     try:
         response = requests.get(
             f"{TWELVE_DATA_URL}/price",
