@@ -875,14 +875,26 @@ def build_telegram_message(row):
 
 
 def update_outbox(signal_key, values):
-    # Actual Supabase schema uses the `error_message` column.
-    response = requests.patch(
-        f"{SUPABASE_URL}/rest/v1/telegram_outbox",
-        params={"signal_key": f"eq.{signal_key}"},
-        json=values, headers=supabase_headers("return=minimal"),
-        timeout=TIMEOUT,
+    """Persist delivery state; retry only the database update, never Telegram send."""
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            response = requests.patch(
+                f"{SUPABASE_URL}/rest/v1/telegram_outbox",
+                params={"signal_key": f"eq.{signal_key}"},
+                json=values, headers=supabase_headers("return=minimal"),
+                timeout=TIMEOUT,
+            )
+            response.raise_for_status()
+            return
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            if attempt < 3:
+                time.sleep(attempt * 2)
+    raise RuntimeError(
+        f"Could not persist Telegram outbox state after 3 DB attempts; "
+        f"Telegram delivery must be treated as ambiguous and must NOT be resent: {last_error}"
     )
-    response.raise_for_status()
 
 
 def send_telegram(message):
@@ -982,14 +994,23 @@ def deliver_signal(row):
 
     # Telegram has accepted the message. Never mark FAILED if only the
     # subsequent database update fails; doing so could permit a duplicate.
-    update_outbox(key, {
-        "status": "SENT",
-        "error_message": None,
-        "telegram_message_id": result.get("message_id"),
-        "sent_at": utc_now().isoformat(),
-        "updated_at": utc_now().isoformat(),
-    })
-    print(f"Telegram sent: {key} #{row.get('signal_number')}")
+    try:
+        update_outbox(key, {
+            "status": "SENT",
+            "error_message": None,
+            "telegram_message_id": result.get("message_id"),
+            "sent_at": utc_now().isoformat(),
+            "updated_at": utc_now().isoformat(),
+        })
+    except Exception as exc:
+        # Telegram returned ok=True. Do not retry sendMessage: only the DB
+        # acknowledgement failed, so a resend could create a duplicate.
+        print(
+            f"TELEGRAM ACCEPTED BUT OUTBOX ACK FAILED; DO NOT RESEND: "
+            f"{key} | {exc}"
+        )
+        return False
+    print(f"Telegram sent and recorded: {key} #{row.get('signal_number')}")
     return True
 
 
