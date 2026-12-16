@@ -571,6 +571,88 @@ def secret_value(name):
 api_key_secret = secret_value("TWELVE_DATA_API_KEY")
 telegram_token = secret_value("TELEGRAM_BOT_TOKEN")
 
+# Shared candle cache: Streamlit and GitHub Actions Scanner read the same
+# Supabase rows, avoiding duplicate Twelve Data credits for identical candles.
+# Candles are based on completed bars; keep shared data until shortly before the
+# next bar close so the app and independent scanner do not spend duplicate credits.
+_SHARED_CANDLE_TTLS = {"1min": 50, "1m": 50, "15min": 885, "1h": 3585, "4h": 14385, "1day": 86385}
+_SHARED_CANDLE_TABLE = "market_data_cache"
+
+
+def _shared_candle_cache_key(api_key, symbol, interval, outputsize):
+    material = f"{api_key}|{symbol}|{interval}|{int(outputsize)}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def _shared_cache_headers(prefer=None):
+    key = str(supabase_service_role_key or "").strip()
+    headers = {"apikey": key, "Content-Type": "application/json"}
+    if key.startswith("eyJ"):
+        headers["Authorization"] = f"Bearer {key}"
+    if prefer:
+        headers["Prefer"] = prefer
+    return headers
+
+
+def _reserve_twelve_data_credit():
+    """Reserve a shared account-wide API slot (app + GitHub scanner) in Supabase."""
+    if not (supabase_url and supabase_service_role_key):
+        raise RuntimeError("Shared Twelve Data rate guard unavailable: configure SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets.")
+    try:
+        response = requests.post(
+            f"{supabase_url}/rest/v1/rpc/afg_reserve_twelve_data_credit",
+            json={"p_limit": 7, "p_window_seconds": 60},
+            headers=_shared_cache_headers(), timeout=(2, 4),
+        )
+        response.raise_for_status()
+        allowed = response.json()
+        if allowed is not True:
+            raise RuntimeError("Shared Twelve Data limit reached (7 requests per rolling minute); waiting for next scan cycle.")
+    except requests.RequestException as exc:
+        raise RuntimeError(f"Could not reserve a shared Twelve Data API slot; request safely blocked: {exc}") from exc
+
+
+def _shared_candle_cache_read(cache_key, ttl_seconds):
+    if not (supabase_url and supabase_service_role_key):
+        return None
+    try:
+        response = requests.get(
+            f"{supabase_url}/rest/v1/{_SHARED_CANDLE_TABLE}",
+            params={"select": "payload,fetched_at", "cache_key": f"eq.{cache_key}"},
+            headers=_shared_cache_headers(), timeout=(2, 4),
+        )
+        if response.status_code >= 400:
+            return None
+        rows = response.json()
+        if not rows:
+            return None
+        row = rows[0]
+        fetched_at = datetime.fromisoformat(str(row["fetched_at"]).replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
+        payload = row.get("payload")
+        if age <= ttl_seconds and isinstance(payload, dict) and isinstance(payload.get("values"), list):
+            return payload
+    except Exception:
+        return None
+    return None
+
+
+def _shared_candle_cache_write(cache_key, payload):
+    if not (supabase_url and supabase_service_role_key):
+        return
+    try:
+        requests.post(
+            f"{supabase_url}/rest/v1/{_SHARED_CANDLE_TABLE}",
+            params={"on_conflict": "cache_key"},
+            json={"cache_key": cache_key, "payload": payload, "fetched_at": datetime.now(timezone.utc).isoformat()},
+            headers=_shared_cache_headers("resolution=merge-duplicates,return=minimal"),
+            timeout=(2, 4),
+        )
+    except Exception:
+        # Cache persistence is an optimization; a Supabase cache outage must
+        # never prevent a valid market-data request or strategy evaluation.
+        pass
+
 
 def get_live_quote(api_key, symbol="XAU/USD"):
     """Fetch a fresh spot quote from Twelve Data for live stop monitoring.
@@ -587,6 +669,7 @@ def get_live_quote(api_key, symbol="XAU/USD"):
     cached_quote = quote_cache.get(quote_key)
     if cached_quote and time.time() - cached_quote[0] <= 10:
         return cached_quote[1], cached_quote[2]
+    _reserve_twelve_data_credit()
     params = {"symbol": symbol, "apikey": key, "format": "JSON"}
     try:
         response = requests.get(
@@ -633,14 +716,32 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     cache = st.session_state.setdefault("_afg_candle_cache", {})
     cooldown_until = float(st.session_state.get("_afg_twelve_data_cooldown_until", 0) or 0)
     cache_key = (hashlib.sha256(key.encode("utf-8")).hexdigest()[:12], symbol, interval, int(outputsize))
-    ttl = 45 if interval in ("1min", "1m") else 300
+    ttl = _SHARED_CANDLE_TTLS.get(interval, 120)
     cached = cache.get(cache_key)
     if cached and now - cached[0] <= ttl:
         return cached[1].copy()
+
+    shared_key = _shared_candle_cache_key(key, symbol, interval, outputsize)
+    shared_payload = _shared_candle_cache_read(
+        shared_key, _SHARED_CANDLE_TTLS.get(interval, 120)
+    )
+    if shared_payload:
+        shared_frame = pd.DataFrame(shared_payload["values"])
+        for column in ("open", "high", "low", "close"):
+            shared_frame[column] = pd.to_numeric(shared_frame[column], errors="coerce")
+        shared_frame["datetime"] = pd.to_datetime(shared_frame["datetime"], utc=True, errors="coerce")
+        shared_frame = shared_frame.dropna(subset=["datetime", "open", "high", "low", "close"])
+        if not shared_frame.empty:
+            shared_result = shared_frame.sort_values("datetime").drop_duplicates(subset=["datetime"]).set_index("datetime")
+            cache[cache_key] = (time.time(), shared_result.copy())
+            return shared_result
+
     if now < cooldown_until:
         remaining = max(1, int(cooldown_until - now))
         raise RuntimeError(f"Twelve Data account is rate-limited; retry paused for {remaining} seconds.")
 
+    # One shared reservation per real provider call; cache hits consume no credits.
+    _reserve_twelve_data_credit()
     params = {
         "symbol": symbol, "interval": interval, "outputsize": int(outputsize),
         "apikey": key, "format": "JSON", "timezone": "UTC",
@@ -681,6 +782,9 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     frame = frame.sort_values("datetime").drop_duplicates(subset=["datetime"])
     result = frame.set_index("datetime")
     cache[cache_key] = (time.time(), result.copy())
+    shared_values = frame.copy()
+    shared_values["datetime"] = shared_values["datetime"].dt.strftime("%Y-%m-%dT%H:%M:%S%z")
+    _shared_candle_cache_write(shared_key, {"values": shared_values.to_dict(orient="records")})
     return result
 
 
