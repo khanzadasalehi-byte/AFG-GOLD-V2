@@ -690,8 +690,7 @@ telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 # Telegram delivery is handled only by the GitHub Actions Scanner.
 # The website remains display-only to prevent duplicate Telegram messages.
-TEST_TELEGRAM_ENABLED = True
-
+TEST_TELEGRAM_ENABLED = False  # Telegram delivery is owned by the independent scanner.
 supabase_url = secret_value("SUPABASE_URL").rstrip("/")
 supabase_key = secret_value("SUPABASE_KEY")
 supabase_service_role_key = secret_value("SUPABASE_SERVICE_ROLE_KEY")
@@ -1384,7 +1383,7 @@ def telegram_outbox_send(signal_key, message):
             retry = requests.patch(
                 base,
                 params={"signal_key": f"eq.{signal_key}", "status": "eq.FAILED"},
-                json={"status": "PENDING", "error": None,
+                json={"status": "PENDING", "error_message": None,
                       "telegram_message_id": None, "sent_at": None,
                       "updated_at": now},
                 headers=supabase_service_headers("return=representation"),
@@ -1405,7 +1404,7 @@ def telegram_outbox_send(signal_key, message):
         ok, result = send_telegram(message)
         values = {
             "status": "SENT" if ok else "FAILED",
-            "error": None if ok else str(result),
+            "error_message": None if ok else str(result),
             "telegram_message_id": result.get("message_id") if ok and isinstance(result, dict) else None,
             "sent_at": datetime.now(timezone.utc).isoformat() if ok else None,
             "updated_at": datetime.now(timezone.utc).isoformat(),
@@ -1416,7 +1415,7 @@ def telegram_outbox_send(signal_key, message):
         try:
             supabase_update_outbox(signal_key, {
                 "status": "UNKNOWN",
-                "error": "Telegram timeout; delivery ambiguous; automatic retry blocked.",
+                "error_message": "Telegram timeout; delivery ambiguous; automatic retry blocked.",
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception:
@@ -1425,7 +1424,7 @@ def telegram_outbox_send(signal_key, message):
     except Exception as exc:
         try:
             supabase_update_outbox(signal_key, {
-                "status": "UNKNOWN", "error": str(exc),
+                "status": "UNKNOWN", "error_message": str(exc),
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception:
