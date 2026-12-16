@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-Automatic M15/H1 or H1/H4 selection. EMA structure and ADX define trend context; entry timeframe confirms pullback and resumption. RSI/MACD are display-only diagnostics. Minimum score 40 and ADX threshold 20.
+Automatic M15/H1, H1/H4 or H4/1D selection. EMA, ADX, RSI and MACD are evaluated on the higher timeframe; the entry timeframe confirms pullback and resumption. Minimum score 40 and ADX threshold 20.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -23,7 +23,7 @@ MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
-AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"))
+AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"), ("4h", "1day", "H4", "1D"))
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -239,7 +239,7 @@ def add_indicators(frame):
     frame["macd_hist"] = macd_line - frame["macd_signal"]
     required = [
         "open", "high", "low", "close", "ema20", "ema50", "ema200",
-        "atr", "adx",
+        "rsi", "atr", "adx", "macd", "macd_signal", "macd_hist",
     ]
     return frame.dropna(subset=required).copy()
 
@@ -356,6 +356,10 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1"
     trend_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
     trend_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
     adx_ok = bool(trend.adx >= float(min_adx))
+    rsi_buy = bool(50 <= trend.rsi <= 68)
+    rsi_sell = bool(32 <= trend.rsi <= 50)
+    macd_buy = bool(trend.macd > trend.macd_signal and trend.macd_hist > 0)
+    macd_sell = bool(trend.macd < trend.macd_signal and trend.macd_hist < 0)
 
     recent = a.iloc[-5:-2]
     pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
@@ -366,30 +370,38 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1"
     long_checks = {
         f"{trend_label} EMA20 > EMA50 > EMA200 and close > EMA200": trend_bull,
         f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
+        f"{trend_label} RSI(14) bullish zone 50-68": rsi_buy,
+        f"{trend_label} MACD bullish confirmation": macd_buy,
         f"{entry_label} recent pullback toward EMA20": pullback_buy,
         f"{entry_label} bullish momentum resumption": resume_buy,
     }
     short_checks = {
         f"{trend_label} EMA20 < EMA50 < EMA200 and close < EMA200": trend_bear,
         f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
+        f"{trend_label} RSI(14) bearish zone 32-50": rsi_sell,
+        f"{trend_label} MACD bearish confirmation": macd_sell,
         f"{entry_label} recent pullback toward EMA20": pullback_sell,
         f"{entry_label} bearish momentum resumption": resume_sell,
     }
 
-    def score_for(rules):
+    def score_for(rules, side):
         vals = list(rules.values())
+        ideal = 59.0 if side == "BUY" else 41.0
+        rsi_quality = max(0.0, 1.0 - abs(float(trend.rsi) - ideal) / 18.0)
         adx_quality = min(max(float(trend.adx) / 40.0, 0.0), 1.0)
-        return int(round(20.0 * bool(vals[0]) + 20.0 * adx_quality
-                         + 30.0 * bool(vals[2]) + 30.0 * bool(vals[3])))
+        return int(round(20.0 * bool(vals[0]) + 20.0 * adx_quality + 10.0 * rsi_quality
+                         + 15.0 * bool(vals[3]) + 15.0 * bool(vals[4]) + 20.0 * bool(vals[5])))
 
-    buy_score, sell_score = score_for(long_checks), score_for(short_checks)
+    buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
     side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
     score = max(buy_score, sell_score) if side != "WAIT" else 0
-    # Session does not block valid setups; XAU market closure still blocks XAU only.
+    mandatory = checks
+    if USE_SESSION_FILTER and not in_session:
+        side = "WAIT"
     if not market_open:
         side = "WAIT"
-    if score < min_score or not checks or not all(bool(v) for v in checks.values()):
+    if score < min_score or not mandatory or not all(bool(v) for v in mandatory.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
@@ -839,7 +851,7 @@ def build_telegram_message(row):
     generated_local = generated.tz_convert("Asia/Kabul").strftime("%Y-%m-%d %I:%M %p")
     return "\n".join([
         f"🇦🇫 AFG GOLD / {asset_label} — {entry_type} ENTRY",
-        f"Trading Style: {"UNIFIED"}",
+        "Trading Style: UNIFIED",
         f"Setup Type: {'TREND' if side in ('BUY', 'SELL') else 'WAIT'}",
         f"Symbol: {asset}",
         f"Direction: {side}",
@@ -1096,11 +1108,11 @@ def deliver_recent_active_signals():
 def evaluate_auto_timeframe(asset):
     """Fetch shared TF frames once and choose the highest-scoring valid setup."""
     frames, failures, candidates = {}, [], []
-    intervals = ("15min", "1h", "4h")
+    intervals = ("15min", "1h", "4h", "1day")
     for interval in intervals:
         try:
             frame = fetch_candles(asset, interval, 300)
-            label = {"15min": "M15", "1h": "H1", "4h": "H4"}[interval]
+            label = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
             if len(frame) < 205:
                 raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
             frames[interval] = frame
@@ -1140,7 +1152,7 @@ def evaluate_auto_timeframe(asset):
     chosen["candidate_count"] = len(valid)
     chosen["candidate_failures"] = failures
     chosen["_available_frames"] = {"M15": frames.get("15min"), "H1": frames.get("1h"),
-                                   "H4": frames.get("4h")}
+                                   "H4": frames.get("4h"), "1D": frames.get("1day")}
     return chosen
 
 
