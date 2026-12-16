@@ -920,7 +920,7 @@ def claim_outbox(signal_key):
         return True
 
     # Only a definite FAILED state can be reclaimed. SENT/PENDING/UNKNOWN
-    # remain blocked to avoid duplicate Telegram messages.
+    # remain blocked: an earlier process may have delivered the message.
     retry = requests.patch(
         f"{SUPABASE_URL}/rest/v1/telegram_outbox",
         params={"signal_key": f"eq.{signal_key}", "status": "eq.FAILED"},
@@ -1083,11 +1083,11 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
 def deliver_recent_active_signals():
     # Recovery path: if a run stopped after DB publication but before Telegram,
     # re-check recent ACTIVE rows. Outbox dedupe prevents double delivery.
-    cutoff = (utc_now() - timedelta(minutes=60)).isoformat()
+    # Check all currently ACTIVE signals, regardless of age. Outbox dedupe
+    # still blocks PENDING/SENT/UNKNOWN records to prevent duplicate Telegram alerts.
     rows = sb_get("signals", {
         "select": "*",
         "status": "eq.ACTIVE",
-        "generated_at": f"gte.{cutoff}",
         "order": "generated_at.asc",
         "limit": "200",
     })
