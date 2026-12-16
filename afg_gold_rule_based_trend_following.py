@@ -430,22 +430,25 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Select the strongest valid Rule-Based Trend setup across available TF pairs.
+    """Select the strongest valid setup across the three agreed TF pairs.
 
-    Candidate entry/context pairs are M15/H1 and H1/H4. H4/1D is excluded.
-    RSI/MACD are diagnostic only and do not enter the score or mandatory checks.
+    H4/D1, M15/H4 and M5/H1 are independent candidates; they do not need
+    to agree as a three-way confirmation. If valid candidates point in
+    opposite directions, the system waits rather than choosing arbitrarily.
     """
     specs = [
-        ("15min", "1h", "M15", "H1"),
-        ("1h", "4h", "H1", "H4"),
+        ("4h", "1day", "H4", "1D"),
+        ("15min", "4h", "M15", "H4"),
+        ("5min", "1h", "M5", "H1"),
     ]
     frames, failures, candidates = {}, [], []
-    interval_labels = {"15min": "M15", "1h": "H1", "4h": "H4"}
+    interval_labels = {"5min": "M5", "15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}
     for interval, label in interval_labels.items():
         try:
-            frames[label] = get_candles(api_key, interval, 300, symbol=asset)
-            if len(frames[label]) < 205:
-                raise ValueError(f"Only {len(frames[label])} {label} candles; 205 required for EMA200")
+            frame = get_candles(api_key, interval, 300, symbol=asset)
+            if len(frame) < 205:
+                raise ValueError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
+            frames[label] = frame
         except Exception as exc:
             failures.append(f"{label}: {exc}")
     for entry_interval, trend_interval, entry_label, trend_label in specs:
@@ -466,7 +469,6 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
                 "entry_label": entry_label, "trend_label": trend_label,
                 "entry_output": 300, "trend_output": 300,
             }
-            candidate["_available_frames"] = frames
             candidates.append(candidate)
         except Exception as exc:
             failures.append(f"{entry_label}/{trend_label}: {exc}")
@@ -474,8 +476,8 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         raise RuntimeError("No timeframe pair could be evaluated. " + " | ".join(failures))
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     directions = {c.get("side") for c in valid}
-    order = {"M15": 0, "H1": 1, "H4": 2}
-    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), order.get(c.get("entry_label"), -1))) if valid else candidates[0]
+    preference = {"M5": 0, "M15": 1, "H4": 2}
+    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), preference.get(c.get("entry_label"), -1))) if valid else candidates[0]
     if len(directions) > 1:
         chosen = dict(chosen)
         chosen.update({"side": "WAIT", "score": 0, "grade": "—", "risk_label": "NO TRADE",
@@ -490,6 +492,7 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     chosen["profile"] = "Unified"
     chosen["candidate_count"] = len(valid)
     chosen["candidate_failures"] = failures
+    chosen["_available_frames"] = frames
     return chosen
 
 
@@ -1193,7 +1196,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             })
             active_row["last_review_reason"] = _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING")
 
-    # H1/H4 signals are entry opportunities, not perpetual entry instructions.
+    # Selected-timeframe signals are entry opportunities, not perpetual entry instructions.
     # After 24 hours retire the old signal snapshot from the ACTIVE stream.
     # This does NOT close any broker position; the trade outcome remains unverified.
     try:
@@ -1582,11 +1585,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Automatic timeframe selection: M15/H1 or H1/H4; trend context uses the higher timeframe.")
+st.sidebar.caption("Automatic timeframe selection: H4/D1, M15/H4 or M5/H1; each pair is evaluated independently.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"Automatic M15/H1 and H1/H4 evaluation · minimum score {min_score}/100.")
+st.sidebar.caption(f"Automatic H4/D1, M15/H4 and M5/H1 evaluation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
