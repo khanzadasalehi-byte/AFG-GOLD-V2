@@ -613,7 +613,9 @@ def _reserve_twelve_data_credit():
 
 
 def _shared_candle_cache_read(cache_key, ttl_seconds):
+    """Read the shared candle row; log failures instead of silently hiding them."""
     if not (supabase_url and supabase_service_role_key):
+        print("Shared candle cache unavailable: missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets.")
         return None
     try:
         response = requests.get(
@@ -621,8 +623,7 @@ def _shared_candle_cache_read(cache_key, ttl_seconds):
             params={"select": "payload,fetched_at", "cache_key": f"eq.{cache_key}"},
             headers=_shared_cache_headers(), timeout=(2, 4),
         )
-        if response.status_code >= 400:
-            return None
+        response.raise_for_status()
         rows = response.json()
         if not rows:
             return None
@@ -632,26 +633,37 @@ def _shared_candle_cache_read(cache_key, ttl_seconds):
         payload = row.get("payload")
         if age <= ttl_seconds and isinstance(payload, dict) and isinstance(payload.get("values"), list):
             return payload
-    except Exception:
-        return None
+        print(f"Shared candle cache expired or invalid: key={cache_key[:12]} age={age:.1f}s ttl={ttl_seconds}s")
+    except requests.RequestException as exc:
+        print(f"Shared candle cache read failed: {exc}")
+    except Exception as exc:
+        print(f"Shared candle cache read error: {type(exc).__name__}: {exc}")
     return None
 
 
 def _shared_candle_cache_write(cache_key, payload):
+    """Persist candles and verify Supabase accepted the upsert."""
     if not (supabase_url and supabase_service_role_key):
-        return
+        print("Shared candle cache write skipped: missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY in Streamlit Secrets.")
+        return False
     try:
-        requests.post(
+        response = requests.post(
             f"{supabase_url}/rest/v1/{_SHARED_CANDLE_TABLE}",
             params={"on_conflict": "cache_key"},
             json={"cache_key": cache_key, "payload": payload, "fetched_at": datetime.now(timezone.utc).isoformat()},
             headers=_shared_cache_headers("resolution=merge-duplicates,return=minimal"),
             timeout=(2, 4),
         )
-    except Exception:
-        # Cache persistence is an optimization; a Supabase cache outage must
-        # never prevent a valid market-data request or strategy evaluation.
-        pass
+        response.raise_for_status()
+        print(f"Shared candle cache write successful: key={cache_key[:12]}")
+        return True
+    except requests.RequestException as exc:
+        print(f"Shared candle cache write failed: {exc}")
+    except Exception as exc:
+        print(f"Shared candle cache write error: {type(exc).__name__}: {exc}")
+    # Cache persistence is an optimization; a Supabase cache outage must
+    # never prevent a valid market-data request or strategy evaluation.
+    return False
 
 
 def get_live_quote(api_key, symbol="XAU/USD"):
@@ -726,6 +738,7 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
         shared_key, _SHARED_CANDLE_TTLS.get(interval, 120)
     )
     if shared_payload:
+        print(f"Shared candle cache hit: {symbol} {interval}")
         shared_frame = pd.DataFrame(shared_payload["values"])
         for column in ("open", "high", "low", "close"):
             shared_frame[column] = pd.to_numeric(shared_frame[column], errors="coerce")
@@ -735,6 +748,9 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
             shared_result = shared_frame.sort_values("datetime").drop_duplicates(subset=["datetime"]).set_index("datetime")
             cache[cache_key] = (time.time(), shared_result.copy())
             return shared_result
+        print(f"Shared candle cache payload unusable: {symbol} {interval}; requesting fresh candles.")
+    else:
+        print(f"Shared candle cache miss: {symbol} {interval}; checking shared API allowance.")
 
     if now < cooldown_until:
         remaining = max(1, int(cooldown_until - now))
