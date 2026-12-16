@@ -115,9 +115,9 @@ def format_rr(value):
 
 
 def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile="Unified"):
-    """Return staged Rule-Based Trend targets at fixed risk multiples: 1R, 1.5R, 2R.
+    """Return staged Rule-Based Trend targets at fixed risk multiples: 1R, 2R, 3R.
 
-    The final target is exactly 2R from entry. ATR, structure and profile do not
+    The final target is exactly 3R from entry. ATR, structure and profile do not
     move profit targets; the stop distance alone defines R.
     """
     entry = float(entry)
@@ -130,7 +130,7 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    return [entry + direction * risk * multiple for multiple in (1.0, 1.5, 2.0)]
+    return [entry + direction * risk * multiple for multiple in (1.0, 2.0, 3.0)]
 
 def structural_stop(entry, direction, atr_value, candles, profile="Unified"):
     """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
@@ -430,19 +430,18 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Select the strongest valid setup across the three agreed TF pairs.
+    """Select the strongest valid setup across independent automatic timeframe pairs.
 
-    H4/D1, M15/H4 and M5/H1 are independent candidates; they do not need
-    to agree as a three-way confirmation. If valid candidates point in
-    opposite directions, the system waits rather than choosing arbitrarily.
+    M15/H1, H1/H4 and H4/D1 are evaluated independently. No one pair is
+    mandatory; conflicting valid directions produce WAIT.
     """
     specs = [
+        ("15min", "1h", "M15", "H1"),
+        ("1h", "4h", "H1", "H4"),
         ("4h", "1day", "H4", "1D"),
-        ("15min", "4h", "M15", "H4"),
-        ("5min", "1h", "M5", "H1"),
     ]
     frames, failures, candidates = {}, [], []
-    interval_labels = {"5min": "M5", "15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}
+    interval_labels = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}
     for interval, label in interval_labels.items():
         try:
             frame = get_candles(api_key, interval, 300, symbol=asset)
@@ -476,7 +475,7 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         raise RuntimeError("No timeframe pair could be evaluated. " + " | ".join(failures))
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     directions = {c.get("side") for c in valid}
-    preference = {"M5": 0, "M15": 1, "H4": 2}
+    preference = {"M15": 0, "H1": 1, "H4": 2}
     chosen = max(valid, key=lambda c: (int(c.get("score", 0)), preference.get(c.get("entry_label"), -1))) if valid else candidates[0]
     if len(directions) > 1:
         chosen = dict(chosen)
@@ -484,11 +483,13 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
                        "sl": np.nan, "tps": [np.nan, np.nan, np.nan], "rr": "—",
                        "invalidation": np.nan, "setup_type": "WAIT",
                        "reason": "WAIT — VALID TIMEFRAME CANDIDATES DISAGREE ON DIRECTION",
-                       "checks": {"Timeframe candidates agree on direction": False}})
+                       "checks": {"Timeframe candidates agree on direction": False}, "entry_label": "CONFLICT", "trend_label": "—"})
     elif not valid:
         chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
         chosen["selected_entry_timeframe"] = "SCANNING"
         chosen["selected_trend_timeframe"] = "—"
+        chosen["entry_label"] = "SCANNING"
+        chosen["trend_label"] = "—"
     chosen["profile"] = "Unified"
     chosen["candidate_count"] = len(valid)
     chosen["candidate_failures"] = failures
@@ -1367,6 +1368,7 @@ def telegram_outbox_send(signal_key, message):
             base,
             params={"on_conflict": "signal_key"},
             json={"signal_key": signal_key, "status": "PENDING",
+                  "message_payload": {"text": message},
                   "created_at": now, "updated_at": now},
             headers=supabase_service_headers("resolution=ignore-duplicates,return=representation"),
             timeout=15,
@@ -1584,11 +1586,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Automatic timeframe selection: H4/D1, M15/H4 or M5/H1; each pair is evaluated independently.")
+st.sidebar.caption("Automatic timeframe selection: M15/H1, H1/H4 or H4/D1; no single pair is mandatory.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"Automatic H4/D1, M15/H4 and M5/H1 evaluation · minimum score {min_score}/100.")
+st.sidebar.caption(f"Automatic M15/H1, H1/H4 and H4/D1 evaluation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
