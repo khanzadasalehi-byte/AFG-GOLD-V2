@@ -1,7 +1,9 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-Automatic M15/H1, H1/H4 or H4/1D selection. EMA, ADX, RSI and MACD are evaluated on the higher timeframe; the entry timeframe confirms pullback and resumption. Minimum score 40 and ADX threshold 20.
+Automatic H4/D1, M15/H4 or M5/H1 selection. EMA structure and ADX strength
+are mandatory trend filters; pullback and momentum resumption are mandatory
+entry conditions. RSI/MACD are diagnostics only. Minimum score 40 and ADX 20.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -23,7 +25,7 @@ MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
-AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"), ("4h", "1day", "H4", "1D"))
+AUTO_TIMEFRAME_SPECS = (("4h", "1day", "H4", "1D"), ("15min", "4h", "M15", "H4"), ("5min", "1h", "M5", "H1"))
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -237,10 +239,7 @@ def add_indicators(frame):
     frame["macd_signal"] = ema(macd_line, 9)
     frame["macd"] = macd_line
     frame["macd_hist"] = macd_line - frame["macd_signal"]
-    required = [
-        "open", "high", "low", "close", "ema20", "ema50", "ema200",
-        "rsi", "atr", "adx", "macd", "macd_signal", "macd_hist",
-    ]
+    required = ["open", "high", "low", "close", "ema20", "ema50", "ema200", "atr", "adx"]
     return frame.dropna(subset=required).copy()
 
 
@@ -301,7 +300,7 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=()):
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile="Unified"):
     entry, stop = float(entry), float(stop)
     risk = abs(entry - stop)
     direction = int(direction)
@@ -312,148 +311,181 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
     return [entry + direction * risk * multiple for multiple in (1.0, 1.5, 2.0)]
 
 
-def structural_stop(entry, direction, atr_value, candles):
-    entry, atr_value, direction = float(entry), float(atr_value), int(direction)
-    if not np.isfinite(entry) or not np.isfinite(atr_value) or atr_value <= 0 or direction not in (-1, 1):
-        raise ValueError("Invalid entry, ATR or direction for structural stop")
-    closed = candles.iloc[:-1].tail(50) if len(candles) > 1 else candles.tail(50)
+def structural_stop(entry, direction, atr_value, candles, profile="Unified"):
+    """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
+
+    BUY: latest confirmed swing low minus 0.3 ATR.
+    SELL: latest confirmed swing high plus 0.3 ATR.
+    The profile argument is retained for backward compatibility only.
+    """
+    entry = float(entry)
+    atr_value = float(atr_value)
+    direction = int(direction)
+    if direction not in (-1, 1):
+        raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
+    if not np.isfinite(entry) or not np.isfinite(atr_value) or atr_value <= 0:
+        raise ValueError("Entry and ATR(14) must be valid positive market values.")
+    required = {"high", "low"}
+    if candles is None or not required.issubset(candles.columns):
+        raise ValueError("Candle data must contain high and low columns.")
+
+    # Exclude the currently forming candle; identify confirmed 5-candle pivots.
+    closed = candles.iloc[:-1].copy() if len(candles) > 1 else candles.copy()
+    closed = closed.tail(50)
     if len(closed) < 5:
-        raise ValueError("Not enough completed candles for a structural stop")
+        raise ValueError("Not enough completed candles to identify a confirmed swing.")
     lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
     highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
+
     if direction > 0:
-        pivots = [i for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3]) and lows[i] < entry]
+        pivots = [i for i in range(2, len(lows) - 2)
+                  if np.isfinite(lows[i])
+                  and lows[i] <= np.nanmin(lows[i-2:i+3])
+                  and lows[i] < entry]
         swing = float(lows[pivots[-1]]) if pivots else float(np.nanmin(lows[-12:]))
-        stop = swing - 0.30 * atr_value
-        if not np.isfinite(stop) or stop >= entry:
-            raise ValueError("No valid protective swing-low stop")
+        stop = swing - (0.30 * atr_value)
+        risk = entry - stop
     else:
-        pivots = [i for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3]) and highs[i] > entry]
+        pivots = [i for i in range(2, len(highs) - 2)
+                  if np.isfinite(highs[i])
+                  and highs[i] >= np.nanmax(highs[i-2:i+3])
+                  and highs[i] > entry]
         swing = float(highs[pivots[-1]]) if pivots else float(np.nanmax(highs[-12:]))
-        stop = swing + 0.30 * atr_value
-        if not np.isfinite(stop) or stop <= entry:
-            raise ValueError("No valid protective swing-high stop")
-    risk = abs(entry - stop)
+        stop = swing + (0.30 * atr_value)
+        risk = stop - entry
+
+    # Reject stops that are implausibly close or too far away; never force a trade.
     if not np.isfinite(risk) or risk < 0.50 * atr_value or risk > 4.00 * atr_value:
         raise ValueError(
             f"No valid structural SL: risk={risk:.4f}, ATR(14)={atr_value:.4f}; "
-            "skip this setup rather than forcing an unsuitable stop"
+            "the setup is skipped rather than forcing an unsuitable stop."
         )
+    if (direction > 0 and not stop < entry) or (direction < 0 and not stop > entry):
+        raise ValueError("Structural SL is not on the protective side of the entry.")
     return float(stop)
 
-
-def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="H1", trend_label="H4"):
-    """Rule-Based Trend: higher-TF filters determine direction; entry TF times setup."""
-    a, b = add_indicators(entry_df), add_indicators(trend_df)
+def build_signal(entry_df, trend_df, min_adx, min_score, asset, entry_label="M5", trend_label="H1"):
+    """Canonical Rule-Based Trend decision engine shared with the website."""
+    profile = "Unified"
+    a = add_indicators(entry_df)
+    b = add_indicators(trend_df)
     if min(len(a), len(b)) < 5:
-        raise ValueError(f"Not enough completed {entry_label}/{trend_label} candles for strategy evaluation")
-    x, previous = a.iloc[-2], a.iloc[-3]
+        raise ValueError(f"Not enough historical {entry_label} and {trend_label} candles for indicator calculations.")
+
+    # Last fully completed candles only. Trend indicators are read exclusively
+    # from the higher timeframe; entry timeframe is used for timing and risk.
+    x, p = a.iloc[-2], a.iloc[-3]
     trend = b.iloc[-2]
-    now = utc_now()
+    now = datetime.now(timezone.utc)
     session, in_session = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-
-    trend_bull = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
-    trend_bear = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
-    adx_ok = bool(trend.adx >= float(min_adx))
-    rsi_buy = bool(50 <= trend.rsi <= 68)
-    rsi_sell = bool(32 <= trend.rsi <= 50)
-    macd_buy = bool(trend.macd > trend.macd_signal and trend.macd_hist > 0)
-    macd_sell = bool(trend.macd < trend.macd_signal and trend.macd_hist < 0)
-
     recent = a.iloc[-5:-2]
+
+    trend_bullish = bool(trend.ema20 > trend.ema50 > trend.ema200 and trend.close > trend.ema200)
+    trend_bearish = bool(trend.ema20 < trend.ema50 < trend.ema200 and trend.close < trend.ema200)
+    trend_adx_ok = bool(trend.adx >= float(min_adx))
+
+    # Entry timeframe detects retracement toward EMA20 and resumption.
     pullback_buy = bool((recent["low"] <= recent["ema20"] + 0.35 * recent["atr"]).any())
     pullback_sell = bool((recent["high"] >= recent["ema20"] - 0.35 * recent["atr"]).any())
-    resume_buy = bool(x.close > x.open and x.close > previous.close)
-    resume_sell = bool(x.close < x.open and x.close < previous.close)
+    resume_buy = bool(x.close > x.open and x.close > p.close)
+    resume_sell = bool(x.close < x.open and x.close < p.close)
 
     long_checks = {
-        f"{trend_label} EMA20 > EMA50 > EMA200 and close > EMA200": trend_bull,
-        f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
-        f"{trend_label} RSI(14) bullish zone 50-68": rsi_buy,
-        f"{trend_label} MACD bullish confirmation": macd_buy,
+        f"{trend_label} EMA20 > EMA50 > EMA200 and close > EMA200": trend_bullish,
+        f"{trend_label} ADX(14) >= {float(min_adx):g}": trend_adx_ok,
         f"{entry_label} recent pullback toward EMA20": pullback_buy,
         f"{entry_label} bullish momentum resumption": resume_buy,
     }
     short_checks = {
-        f"{trend_label} EMA20 < EMA50 < EMA200 and close < EMA200": trend_bear,
-        f"{trend_label} ADX(14) >= {float(min_adx):g}": adx_ok,
-        f"{trend_label} RSI(14) bearish zone 32-50": rsi_sell,
-        f"{trend_label} MACD bearish confirmation": macd_sell,
+        f"{trend_label} EMA20 < EMA50 < EMA200 and close < EMA200": trend_bearish,
+        f"{trend_label} ADX(14) >= {float(min_adx):g}": trend_adx_ok,
         f"{entry_label} recent pullback toward EMA20": pullback_sell,
         f"{entry_label} bearish momentum resumption": resume_sell,
     }
 
-    def score_for(rules, side):
+    def weighted_score(rules):
         vals = list(rules.values())
-        ideal = 59.0 if side == "BUY" else 41.0
-        rsi_quality = max(0.0, 1.0 - abs(float(trend.rsi) - ideal) / 18.0)
         adx_quality = min(max(float(trend.adx) / 40.0, 0.0), 1.0)
-        return int(round(20.0 * bool(vals[0]) + 20.0 * adx_quality + 10.0 * rsi_quality
-                         + 15.0 * bool(vals[3]) + 15.0 * bool(vals[4]) + 20.0 * bool(vals[5])))
+        # Score: 20 trend structure, 20 ADX quality, 30 pullback, 30 resumption.
+        return int(round(20.0 * bool(vals[0]) + 20.0 * adx_quality
+                         + 30.0 * bool(vals[2]) + 30.0 * bool(vals[3])))
 
-    buy_score, sell_score = score_for(long_checks, "BUY"), score_for(short_checks, "SELL")
-    side = "BUY" if buy_score > sell_score else "SELL" if sell_score > buy_score else "WAIT"
+    long_score, short_score = weighted_score(long_checks), weighted_score(short_checks)
+    side = "BUY" if long_score > short_score else "SELL" if short_score > long_score else "WAIT"
     checks = long_checks if side == "BUY" else short_checks if side == "SELL" else {}
-    score = max(buy_score, sell_score) if side != "WAIT" else 0
-    mandatory = checks
-    if USE_SESSION_FILTER and not in_session:
-        side = "WAIT"
+    score = max(long_score, short_score) if side != "WAIT" else 0
+
+    # Session is deliberately not a blocker. Gold market closure still blocks XAU only.
     if not market_open:
         side = "WAIT"
-    if score < min_score or not mandatory or not all(bool(v) for v in mandatory.values()):
+    if score < min_score or not checks or not all(bool(v) for v in checks.values()):
         side = "WAIT"
     if side == "WAIT":
         score = 0
 
-    price, volatility = float(x.close), float(x.atr)
+    price = float(x.close)
+    volatility = float(x.atr)
     if not np.isfinite(volatility) or volatility <= 0:
-        raise ValueError("ATR could not be calculated")
-    closed = a.iloc[:-1]
-    if len(closed.tail(20)) < 5:
-        raise ValueError("Not enough completed entry candles for market structure")
-    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(dtype=float)
-    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(dtype=float)
-    pivot_lows = [lows[i] for i in range(2, len(lows)-2) if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
-    pivot_highs = [highs[i] for i in range(2, len(highs)-2) if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
+        raise ValueError("ATR could not be calculated from the returned entry candles.")
+    closed_a = a.iloc[:-1]
+    risk_candles = closed_a.iloc[-20:]
+    if len(risk_candles) < 5:
+        raise ValueError("Not enough completed entry candles to identify market structure.")
+    lows = pd.to_numeric(closed_a["low"], errors="coerce").to_numpy(dtype=float)
+    highs = pd.to_numeric(closed_a["high"], errors="coerce").to_numpy(dtype=float)
+    pivot_lows = [lows[i] for i in range(2, len(lows)-2)
+                  if np.isfinite(lows[i]) and lows[i] <= np.nanmin(lows[i-2:i+3])]
+    pivot_highs = [highs[i] for i in range(2, len(highs)-2)
+                   if np.isfinite(highs[i]) and highs[i] >= np.nanmax(highs[i-2:i+3])]
     below = [v for v in pivot_lows[-30:] if v < price]
     above = [v for v in pivot_highs[-30:] if v > price]
-    support = max(below) if below else float(closed["low"].tail(12).min())
-    resistance = min(above) if above else float(closed["high"].tail(12).max())
+    support_level = max(below) if below else float(risk_candles["low"].tail(12).min())
+    resistance_level = min(above) if above else float(risk_candles["high"].tail(12).max())
     if side in ("BUY", "SELL"):
         direction = 1 if side == "BUY" else -1
         try:
-            stop = structural_stop(price, direction, volatility, a)
-            targets = adaptive_targets(price, stop, direction, volatility)
-            rr = format_rr(calculate_target_rrs(price, stop, targets)[2])
-        except ValueError as exc:
-            side, score, stop, direction = "WAIT", 0, np.nan, 0
-            targets, rr = [np.nan, np.nan, np.nan], "—"
-            reason = f"WAIT — NO VALID STRUCTURAL STOP: {exc}"
+            sl = structural_stop(price, direction, volatility, a, profile)
+        except ValueError as stop_error:
+            side, score, checks, direction, sl = "WAIT", 0, {}, 0, np.nan
+            reason = f"WAIT — NO VALID STRUCTURAL STOP: {stop_error}"
+        entry_low, entry_high = price - 0.12 * volatility, price + 0.12 * volatility
     else:
-        stop, direction = np.nan, 0
-        targets, rr = [np.nan, np.nan, np.nan], "—"
-    if side in ("BUY", "SELL"):
+        sl = entry_low = entry_high = np.nan
+        direction = 0
+    if side != "WAIT":
+        tps = adaptive_targets(price, sl, direction, volatility,
+                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)], profile)
+        rr_values = calculate_target_rrs(price, sl, tps)
+        rr_text = format_rr(rr_values[2])
+        invalidation = sl
         grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 65 else "C"
         risk_label = "LOW RISK" if score >= 90 else "MODERATE RISK" if score >= 65 else "HIGHER RISK"
         reason = "Higher-timeframe trend filters and entry confirmation aligned"
     else:
-        grade, risk_label = "—", "NO TRADE"
+        tps = [np.nan, np.nan, np.nan]
+        rr_text, invalidation, grade, risk_label = "—", np.nan, "—", "NO TRADE"
         reason = market_state if not market_open else "WAIT — ALL RULE-BASED TREND CONDITIONS NOT SATISFIED"
-    trend_direction = "BULLISH" if trend_bull else "BEARISH" if trend_bear else "NEUTRAL"
+    trend_direction = "BULLISH" if trend_bullish else "BEARISH" if trend_bearish else "NEUTRAL"
     return {
         "side": side, "score": score, "grade": grade, "risk_label": risk_label,
         "session": session, "market_open": market_open, "market_state": market_state,
-        "price": price, "sl": stop, "tps": targets, "rr": rr,
+        "price": price, "entry_low": entry_low, "entry_high": entry_high,
+        "sl": sl, "tps": tps, "rr": rr_text, "invalidation": invalidation,
         "reason": reason, "checks": checks, "rsi": float(trend.rsi), "adx": float(trend.adx),
-        "atr": volatility, "support_level": support, "resistance_level": resistance,
-        "target_levels": sorted(set(float(v) for v in pivot_lows[-30:] + pivot_highs[-30:] if np.isfinite(v))),
-        "trend_4h": trend_direction, "trend_direction": trend_direction,
-        "entry_label": entry_label, "trend_label": trend_label, "candle_time": a.index[-2],
-        "profile": PROFILE, "asset": asset,
+        "atr": volatility, "support_level": support_level,
+        "resistance_level": resistance_level,
+        "target_levels": sorted(set(float(v) for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v))),
+        "trend_15m": trend_direction if trend_label == "15M" else "—",
+        "trend_1h": trend_direction if trend_label == "H1" else "—",
+        "trend_4h": trend_direction if trend_label == "H4" else "—",
+        "trend_1d": trend_direction if trend_label == "1D" else "—",
+        "trend_direction": trend_direction,
+        "ema20_trend": float(trend.ema20), "ema20_entry": float(x.ema20),
+        "entry_label": entry_label, "profile": profile, "trend_label": trend_label,
         "setup_type": "TREND" if side in ("BUY", "SELL") else "WAIT",
+        "candle_time": a.index[-2], "signal_number": None,
     }
-
 
 
 def apply_live_quote_to_signal(signal, quote, entry_candles):
@@ -637,8 +669,48 @@ def terminal_trade_event(active_row, candles):
     return None
 
 
+def trade_progress_event(active_row, candles):
+    """Track TP1/TP2 and terminal SL/TP3 on completed post-entry candles."""
+    try:
+        direction = str(active_row.get("direction", "")).upper()
+        opened = active_row.get("trade_opened_at") or active_row.get("generated_at")
+        later = closed_candles_after(candles, opened)
+        if later.empty or direction not in ("BUY", "SELL"):
+            return [], None
+        stop = float(active_row["stop_loss"])
+        targets = [float(active_row[k]) for k in ("tp1", "tp2", "tp3")]
+        reached = []
+        for ts, candle in later.iterrows():
+            low, high = float(candle["low"]), float(candle["high"])
+            sl_hit = low <= stop if direction == "BUY" else high >= stop
+            if sl_hit:
+                return reached, {"status": "INVALIDATED", "reason": "SL HIT — SIGNAL CLOSED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
+            for index, target in enumerate(targets, start=1):
+                hit = high >= target if direction == "BUY" else low <= target
+                token = f"TP{index} HIT"
+                if hit and token not in reached:
+                    reached.append(token)
+                if index == 3 and token in reached:
+                    return reached, {"status": "INVALIDATED", "reason": "TP3 HIT — TARGET COMPLETED; OUTCOME RECORDED", "time": pd.Timestamp(ts).isoformat()}
+        return reached, None
+    except (KeyError, TypeError, ValueError, IndexError):
+        return [], None
+
+
+def saved_target_milestones(active_row):
+    reason = str(active_row.get("last_review_reason") or "").upper()
+    return [f"TP{i} HIT" for i in (1, 2) if f"TP{i} HIT" in reason]
+
+
+def compose_signal_review(milestones, suffix=None):
+    parts = list(milestones)
+    if suffix:
+        parts.append(suffix)
+    return "; ".join(parts) if parts else (suffix or "TRADE OPEN — OUTCOME PENDING")
+
+
 def manage_active_trade(active_row, candles, live_quote=None):
-    """Keep scanner-side LIMIT activation and SL/TP3 lifecycle aligned with the app."""
+    """Match website activation, milestone, terminal and stale lifecycle rules."""
     opened_at = active_row.get("trade_opened_at")
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
 
@@ -650,81 +722,84 @@ def manage_active_trade(active_row, candles, live_quote=None):
         touch_time = find_limit_entry_touch(active_row, candles)
         if touch_time:
             if limit_entry_candle_stop_hit(active_row, candles, touch_time):
-                reason = "STOP LOSS ALSO TOUCHED IN LIMIT ENTRY CANDLE; CONSERVATIVE CLOSE"
-                update_signal_lifecycle(
-                    active_row["signal_key"], "INVALIDATED", reason, touch_time
-                )
+                reason = "SL HIT ON LIMIT ENTRY CANDLE — CONSERVATIVE CLOSE; OUTCOME RECORDED"
+                update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, touch_time)
                 return None, "STOPPED_ON_ENTRY_CANDLE"
             rows = sb_patch(
                 "signals",
                 {"signal_key": f"eq.{active_row['signal_key']}", "status": "eq.ACTIVE"},
-                {
-                    "trade_opened_at": touch_time,
-                    "last_review_at": utc_now().isoformat(),
-                    "last_review_reason": "ENTRY ACTIVATED BY COMPLETED H1 CANDLE TOUCH",
-                },
+                {"trade_opened_at": touch_time,
+                 "last_review_at": utc_now().isoformat(),
+                 "last_review_reason": "ENTRY ACTIVATED BY COMPLETED CANDLE LIMIT-ZONE TOUCH"},
             )
             if rows:
                 active_row = rows[0]
             opened_at = active_row.get("trade_opened_at") or touch_time
 
+    milestones = saved_target_milestones(active_row)
     if opened_at:
-        if live_quote is not None:
-            try:
-                q = float(live_quote)
-                stop = float(active_row["stop_loss"])
-                direction = str(active_row.get("direction", "")).upper()
-                live_hit = q <= stop if direction == "BUY" else q >= stop
-            except (TypeError, ValueError, KeyError):
-                live_hit = False
-            if live_hit:
-                close_time = utc_now().isoformat()
-                update_signal_lifecycle(
-                    active_row["signal_key"], "INVALIDATED",
-                    "LIVE QUOTE CROSSED STOP LOSS; SIGNAL CLOSED", close_time,
-                )
-                return None, "LIVE_STOP_LOSS_HIT"
+        newly_reached, terminal = trade_progress_event(active_row, candles)
+        milestones = list(dict.fromkeys(milestones + newly_reached))
+        if terminal:
+            token = "TP3 HIT" if "TP3" in terminal["reason"] else "SL HIT"
+            reason = compose_signal_review(milestones, token if token not in milestones else "")
+            update_signal_lifecycle(active_row["signal_key"], terminal["status"],
+                                    reason + "; OUTCOME RECORDED", terminal["time"])
+            return None, reason + "; OUTCOME RECORDED"
 
-        event = terminal_trade_event(active_row, candles)
-        if event:
-            update_signal_lifecycle(
-                active_row["signal_key"], event["status"],
-                event["reason"], event["time"],
-            )
-            return None, event["reason"]
+        try:
+            quote = float(live_quote) if live_quote is not None else np.nan
+            stop = float(active_row["stop_loss"])
+            direction = str(active_row.get("direction", "")).upper()
+            live_hit = np.isfinite(quote) and (quote <= stop if direction == "BUY" else quote >= stop)
+        except (TypeError, ValueError, KeyError):
+            live_hit = False
+        if live_hit:
+            reason = compose_signal_review(milestones, "SL HIT") + "; LIVE QUOTE CROSSED STOP LOSS; OUTCOME RECORDED"
+            update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, utc_now().isoformat())
+            return None, reason
 
-    # Retire stale selected-timeframe entry snapshots consistently with the website.
-    # This changes the signal record only; it never closes a broker position.
+        old_milestones = saved_target_milestones(active_row)
+        if milestones != old_milestones:
+            review = compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING")
+            rows = sb_patch("signals", {"signal_key": f"eq.{active_row['signal_key']}", "status": "eq.ACTIVE"},
+                            {"last_review_at": utc_now().isoformat(), "last_review_reason": review})
+            if rows:
+                active_row = rows[0]
+            else:
+                active_row["last_review_reason"] = review
+
     try:
         age_hours = (utc_now() - timestamp(active_row["generated_at"])).total_seconds() / 3600.0
     except Exception:
         age_hours = 0.0
     if age_hours >= MAX_SIGNAL_AGE_HOURS:
         close_time = utc_now().isoformat()
-        reason = (
-            f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; "
-            "BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED"
-        )
+        reason = compose_signal_review(milestones, f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED")
         update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_time)
-        return None, "STALE_SIGNAL_EXPIRED"
+        return None, reason
 
-    if opened_at:
-        return active_row, "OPEN"
-    return active_row, "PENDING_LIMIT"
+    return active_row, "OPEN" if opened_at else "PENDING_LIMIT"
 
 def calculate_limit_snapshot(signal, signal_key, created_at):
+    """Mirror the website LIMIT-zone calculation exactly."""
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
+    profile = signal.get("profile", PROFILE)
     half_width = max(atr_value * 0.15, abs(market) * 0.00005)
     if side == "BUY":
-        level = float(signal.get("support_level", np.nan))
+        level = float(signal.get("limit_reference_buy", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("support_level", np.nan))
         low, high = level - half_width, level + half_width
         available = np.isfinite(level) and high < market - 0.05 * atr_value
         direction = 1
         structural_sl = low - 0.35 * atr_value
     elif side == "SELL":
-        level = float(signal.get("resistance_level", np.nan))
+        level = float(signal.get("limit_reference_sell", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("resistance_level", np.nan))
         low, high = level - half_width, level + half_width
         available = np.isfinite(level) and low > market + 0.05 * atr_value
         direction = -1
@@ -732,28 +807,19 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
     else:
         low = high = structural_sl = np.nan
         available, direction = False, 0
-    row = {
-        "signal_key": signal_key,
-        "limit_available": bool(available),
-        "created_at": created_at,
-    }
+    row = {"signal_key": signal_key, "limit_available": bool(available), "created_at": created_at}
     if available:
         midpoint = (low + high) / 2.0
         risk_distance = abs(midpoint - structural_sl)
         if not np.isfinite(risk_distance) or risk_distance < 0.5 * atr_value:
             row["limit_available"] = False
         else:
-            targets = adaptive_targets(
-                midpoint, structural_sl, direction, atr_value,
-                signal.get("target_levels", ()),
-            )
-            row.update({
-                "entry_low": low, "entry_high": high, "entry_mid": midpoint,
-                "stop_loss": structural_sl, "tp1": targets[0],
-                "tp2": targets[1], "tp3": targets[2],
-            })
+            targets = adaptive_targets(midpoint, structural_sl, direction, atr_value,
+                                       signal.get("target_levels", ()), profile)
+            row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
+                        "stop_loss": structural_sl, "tp1": targets[0],
+                        "tp2": targets[1], "tp3": targets[2]})
     return row
-
 
 def choose_entry_plan(signal, limit_row):
     market_price = float(signal["price"])
@@ -1005,20 +1071,12 @@ def timestamp(value):
 def should_replace(active_row, candidate):
     if not active_row:
         return True
-    active_side = str(active_row.get("direction", "")).upper()
     new_side = str(candidate.get("side", "WAIT")).upper()
     if new_side not in ("BUY", "SELL"):
         return False
-    # A valid Unified candidate retires a legacy Scalping/Intraday/Swing row;
-    # otherwise the old profile record could block the new single-stream model.
-    if active_row.get("profile") != PROFILE:
-        return True
-    if new_side != active_side:
-        return True
-    try:
-        return timestamp(candidate["candle_time"]) > timestamp(active_row["candle_time"])
-    except Exception:
-        return False
+    active_side = str(active_row.get("direction", "")).upper()
+    # Same-direction candles are continuation; only a valid opposite setup replaces.
+    return new_side != active_side
 
 
 def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
@@ -1026,57 +1084,47 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
     candidate = prebuilt_candidate or build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
     candidate["profile"] = profile
 
-    # Website XAU flow rebases the setup on a real Twelve Data quote before
-    # storing its immutable snapshot. One quote is shared across profiles in
-    # this scan cycle to avoid unnecessary Twelve Data requests.
     if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
         if live_quote is None:
             raise RuntimeError("Live XAU quote unavailable; new signal publication blocked")
         candidate = apply_live_quote_to_signal(candidate, live_quote, entry_df)
 
-    # New unified stream: read the latest ACTIVE row for this asset regardless
-    # of its legacy profile label, so old profile records cannot spawn parallel streams.
     rows = sb_get("signals", {
         "select": "*", "asset": f"eq.{asset}", "status": "eq.ACTIVE",
         "order": "generated_at.desc", "limit": "1",
     })
     active = rows[0] if rows else None
     if active:
-        if should_replace(active, candidate) and candidate["market_open"]:
-            close_time = utc_now().isoformat()
-            reason = (
-                f"REPLACED BY INDEPENDENT SCANNER: NEW VALID {candidate['side']} "
-                "RULE-BASED TREND SETUP"
-            )
-            update_signal_lifecycle(active["signal_key"], "INVALIDATED", reason, close_time)
-            print(f"Previous signal closed for replacement: {active['signal_key']}")
-            active = None
-        else:
-            # Keep gold snapshots unchanged during market closure, but continue
-            # to monitor active BTC and open XAU trades when data is available.
-            if asset == "XAU/USD" and not candidate["market_open"]:
-                return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
-            active_tf = str(active.get("entry_timeframe") or "H1")
-            lifecycle_frames = candidate.get("_available_frames") or {}
-            lifecycle_candles = lifecycle_frames.get(active_tf, entry_df)
-            managed, lifecycle = manage_active_trade(
-                active, lifecycle_candles,
-                live_quote=live_quote if asset == "XAU/USD" else None,
-            )
-            if managed is not None:
+        # Match the website: inspect the old signal's own entry timeframe and
+        # record SL/TP milestones before considering any replacement.
+        lifecycle_frames = candidate.get("_available_frames") or {}
+        active_tf = str(active.get("entry_timeframe") or "H1")
+        lifecycle_candles = lifecycle_frames.get(active_tf)
+        if lifecycle_candles is None:
+            raise RuntimeError(f"Lifecycle candles for active {asset} {active_tf} are unavailable; active signal left unchanged")
+        managed, lifecycle = manage_active_trade(
+            active, lifecycle_candles,
+            live_quote=live_quote if asset == "XAU/USD" else None,
+        )
+        if managed is not None:
+            if should_replace(managed, candidate) and candidate.get("market_open", True):
+                close_time = utc_now().isoformat()
+                milestones = saved_target_milestones(managed)
+                reason = compose_signal_review(milestones, f"REPLACED BY NEW VALID {candidate['side']} RULE-BASED TREND SETUP")
+                update_signal_lifecycle(managed["signal_key"], "INVALIDATED", reason, close_time)
+                print(f"Previous signal closed for opposite-side replacement: {managed['signal_key']}")
+            else:
                 return f"{asset}/{profile}: existing ACTIVE signal retained ({lifecycle})"
+        else:
             print(f"{asset}/{profile}: previous signal closed ({lifecycle})")
 
     if candidate["side"] not in ("BUY", "SELL"):
         return f"{asset}/{profile}: WAIT; no signal created"
-    if not candidate["market_open"]:
+    if not candidate.get("market_open", True):
         return f"{asset}/{profile}: gold market closed; new signal blocked"
 
     saved, _entry = persist_signal(candidate, asset, profile)
-    print(
-        f"New signal stored: {asset} {profile} {saved.get('direction')} "
-        f"#{saved.get('signal_number')} key={saved.get('signal_key')}"
-    )
+    print(f"New signal stored: {asset} {profile} {saved.get('direction')} #{saved.get('signal_number')} key={saved.get('signal_key')}")
     return f"{asset}/{profile}: created signal #{saved.get('signal_number')}"
 
 
@@ -1108,11 +1156,11 @@ def deliver_recent_active_signals():
 def evaluate_auto_timeframe(asset):
     """Fetch shared TF frames once and choose the highest-scoring valid setup."""
     frames, failures, candidates = {}, [], []
-    intervals = ("15min", "1h", "4h", "1day")
+    intervals = ("5min", "15min", "1h", "4h", "1day")
     for interval in intervals:
         try:
             frame = fetch_candles(asset, interval, 300)
-            label = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
+            label = {"5min": "M5", "15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
             if len(frame) < 205:
                 raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
             frames[interval] = frame
@@ -1137,7 +1185,7 @@ def evaluate_auto_timeframe(asset):
         raise RuntimeError("No timeframe pair could be evaluated: " + " | ".join(failures))
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     directions = {c.get("side") for c in valid}
-    slower_preference = {"M15": 0, "H1": 1, "H4": 2}
+    slower_preference = {"M5": 0, "M15": 1, "H4": 2}
     chosen = max(valid, key=lambda c: (int(c.get("score", 0)), slower_preference.get(c["entry_label"], -1))) if valid else candidates[0]
     if len(directions) > 1:
         chosen = dict(chosen)
@@ -1151,8 +1199,9 @@ def evaluate_auto_timeframe(asset):
         chosen["selected_trend_timeframe"] = "—"
     chosen["candidate_count"] = len(valid)
     chosen["candidate_failures"] = failures
-    chosen["_available_frames"] = {"M15": frames.get("15min"), "H1": frames.get("1h"),
-                                   "H4": frames.get("4h"), "1D": frames.get("1day")}
+    chosen["_available_frames"] = {"M5": frames.get("5min"), "M15": frames.get("15min"),
+                                   "H1": frames.get("1h"), "H4": frames.get("4h"), "1D": frames.get("1day")}
+    chosen["_entry_data"] = chosen.get("_entry_data", chosen.get("_entry_data"))
     return chosen
 
 
@@ -1174,9 +1223,15 @@ def main():
         if TWELVE_DATA_RATE_LIMITED:
             break
         shared_quote = None
-        if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
+        if asset == "XAU/USD":
             try:
-                shared_quote, _ = fetch_live_quote(asset)
+                active_rows_for_quote = sb_get("signals", {
+                    "select": "signal_key", "asset": "eq.XAU/USD", "status": "eq.ACTIVE",
+                    "order": "generated_at.desc", "limit": "1",
+                })
+                has_active_xau = bool(active_rows_for_quote)
+                if candidate["side"] in ("BUY", "SELL") or has_active_xau:
+                    shared_quote, _ = fetch_live_quote(asset)
             except TwelveDataRateLimit as quote_exc:
                 print(f"{asset}: account-wide rate limit during quote; publication paused: {quote_exc}")
                 break
