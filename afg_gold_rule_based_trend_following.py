@@ -176,7 +176,7 @@ def structural_stop(entry, direction, atr_value, candles, profile="Unified"):
         risk = stop - entry
 
     # Reject stops that are implausibly close or too far away; never force a trade.
-    if not np.isfinite(risk) or risk < 0.50 * atr_value or risk > 4.00 * atr_value:
+    if not np.isfinite(risk) or risk < 0.30 * atr_value or risk > 4.00 * atr_value:
         raise ValueError(
             f"No valid structural SL: risk={risk:.4f}, ATR(14)={atr_value:.4f}; "
             "the setup is skipped rather than forcing an unsuitable stop."
@@ -998,7 +998,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
     if available:
         midpoint = (low + high) / 2.0
         risk_distance = abs(midpoint - structural_sl)
-        if not np.isfinite(risk_distance) or risk_distance < 0.5 * atr_value:
+        if not np.isfinite(risk_distance) or risk_distance < 0.30 * atr_value:
             available = False
             row["limit_available"] = False
         else:
