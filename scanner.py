@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-Automatic M15/H1, H1/H4 or H4/1D selection. Uses the same Rule-Based Trend checklist and SL/TP calculations as the Streamlit app. Minimum score 40.
+fixed H1 entry / H4 trend context. SL is structural with an ATR buffer; TP1/TP2/TP3 are 1R/2R/3R. Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -23,7 +23,7 @@ MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
 OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
-AUTO_TIMEFRAME_SPECS = (("15min", "1h", "M15", "H1"), ("1h", "4h", "H1", "H4"), ("4h", "1day", "H4", "1D"))
+AUTO_TIMEFRAME_SPECS = (("1h", "4h", "H1", "H4"),)
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -1264,56 +1264,32 @@ def deliver_recent_active_signals():
 
 
 def evaluate_auto_timeframe(asset):
-    """Fetch shared TF frames once and choose the highest-scoring valid setup."""
-    frames, failures, candidates = {}, [], []
-    intervals = ("15min", "1h", "4h", "1day")
-    for interval in intervals:
+    """Evaluate only H1 for entry timing and H4 for trend context."""
+    frames, failures = {}, []
+    for interval, label in (("1h", "H1"), ("4h", "H4")):
         try:
             frame = fetch_candles(asset, interval, 300)
-            label = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}[interval]
             if len(frame) < 205:
                 raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
-            frames[interval] = frame
+            frames[label] = frame
         except Exception as exc:
-            failures.append(f"{interval}: {exc}")
+            failures.append(f"{label}: {exc}")
             if isinstance(exc, TwelveDataRateLimit):
                 raise
-    for entry_interval, trend_interval, entry_label, trend_label in AUTO_TIMEFRAME_SPECS:
-        entry, trend = frames.get(entry_interval), frames.get(trend_interval)
-        if entry is None or trend is None:
-            continue
-        try:
-            candidate = build_signal(entry, trend, MIN_ADX, MIN_SCORE, asset,
-                                     entry_label=entry_label, trend_label=trend_label)
-            candidate["selected_entry_timeframe"] = entry_label
-            candidate["selected_trend_timeframe"] = trend_label
-            candidate["_entry_data"] = entry
-            candidates.append(candidate)
-        except Exception as exc:
-            failures.append(f"{entry_label}/{trend_label}: {exc}")
-    if not candidates:
-        raise RuntimeError("No timeframe pair could be evaluated: " + " | ".join(failures))
-    valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
-    directions = {c.get("side") for c in valid}
-    slower_preference = {"M15": 0, "H1": 1, "H4": 2}
-    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), slower_preference.get(c["entry_label"], -1))) if valid else candidates[0]
-    if len(directions) > 1:
-        chosen = dict(chosen)
-        chosen.update({"side": "WAIT", "score": 0, "grade": "—", "risk_label": "NO TRADE",
-                       "sl": np.nan, "tps": [np.nan, np.nan, np.nan], "rr": "—",
-                       "setup_type": "WAIT", "reason": "WAIT — VALID TIMEFRAME CANDIDATES DISAGREE ON DIRECTION",
-                       "checks": {"Timeframe candidates agree on direction": False}, "entry_label": "CONFLICT", "trend_label": "—"})
-    elif not valid:
-        chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
-        chosen["selected_entry_timeframe"] = "SCANNING"
-        chosen["selected_trend_timeframe"] = "—"
-        chosen["entry_label"] = "SCANNING"
-        chosen["trend_label"] = "—"
-    chosen["candidate_count"] = len(valid)
-    chosen["candidate_failures"] = failures
-    chosen["_available_frames"] = {"M15": frames.get("15min"), "H1": frames.get("1h"),
-                                   "H4": frames.get("4h"), "1D": frames.get("1day")}
-    return chosen
+    if failures:
+        raise RuntimeError("Required H1/H4 market data unavailable: " + " | ".join(failures))
+
+    entry, trend = frames["H1"], frames["H4"]
+    candidate = build_signal(entry, trend, MIN_ADX, MIN_SCORE, asset,
+                             entry_label="H1", trend_label="H4")
+    candidate["selected_entry_timeframe"] = "H1"
+    candidate["selected_trend_timeframe"] = "H4"
+    candidate["_entry_data"] = entry
+    candidate["_trend_data"] = trend
+    candidate["_available_frames"] = frames
+    candidate["candidate_count"] = 1 if candidate.get("side") in ("BUY", "SELL") else 0
+    candidate["candidate_failures"] = []
+    return candidate
 
 
 def main():
@@ -1324,9 +1300,9 @@ def main():
             market_data[asset] = evaluate_auto_timeframe(asset)
             chosen = market_data[asset]
             if chosen.get("side") in ("BUY", "SELL"):
-                print(f"{asset}: auto-selected {chosen['entry_label']} entry / {chosen['trend_label']} context; valid candidates={chosen['candidate_count']}")
+                print(f"{asset}: fixed H1 entry / H4 trend context; valid setup={chosen['candidate_count'] == 1}")
             else:
-                print(f"{asset}: no valid setup; evaluated automatic timeframe pairs; valid candidates=0")
+                print(f"{asset}: no valid setup on fixed H1 entry / H4 trend pair")
         except TwelveDataRateLimit as exc:
             print(f"{asset}: Twelve Data account-wide rate limit; remaining API scans paused: {exc}")
             break
