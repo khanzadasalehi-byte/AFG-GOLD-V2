@@ -643,20 +643,11 @@ def update_signal_lifecycle(signal_key, status, reason, closed_at):
 
 
 def publish_signal_atomic(snapshot, entry_snapshot):
-    rpc_url = f"{SUPABASE_URL}/rest/v1/rpc/publish_signal_snapshot"
     response = requests.post(
-        rpc_url,
+        f"{SUPABASE_URL}/rest/v1/rpc/publish_signal_snapshot",
         json={"p_signal": snapshot, "p_entry": entry_snapshot},
         headers=supabase_headers("return=representation"), timeout=25,
     )
-    if not response.ok:
-        # Include PostgREST's structured error body; HTTP status alone hides
-        # whether this is PGRST202 (schema cache/signature) or another issue.
-        body = (response.text or "<empty response body>")[:3000]
-        print(
-            "Supabase RPC publish_signal_snapshot failed: "
-            f"HTTP {response.status_code}; response={body}"
-        )
     response.raise_for_status()
     result = response.json()
     if not isinstance(result, dict):
@@ -1193,12 +1184,11 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
     candidate = prebuilt_candidate or build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
     candidate["profile"] = profile
 
-    # Website XAU flow rebases the setup on a real Twelve Data quote before
-    # storing its immutable snapshot. One quote is shared across profiles in
-    # this scan cycle to avoid unnecessary Twelve Data requests.
-    if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
+    # Both assets must be rebased to a fresh spot quote before entry type,
+    # SL and RR targets are selected. Never publish a candle-close price as MARKET.
+    if candidate["side"] in ("BUY", "SELL"):
         if live_quote is None:
-            raise RuntimeError("Live XAU quote unavailable; new signal publication blocked")
+            raise RuntimeError(f"Live {asset} quote unavailable; new signal publication blocked")
         candidate = apply_live_quote_to_signal(candidate, live_quote, entry_df)
 
     # New unified stream: read the latest ACTIVE row for this asset regardless
@@ -1322,14 +1312,16 @@ def main():
         if TWELVE_DATA_RATE_LIMITED:
             break
         shared_quote = None
-        if asset == "XAU/USD" and candidate["side"] in ("BUY", "SELL"):
+        if candidate["side"] in ("BUY", "SELL"):
             try:
-                shared_quote, _ = fetch_live_quote(asset)
+                shared_quote, quote_time = fetch_live_quote(asset)
+                print(f"{asset}: fresh live quote captured at {quote_time.isoformat()} = {shared_quote:,.2f}")
             except TwelveDataRateLimit as quote_exc:
-                print(f"{asset}: account-wide rate limit during quote; publication paused: {quote_exc}")
+                print(f"{asset}: account-wide rate limit during live quote; publication paused: {quote_exc}")
                 break
             except Exception as quote_exc:
-                print(f"{asset}: live quote unavailable; new XAU signals blocked: {quote_exc}")
+                print(f"{asset}: live quote unavailable; new signal publication blocked: {quote_exc}")
+                continue
         if TWELVE_DATA_RATE_LIMITED:
             break
         try:
