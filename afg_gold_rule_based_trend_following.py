@@ -1794,6 +1794,17 @@ try:
                 signal["checks"] = dict(signal.get("checks") or {})
                 signal["checks"]["Valid structural SL at live entry"] = False
                 st.warning(f"Setup skipped: {html.escape(str(risk_exc))}")
+        elif signal["side"] in ("BUY", "SELL") and live_quote is None:
+            signal["side"] = "WAIT"
+            signal["score"] = 0
+            signal["grade"] = "—"
+            signal["risk_label"] = "NO TRADE"
+            signal["sl"] = np.nan
+            signal["tps"] = [np.nan, np.nan, np.nan]
+            signal["rr"] = "—"
+            signal["reason"] = "SIGNAL BLOCKED — FRESH LIVE QUOTE UNAVAILABLE"
+            signal["checks"] = dict(signal.get("checks") or {})
+            signal["checks"]["Fresh live quote available"] = False
         m15 = trend_data  # Display H4 trend context.
 except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
@@ -2319,6 +2330,28 @@ if profile == "Unified":
                 btc_signal["grade"] = "—"
                 btc_signal["risk_label"] = "NO TRADE"
                 btc_signal["checks"] = {}
+
+        # A new BTC signal must use a fresh BTC/USD spot quote, not the last
+        # completed H1 candle close. Rebase SL/TP before selecting MARKET/LIMIT.
+        if not _btc_recovered and btc_signal["side"] in ("BUY", "SELL"):
+            try:
+                _btc_live_quote, _btc_live_quote_time = get_live_quote(api_key, "BTC/USD")
+                btc_signal = apply_live_quote_to_signal(
+                    btc_signal, _btc_live_quote, _btc_live_quote_time, _btc_entry_data
+                )
+                btc_signal["live_quote_source"] = "Twelve Data /price"
+            except Exception as _btc_quote_exc:
+                st.error("BTC signal blocked: fresh live quote unavailable: " + html.escape(str(_btc_quote_exc)))
+                btc_signal["side"] = "WAIT"
+                btc_signal["score"] = 0
+                btc_signal["grade"] = "—"
+                btc_signal["risk_label"] = "NO TRADE"
+                btc_signal["sl"] = np.nan
+                btc_signal["tps"] = [np.nan, np.nan, np.nan]
+                btc_signal["rr"] = "—"
+                btc_signal["reason"] = "BTC SIGNAL BLOCKED — FRESH LIVE QUOTE UNAVAILABLE"
+                btc_signal["checks"] = dict(btc_signal.get("checks") or {})
+                btc_signal["checks"]["Fresh live quote available"] = False
 
         _btc_valid_minutes = profile_validity_minutes(_btc_profile)
         _btc_signature = (btc_signal["side"], btc_signal["candle_time"].isoformat(), _btc_profile, "BTC/USD")
