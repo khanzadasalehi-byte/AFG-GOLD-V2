@@ -643,11 +643,20 @@ def update_signal_lifecycle(signal_key, status, reason, closed_at):
 
 
 def publish_signal_atomic(snapshot, entry_snapshot):
+    rpc_url = f"{SUPABASE_URL}/rest/v1/rpc/publish_signal_snapshot"
     response = requests.post(
-        f"{SUPABASE_URL}/rest/v1/rpc/publish_signal_snapshot",
+        rpc_url,
         json={"p_signal": snapshot, "p_entry": entry_snapshot},
         headers=supabase_headers("return=representation"), timeout=25,
     )
+    if not response.ok:
+        # Include PostgREST's structured error body; HTTP status alone hides
+        # whether this is PGRST202 (schema cache/signature) or another issue.
+        body = (response.text or "<empty response body>")[:3000]
+        print(
+            "Supabase RPC publish_signal_snapshot failed: "
+            f"HTTP {response.status_code}; response={body}"
+        )
     response.raise_for_status()
     result = response.json()
     if not isinstance(result, dict):
