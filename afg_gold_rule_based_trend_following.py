@@ -264,10 +264,12 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+# Fixed strategy timeframes: H1 is used for entry timing; H4 defines trend context.
 PROFILE_TIMEFRAMES = {
-    "Scalping": {"entry_interval": "1min", "trend_interval": "15min", "entry_label": "1M", "trend_label": "15M", "entry_output": 500, "trend_output": 300},
-    "Intraday": {"entry_interval": "1h", "trend_interval": "4h", "entry_label": "1H", "trend_label": "4H", "entry_output": 300, "trend_output": 300},
-    "Swing": {"entry_interval": "4h", "trend_interval": "1day", "entry_label": "4H", "trend_label": "1D", "entry_output": 300, "trend_output": 300},
+    name: {"entry_interval": "1h", "trend_interval": "4h",
+           "entry_label": "H1", "trend_label": "H4",
+           "entry_output": 300, "trend_output": 300}
+    for name in ("Scalping", "Intraday", "Swing", "Unified")
 }
 
 def load_profile_candles(api_key, profile, symbol):
@@ -430,19 +432,11 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Select the strongest valid setup across independent automatic timeframe pairs.
-
-    M15/H1, H1/H4 and H4/D1 are evaluated independently. No one pair is
-    mandatory; conflicting valid directions produce WAIT.
-    """
-    specs = [
-        ("15min", "1h", "M15", "H1"),
-        ("1h", "4h", "H1", "H4"),
-        ("4h", "1day", "H4", "1D"),
-    ]
-    frames, failures, candidates = {}, [], []
-    interval_labels = {"15min": "M15", "1h": "H1", "4h": "H4", "1day": "1D"}
-    for interval, label in interval_labels.items():
+    """Evaluate exactly one fixed pair: H1 entry with H4 trend context."""
+    entry_label, trend_label = "H1", "H4"
+    entry_interval, trend_interval = "1h", "4h"
+    frames, failures = {}, []
+    for interval, label in ((entry_interval, entry_label), (trend_interval, trend_label)):
         try:
             frame = get_candles(api_key, interval, 300, symbol=asset)
             if len(frame) < 205:
@@ -450,51 +444,28 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
             frames[label] = frame
         except Exception as exc:
             failures.append(f"{label}: {exc}")
-    for entry_interval, trend_interval, entry_label, trend_label in specs:
-        entry, trend = frames.get(entry_label), frames.get(trend_label)
-        if entry is None or trend is None:
-            continue
-        try:
-            candidate = build_rule_based_trend_signal(
-                entry, trend, 20, min_score, use_session,
-                profile="Unified", asset=asset,
-                entry_label=entry_label, trend_label=trend_label
-            )
-            candidate["selected_entry_timeframe"] = entry_label
-            candidate["selected_trend_timeframe"] = trend_label
-            candidate["_entry_data"], candidate["_trend_data"] = entry, trend
-            candidate["_tf_config"] = {
-                "entry_interval": entry_interval, "trend_interval": trend_interval,
-                "entry_label": entry_label, "trend_label": trend_label,
-                "entry_output": 300, "trend_output": 300,
-            }
-            candidates.append(candidate)
-        except Exception as exc:
-            failures.append(f"{entry_label}/{trend_label}: {exc}")
-    if not candidates:
-        raise RuntimeError("No timeframe pair could be evaluated. " + " | ".join(failures))
-    valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
-    directions = {c.get("side") for c in valid}
-    preference = {"M15": 0, "H1": 1, "H4": 2}
-    chosen = max(valid, key=lambda c: (int(c.get("score", 0)), preference.get(c.get("entry_label"), -1))) if valid else candidates[0]
-    if len(directions) > 1:
-        chosen = dict(chosen)
-        chosen.update({"side": "WAIT", "score": 0, "grade": "—", "risk_label": "NO TRADE",
-                       "sl": np.nan, "tps": [np.nan, np.nan, np.nan], "rr": "—",
-                       "invalidation": np.nan, "setup_type": "WAIT",
-                       "reason": "WAIT — VALID TIMEFRAME CANDIDATES DISAGREE ON DIRECTION",
-                       "checks": {"Timeframe candidates agree on direction": False}, "entry_label": "CONFLICT", "trend_label": "—"})
-    elif not valid:
-        chosen["reason"] = "WAIT FOR A VALID RULE-BASED TREND SETUP — AUTO TIMEFRAME SCAN"
-        chosen["selected_entry_timeframe"] = "SCANNING"
-        chosen["selected_trend_timeframe"] = "—"
-        chosen["entry_label"] = "SCANNING"
-        chosen["trend_label"] = "—"
-    chosen["profile"] = "Unified"
-    chosen["candidate_count"] = len(valid)
-    chosen["candidate_failures"] = failures
-    chosen["_available_frames"] = frames
-    return chosen
+    if failures:
+        raise RuntimeError("Required H1/H4 market data unavailable. " + " | ".join(failures))
+
+    entry, trend = frames[entry_label], frames[trend_label]
+    candidate = build_rule_based_trend_signal(
+        entry, trend, 20, min_score, use_session,
+        profile="Unified", asset=asset,
+        entry_label=entry_label, trend_label=trend_label
+    )
+    candidate["selected_entry_timeframe"] = entry_label
+    candidate["selected_trend_timeframe"] = trend_label
+    candidate["_entry_data"], candidate["_trend_data"] = entry, trend
+    candidate["_tf_config"] = {
+        "entry_interval": entry_interval, "trend_interval": trend_interval,
+        "entry_label": entry_label, "trend_label": trend_label,
+        "entry_output": 300, "trend_output": 300,
+    }
+    candidate["profile"] = "Unified"
+    candidate["candidate_count"] = 1 if candidate.get("side") in ("BUY", "SELL") else 0
+    candidate["candidate_failures"] = []
+    candidate["_available_frames"] = frames
+    return candidate
 
 
 def timeframe_direction(frame, label):
@@ -1698,7 +1669,7 @@ profile = "Unified"  # one unified strategy stream per asset
 # The Rule-Based Trend score uses trend structure, ADX quality, pullback and resumption.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: UNIFIED — one Rule-Based Trend signal per asset; timeframe selected automatically.")
+st.sidebar.caption("Trading profile: UNIFIED — fixed H1 entry / H4 trend context.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1706,11 +1677,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Automatic timeframe selection: M15/H1, H1/H4 or H4/D1; no single pair is mandatory.")
+st.sidebar.caption("Fixed timeframes: H1 entry and H4 trend context only.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"Automatic M15/H1, H1/H4 and H4/D1 evaluation · minimum score {min_score}/100.")
+st.sidebar.caption(f"Fixed H1 entry / H4 trend evaluation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1808,8 +1779,22 @@ try:
             except Exception as quote_exc:
                 st.warning(f"Live quote unavailable for immediate SL monitoring: {html.escape(str(quote_exc))}")
         if signal["side"] in ("BUY", "SELL") and live_quote is not None:
-            signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
-        m15 = trend_data  # Display the selected profile trend timeframe.
+            try:
+                signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
+            except ValueError as risk_exc:
+                # A structural-stop validation failure is a strategy WAIT, not a Twelve Data outage.
+                signal["side"] = "WAIT"
+                signal["score"] = 0
+                signal["grade"] = "—"
+                signal["risk_label"] = "NO TRADE"
+                signal["sl"] = np.nan
+                signal["tps"] = [np.nan, np.nan, np.nan]
+                signal["rr"] = "—"
+                signal["reason"] = f"WAIT — NO VALID STRUCTURAL SL AT LIVE ENTRY: {risk_exc}"
+                signal["checks"] = dict(signal.get("checks") or {})
+                signal["checks"]["Valid structural SL at live entry"] = False
+                st.warning(f"Setup skipped: {html.escape(str(risk_exc))}")
+        m15 = trend_data  # Display H4 trend context.
 except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
     if last_good and last_good.get("profile") == profile:
@@ -2220,7 +2205,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption((f"Automatically selected pair: {signal.get('entry_label', '—')} entry / {signal.get('trend_label', '—')} context. " if signal.get('side') in ('BUY', 'SELL') else "Scanning available timeframes; no valid setup has been selected. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
+    st.caption(("Fixed pair: H1 entry / H4 trend context. " if signal.get("side") in ("BUY", "SELL") else "Evaluating fixed H1 entry / H4 trend conditions; no valid setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
