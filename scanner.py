@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-all-timeframe scan (M1–Monthly), H1+ entries only. SL is structural with an ATR buffer; TP1/TP2/TP3 are 2R/3R/4R. Minimum score 40.
+all timeframes M1–Monthly may trigger when projected movement is meaningful (not scalping). SL is structural with an ATR buffer; TP1/TP2/TP3 are 2R/3R/4R. Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -17,9 +17,10 @@ TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
 ASSETS = ("XAU/USD", "BTC/USD")
 PROFILE = "Unified"
-TIMEFRAME_SPECS = (("1h","H1"),("2h","H2"),("4h","H4"),("1day","D1"),("1week","W1"),("1month","MN"),("1min","M1"),("5min","M5"),("15min","M15"),("30min","M30"))
-TRADE_TIMEFRAMES = ("H1","H2","H4","D1","W1","MN")
-HIGHER_CONTEXT = {"H1":"H2","H2":"H4","H4":"D1","D1":"W1","W1":"MN","MN":"MN"}
+TIMEFRAME_SPECS = (("1min","M1"),("5min","M5"),("15min","M15"),("30min","M30"),("1h","H1"),("2h","H2"),("4h","H4"),("8h","H8"),("12h","H12"),("1day","D1"),("1week","W1"),("1month","MN"))
+TRADE_TIMEFRAMES = tuple(label for _interval,label in TIMEFRAME_SPECS)
+HIGHER_CONTEXT = {"M1":"M5","M5":"M15","M15":"M30","M30":"H1","H1":"H2","H2":"H4","H4":"H8","H8":"H12","H12":"D1","D1":"W1","W1":"MN","MN":"MN"}
+MIN_SUBHOUR_TP3_H1_ATR = 1.5
 TIMEFRAME_INTERVAL = {label: interval for interval,label in TIMEFRAME_SPECS}
 MIN_ADX = 20
 MIN_SCORE = 40
@@ -1103,6 +1104,23 @@ def should_replace(active_row, candidate):
     return new_side != active_side
 
 
+def has_meaningful_non_scalping_capacity(signal, frames):
+    """Allow lower-TF entries only when TP3 spans at least 1.5 H1 ATR."""
+    if signal.get("entry_label") not in ("M1", "M5", "M15", "M30"):
+        return True
+    if not isinstance(frames, dict) or "H1" not in frames:
+        return False
+    h1 = add_indicators(frames["H1"])
+    if len(h1) < 2:
+        return False
+    h1_atr = float(h1.iloc[-2].atr)
+    tp3 = (signal.get("tps") or [None, None, None])[2]
+    price = float(signal.get("price", 0) or 0)
+    if tp3 is None or not np.isfinite(h1_atr) or h1_atr <= 0:
+        return False
+    return abs(float(tp3) - price) >= MIN_SUBHOUR_TP3_H1_ATR * h1_atr
+
+
 def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
     profile = PROFILE
     candidate = prebuilt_candidate or build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
@@ -1114,6 +1132,16 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
         if live_quote is None:
             raise RuntimeError(f"Live {asset} quote unavailable; new signal publication blocked")
         candidate = apply_live_quote_to_signal(candidate, live_quote, entry_df)
+        if not has_meaningful_non_scalping_capacity(candidate, candidate.get("_available_frames")):
+            candidate["side"] = "WAIT"
+            candidate["score"] = 0
+            candidate["grade"] = "—"
+            candidate["risk_label"] = "NO TRADE"
+            candidate["sl"] = np.nan
+            candidate["tps"] = [np.nan, np.nan, np.nan]
+            candidate["rr"] = "—"
+            candidate["setup_type"] = "WAIT"
+            candidate["reason"] = "WAIT — live entry no longer has sufficient non-scalping movement capacity"
 
     # New unified stream: read the latest ACTIVE row for this asset regardless
     # of its legacy profile label, so old profile records cannot spawn parallel streams.
@@ -1189,7 +1217,7 @@ def deliver_recent_active_signals():
 
 
 def evaluate_auto_timeframe(asset):
-    """Scan all common intervals; publish only the best H1+ non-scalping setup."""
+    """Scan every interval; accept sub-hour entries only with meaningful hourly movement capacity."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
@@ -1202,6 +1230,12 @@ def evaluate_auto_timeframe(asset):
             if isinstance(exc, TwelveDataRateLimit):
                 raise
     candidates = []
+    h1_atr_reference = None
+    if "H1" in frames:
+        try:
+            h1_atr_reference = float(add_indicators(frames["H1"]).iloc[-2].atr)
+        except Exception:
+            h1_atr_reference = None
     for entry_label in TRADE_TIMEFRAMES:
         trend_label = HIGHER_CONTEXT[entry_label]
         if entry_label not in frames or trend_label not in frames:
@@ -1214,16 +1248,26 @@ def evaluate_auto_timeframe(asset):
             atr_value = max(float(c.get("atr", 0) or 0), 1e-12)
             extension = abs(float(c.get("price", 0)) - float(c.get("ema20_entry", 0))) / atr_value
             c["entry_extension_atr"] = extension
-            capacity = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0))) / atr_value
+            tp3_distance = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0)))
+            if entry_label in ("M1", "M5", "M15", "M30") and c.get("side") in ("BUY", "SELL"):
+                if h1_atr_reference is None or not np.isfinite(h1_atr_reference) or h1_atr_reference <= 0 or tp3_distance < MIN_SUBHOUR_TP3_H1_ATR * h1_atr_reference:
+                    c.update({"side":"WAIT", "score":0, "grade":"—", "risk_label":"NO TRADE",
+                              "tps":[np.nan,np.nan,np.nan], "rr":"—", "setup_type":"WAIT",
+                              "reason":"WAIT — lower-timeframe setup lacks sufficient non-scalping movement capacity"})
+            capacity = tp3_distance / atr_value
+            capacity_h1 = (tp3_distance / h1_atr_reference) if h1_atr_reference and h1_atr_reference > 0 else 0.0
             c["trade_capacity_atr"] = capacity
-            c["opportunity_rank"] = (int(c.get("score", 0)), capacity, -extension)
+            c["trade_capacity_h1_atr"] = capacity_h1
+            candle_stamp = pd.Timestamp(c.get("candle_time")).timestamp() if c.get("candle_time") is not None else 0.0
+            # Compare opportunity quality and expected movement, not timeframe identity.
+            c["opportunity_rank"] = (int(c.get("score", 0)), capacity_h1, -extension, candle_stamp)
             candidates.append(c)
         except Exception as exc:
             failures.append(f"{entry_label}/{trend_label}: {exc}")
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     selected = max(valid, key=lambda c: c["opportunity_rank"]) if valid else (candidates[0] if candidates else None)
     if selected is None:
-        raise RuntimeError("No usable non-scalping timeframe setup. " + " | ".join(failures))
+        raise RuntimeError("No usable meaningful non-scalping timeframe setup. " + " | ".join(failures))
     selected["candidate_count"] = len(valid)
     selected["candidate_failures"] = failures
     selected["scanned_timeframes"] = list(frames.keys())
@@ -1238,7 +1282,7 @@ def main():
             market_data[asset] = evaluate_auto_timeframe(asset)
             chosen = market_data[asset]
             if chosen.get("side") in ("BUY", "SELL"):
-                print(f"{asset}: all-timeframe scan (M1–Monthly), H1+ entries only; valid setup={chosen['candidate_count'] == 1}")
+                print(f"{asset}: all-timeframe scan (M1–Monthly), meaningful-move filter active; valid setup={chosen['candidate_count'] == 1}")
             else:
                 print(f"{asset}: no valid early setup on available timeframe pairs")
         except TwelveDataRateLimit as exc:
