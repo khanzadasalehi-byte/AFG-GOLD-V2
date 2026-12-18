@@ -823,20 +823,8 @@ def manage_active_trade(active_row, candles, live_quote=None):
             )
             return None, event["reason"]
 
-    # Retire stale selected-timeframe entry snapshots consistently with the website.
-    # This changes the signal record only; it never closes a broker position.
-    try:
-        age_hours = (utc_now() - timestamp(active_row["generated_at"])).total_seconds() / 3600.0
-    except Exception:
-        age_hours = 0.0
-    if age_hours >= MAX_SIGNAL_AGE_HOURS:
-        close_time = utc_now().isoformat()
-        reason = (
-            f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; "
-            "BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED"
-        )
-        update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_time)
-        return None, "STALE_SIGNAL_EXPIRED"
+    # Do not expire an active trend signal by age. Keep it active until SL, TP3,
+    # or a valid opposite-direction Rule-Based Trend setup is confirmed.
 
     if opened_at:
         return active_row, "OPEN"
@@ -1167,16 +1155,10 @@ def should_replace(active_row, candidate):
     new_side = str(candidate.get("side", "WAIT")).upper()
     if new_side not in ("BUY", "SELL"):
         return False
-    # A valid Unified candidate retires a legacy Scalping/Intraday/Swing row;
-    # otherwise the old profile record could block the new single-stream model.
-    if active_row.get("profile") != PROFILE:
-        return True
-    if new_side != active_side:
-        return True
-    try:
-        return timestamp(candidate["candle_time"]) > timestamp(active_row["candle_time"])
-    except Exception:
-        return False
+    # Same-direction candidates are continuation of the existing trend, not
+    # new trades. Keep the active snapshot until SL/TP3 or a valid reversal.
+    # A profile-label difference or a newer candle must never replace it.
+    return new_side != active_side
 
 
 def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
@@ -1209,6 +1191,8 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
             print(f"Previous signal closed for replacement: {active['signal_key']}")
             active = None
         else:
+            # Keep the existing signal while its direction remains valid; a
+            # same-direction candidate on a newer candle is not a new signal.
             # Keep gold snapshots unchanged during market closure, but continue
             # to monitor active BTC and open XAU trades when data is available.
             if asset == "XAU/USD" and not candidate["market_open"]:
