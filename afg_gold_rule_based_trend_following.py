@@ -1287,27 +1287,8 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             })
             active_row["last_review_reason"] = _compose_signal_review(milestones, "TRADE OPEN — OUTCOME PENDING")
 
-    # Selected-timeframe signals are entry opportunities, not perpetual entry instructions.
-    # After 24 hours retire the old signal snapshot from the ACTIVE stream.
-    # This does NOT close any broker position; the trade outcome remains unverified.
-    try:
-        generated_at = pd.Timestamp(active_row.get("generated_at"))
-        generated_at = (generated_at.tz_localize("UTC") if generated_at.tzinfo is None
-                        else generated_at.tz_convert("UTC"))
-        signal_age_hours = (now_utc - generated_at).total_seconds() / 3600.0
-    except Exception:
-        signal_age_hours = 0.0
-    if signal_age_hours >= MAX_SIGNAL_AGE_HOURS:
-        reason = (
-            f"STALE SIGNAL — ENTRY WINDOW EXPIRED AFTER {MAX_SIGNAL_AGE_HOURS} HOURS; "
-            "BROKER POSITION NOT CLOSED; TRADE OUTCOME UNVERIFIED"
-        )
-        supabase_update_signal(active_row["signal_key"], {
-            "status": "INVALIDATED", "closed_at": now_utc.isoformat(),
-            "last_review_at": now_utc.isoformat(), "last_review_reason": reason,
-        })
-        return None, {"state": "STALE_SIGNAL_EXPIRED", "reason": reason,
-                    "previous_direction": str(active_row.get("direction", "")).upper()}
+    # Do not expire an active trend signal by age. Keep it active until SL, TP3,
+    # or a valid opposite-direction Rule-Based Trend setup is confirmed.
 
     # Only after checking the old trade's candle history/results may a newer
     # valid setup replace it. Preserve reached TP milestones in the close reason.
@@ -2033,7 +2014,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
     </div>
     <div style="margin-top:18px;padding:17px 10px;border:1px solid #806b27;border-radius:15px;
       background:#211b0b;color:#e2b84e;font-weight:bold;letter-spacing:2px;font-family:monospace">
-      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'ACTIVE SIGNAL — NEW SETUP CAN REPLACE NOW' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'ACTIVE UNTIL NEXT VALID SETUP'}
+      ⏳ AI SAYS: {'NO ACTIVE SETUP' if side == 'WAIT' else 'ACTIVE — WAIT FOR SL, TP3 OR TREND REVERSAL' if _active_trade_open else 'WAIT FOR ENTRY ZONE' if signal.get('entry_type') == 'LIMIT' else 'ACTIVE UNTIL SL / TP3 / TREND REVERSAL'}
     </div>
   </div>
   <div style="display:flex;justify-content:space-between;gap:10px;align-items:center;padding:18px 22px;background:#100b1b;border-bottom:1px solid #30243b">
@@ -2041,7 +2022,7 @@ background:#0b0713;box-shadow:0 0 18px {accent}55;margin:8px 0 18px 0">
       <div class="small-muted">{_validity_caption}</div></div>
     <div style="text-align:right"><div class="small-muted">GENERATED</div>
       <div style="font-size:24px;color:#c6a9ec;font-family:monospace">{local_generated}</div>
-      <div class="small-muted">{'TRADE MANAGEMENT ACTIVE · REPLACEABLE BY NEW SETUP' if _active_trade_open else 'NO TIME EXPIRY'}</div></div>
+      <div class="small-muted">{'TRADE ACTIVE · UNTIL SL / TP3 / TREND REVERSAL' if _active_trade_open else 'NO TIME EXPIRY'}</div></div>
   </div>
   <div style="padding:18px;text-align:center;background:#100b1b;border-bottom:1px solid #30243b">
     <div class="small-muted">{signal.get('entry_type', 'MARKET')} ENTRY PRICE</div>
@@ -2433,7 +2414,7 @@ if profile == "Unified":
                 <span style="color:#ff6677">STOP LOSS: {fmt(btc_signal['sl'])}</span><br>
                 TP1: {fmt(btc_signal['tps'][0])} · TP2: {fmt(btc_signal['tps'][1])} · TP3: {fmt(btc_signal['tps'][2])}<br>
                 GENERATED (KABUL): {_btc_generated_local}<br>
-                'ACTIVE UNTIL NEXT VALID SETUP'</div>
+                'ACTIVE UNTIL SL / TP3 / TREND REVERSAL'</div>
                 </div>""",
                 unsafe_allow_html=True,
             )
