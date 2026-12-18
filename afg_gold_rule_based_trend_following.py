@@ -264,21 +264,28 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-# All common Twelve Data timeframes are scanned without timeframe preference.
-# M1/M5/M15/M30 are scanned for market monitoring but cannot trigger entries.
-# H1 is the minimum eligible trade horizon to avoid scalping/very short trades.
+# Every supported interval from M1 through Monthly may identify an entry.
+# No timeframe receives a ranking bonus or fixed priority.
 TIMEFRAME_SPECS = (
-    ("1h", "H1"), ("2h", "H2"), ("4h", "H4"), ("1day", "D1"),
-    ("1week", "W1"), ("1month", "MN"), ("1min", "M1"),
-    ("5min", "M5"), ("15min", "M15"), ("30min", "M30"),
+    ("1min", "M1"), ("5min", "M5"), ("15min", "M15"), ("30min", "M30"),
+    ("1h", "H1"), ("2h", "H2"), ("4h", "H4"), ("8h", "H8"),
+    ("12h", "H12"), ("1day", "D1"), ("1week", "W1"), ("1month", "MN"),
 )
-TRADE_TIMEFRAMES = ("H1", "H2", "H4", "D1", "W1", "MN")
-HIGHER_CONTEXT = {"H1":"H2", "H2":"H4", "H4":"D1", "D1":"W1", "W1":"MN", "MN":"MN"}
+TRADE_TIMEFRAMES = tuple(label for _interval, label in TIMEFRAME_SPECS)
+HIGHER_CONTEXT = {
+    "M1":"M5", "M5":"M15", "M15":"M30", "M30":"H1",
+    "H1":"H2", "H2":"H4", "H4":"H8", "H8":"H12",
+    "H12":"D1", "D1":"W1", "W1":"MN", "MN":"MN",
+}
+# Sub-hour entries are allowed only when their projected TP3 distance is
+# large enough to exceed ordinary hourly noise; this filters scalping without
+# banning lower-timeframe early entries.
+MIN_SUBHOUR_TP3_H1_ATR = 1.5
 TIMEFRAME_INTERVAL = dict((label, interval) for interval, label in TIMEFRAME_SPECS)
 PROFILE_TIMEFRAMES = {name: {"pairs": tuple((TIMEFRAME_INTERVAL[t], TIMEFRAME_INTERVAL[HIGHER_CONTEXT[t]], t, HIGHER_CONTEXT[t]) for t in TRADE_TIMEFRAMES)} for name in ("Scalping", "Intraday", "Swing", "Unified")}
 
 def load_profile_candles(api_key, profile, symbol):
-    """Load all common intervals; only H1 and higher may produce trade candidates."""
+    """Load every supported interval; every interval may produce a candidate."""
     frames = {}
     failures = []
     for interval, label in TIMEFRAME_SPECS:
@@ -430,7 +437,7 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Scan all supported timeframes; choose best non-scalping H1+ setup with no TF bias."""
+    """Scan every interval and choose the best meaningful non-scalping opportunity."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
@@ -441,6 +448,12 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         except Exception as exc:
             failures.append(f"{label}: {exc}")
     candidates = []
+    h1_atr_reference = None
+    if "H1" in frames:
+        try:
+            h1_atr_reference = float(add_indicators(frames["H1"]).iloc[-2].atr)
+        except Exception:
+            h1_atr_reference = None
     for entry_label in TRADE_TIMEFRAMES:
         trend_label = HIGHER_CONTEXT[entry_label]
         if entry_label not in frames or trend_label not in frames:
@@ -457,9 +470,19 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
             atr_value = max(float(c.get("atr", 0) or 0), 1e-12)
             extension = abs(float(c.get("price", 0)) - float(c.get("ema20_entry", 0))) / atr_value
             c["entry_extension_atr"] = extension
-            capacity = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0))) / atr_value
+            tp3_distance = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0)))
+            if entry_label in ("M1", "M5", "M15", "M30") and c.get("side") in ("BUY", "SELL"):
+                if h1_atr_reference is None or not np.isfinite(h1_atr_reference) or h1_atr_reference <= 0 or tp3_distance < MIN_SUBHOUR_TP3_H1_ATR * h1_atr_reference:
+                    c.update({"side":"WAIT", "score":0, "grade":"—", "risk_label":"NO TRADE",
+                              "tps":[np.nan,np.nan,np.nan], "rr":"—", "setup_type":"WAIT",
+                              "reason":"WAIT — lower-timeframe setup lacks sufficient non-scalping movement capacity"})
+            capacity = tp3_distance / atr_value
+            capacity_h1 = (tp3_distance / h1_atr_reference) if h1_atr_reference and h1_atr_reference > 0 else 0.0
             c["trade_capacity_atr"] = capacity
-            c["opportunity_rank"] = (int(c.get("score", 0)), capacity, -extension)
+            c["trade_capacity_h1_atr"] = capacity_h1
+            candle_stamp = pd.Timestamp(c.get("candle_time")).timestamp() if c.get("candle_time") is not None else 0.0
+            # Compare opportunity quality and expected movement, not timeframe identity.
+            c["opportunity_rank"] = (int(c.get("score", 0)), capacity_h1, -extension, candle_stamp)
             candidates.append(c)
         except Exception as exc:
             failures.append(f"{entry_label}/{trend_label}: {exc}")
@@ -473,6 +496,23 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     selected["_available_frames"] = frames
     selected["scanned_timeframes"] = list(frames.keys())
     return selected
+
+def has_meaningful_non_scalping_capacity(signal, frames):
+    """Require sub-hour TP3 distance to exceed 1.5 times the current H1 ATR."""
+    if signal.get("entry_label") not in ("M1", "M5", "M15", "M30"):
+        return True
+    if not isinstance(frames, dict) or "H1" not in frames:
+        return False
+    h1 = add_indicators(frames["H1"])
+    if len(h1) < 2:
+        return False
+    h1_atr = float(h1.iloc[-2].atr)
+    tp3 = (signal.get("tps") or [None, None, None])[2]
+    price = float(signal.get("price", 0) or 0)
+    if tp3 is None or not np.isfinite(h1_atr) or h1_atr <= 0:
+        return False
+    return abs(float(tp3) - price) >= MIN_SUBHOUR_TP3_H1_ATR * h1_atr
+
 
 def timeframe_direction(frame, label):
     """Classify the latest completed candle with the app's EMA trend rule."""
@@ -1656,7 +1696,7 @@ profile = "Unified"  # one unified strategy stream per asset
 # ADX and RSI are displayed as diagnostics only; neither is a mandatory signal gate.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: UNIFIED — all timeframes scanned; H1+ trade opportunities only.")
+st.sidebar.caption("Trading profile: UNIFIED — all timeframes M1–Monthly may trigger when movement is meaningful.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1664,11 +1704,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("No timeframe has signal priority. All available intervals are evaluated; M1–M30 are context only and H1+ is the minimum trade horizon.")
+st.sidebar.caption("No timeframe has priority. Every interval from M1 to Monthly may trigger, but sub-hour entries must show meaningful hourly movement capacity; scalping is filtered out.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"All timeframe scan (M1–Monthly); H1+ trade horizon · minimum score {min_score}/100.")
+st.sidebar.caption(f"All timeframe scan (M1–Monthly); non-scalping movement filter · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1768,6 +1808,8 @@ try:
         if signal["side"] in ("BUY", "SELL") and live_quote is not None:
             try:
                 signal = apply_live_quote_to_signal(signal, live_quote, live_quote_time, entry_data)
+                if not has_meaningful_non_scalping_capacity(signal, signal.get("_available_frames")):
+                    raise ValueError("Live entry no longer offers sufficient non-scalping movement capacity.")
             except ValueError as risk_exc:
                 # A structural-stop validation failure is a strategy WAIT, not a Twelve Data outage.
                 signal["side"] = "WAIT"
@@ -2203,7 +2245,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption(("Selected pair: automatic all-timeframe scan. " if signal.get("side") in ("BUY", "SELL") else "Evaluating all timeframes; no valid H1+ setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
+    st.caption(("Selected pair: automatic all-timeframe scan. " if signal.get("side") in ("BUY", "SELL") else "Evaluating all timeframes; no valid meaningful setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
@@ -2326,6 +2368,8 @@ if profile == "Unified":
                 btc_signal = apply_live_quote_to_signal(
                     btc_signal, _btc_live_quote, _btc_live_quote_time, _btc_entry_data
                 )
+                if not has_meaningful_non_scalping_capacity(btc_signal, btc_signal.get("_available_frames")):
+                    raise ValueError("Live entry no longer offers sufficient non-scalping movement capacity.")
                 btc_signal["live_quote_source"] = "Twelve Data /price"
             except Exception as _btc_quote_exc:
                 st.error("BTC signal blocked: fresh live quote unavailable: " + html.escape(str(_btc_quote_exc)))
