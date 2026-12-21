@@ -312,75 +312,74 @@ def add_classic_indicators(frame):
 
 
 def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
-    """XAUUSD Classic Trend-Following: H1 trend + M15 pullback/reclaim.
-
-    The last row is treated as the still-forming candle; all decisions use
-    completed candles only. No session-time or rollover filter is applied.
-    """
+    """XAU Classic: H1 trend; M15 EMA50 pullback with MARKET/LIMIT selection."""
     a, b = add_classic_indicators(entry_df), add_classic_indicators(trend_df)
     if len(a) < 20 or len(b) < 205:
         raise ValueError("XAU Classic strategy needs 20 M15 and 205 H1 candles.")
-    # Last completed candles; the final row is presumed to be forming.
-    x = a.iloc[-2]
-    h1 = b.iloc[-2]
-    h1_prev = b.iloc[-3]
-    if not np.isfinite(float(x.atr)) or float(x.atr) <= 0:
+    x, prev, h1, h1_prev = a.iloc[-2], a.iloc[-3], b.iloc[-2], b.iloc[-3]
+    atr_m15 = float(x.atr)
+    if not np.isfinite(atr_m15) or atr_m15 <= 0:
         raise ValueError("M15 ATR(14) is unavailable.")
-
-    bull = bool(h1.close > h1.ema50 and h1.close > h1.ema200
-                and h1.ema50 > h1.ema200 and h1.ema50 > h1_prev.ema50)
-    bear = bool(h1.close < h1.ema50 and h1.close < h1.ema200
-                and h1.ema50 < h1.ema200 and h1.ema50 < h1_prev.ema50)
-
-    # A pullback must precede the reclaim candle, within the previous 8 closed M15 candles.
+    bull = bool(h1.close > h1.ema50 and h1.close > h1.ema200 and h1.ema50 > h1.ema200 and h1.ema50 > h1_prev.ema50)
+    bear = bool(h1.close < h1.ema50 and h1.close < h1.ema200 and h1.ema50 < h1.ema200 and h1.ema50 < h1_prev.ema50)
     prior = a.iloc[-10:-2]
-    buy_touch = bool(((prior.low <= prior.ema50) & (prior.close >= prior.ema200)).any()) if len(prior) else False
-    sell_touch = bool(((prior.high >= prior.ema50) & (prior.close <= prior.ema200)).any()) if len(prior) else False
-    buy_trigger = bool(x.close > x.ema50)
-    sell_trigger = bool(x.close < x.ema50)
-    buy_valid = bull and buy_touch and buy_trigger
-    sell_valid = bear and sell_touch and sell_trigger
+    buy_rows = prior[(prior.low <= prior.ema50) & (prior.close >= prior.ema200)]
+    sell_rows = prior[(prior.high >= prior.ema50) & (prior.close <= prior.ema200)]
+    buy_touch, sell_touch = not buy_rows.empty, not sell_rows.empty
+    # Confirmation requires a completed-candle cross/reclaim, not merely remaining
+    # on one side of EMA50 for multiple bars.
+    buy_trigger = bool(prev.close <= prev.ema50 and x.close > x.ema50)
+    sell_trigger = bool(prev.close >= prev.ema50 and x.close < x.ema50)
+    buy_valid, sell_valid = bull and buy_touch and buy_trigger, bear and sell_touch and sell_trigger
     side = "BUY" if buy_valid and not sell_valid else "SELL" if sell_valid and not buy_valid else "WAIT"
     score = 100 if side in ("BUY", "SELL") else 0
-    if score < int(min_score):
-        side, score = "WAIT", 0
-
-    entry = float(x.close)
-    atr_m15 = float(x.atr)
+    if score < int(min_score): side, score = "WAIT", 0
     direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
-    sl = entry - direction * 1.5 * atr_m15 if direction else np.nan
-    risk = abs(entry - sl) if direction else np.nan
-    hard_tp = entry + direction * 2.5 * risk if direction else np.nan
-    # Legacy storage/UI has three TP columns. All three point to the same single
-    # hard-exit level; it is one full-exit target, not a scale-out ladder.
-    tps = [hard_tp, hard_tp, hard_tp] if direction else [np.nan, np.nan, np.nan]
-    checks = {
-        "H1 close on correct side of EMA50 and EMA200": bull if side == "BUY" else bear if side == "SELL" else False,
-        "H1 EMA50/EMA200 ordered and EMA50 sloping": bull if side == "BUY" else bear if side == "SELL" else False,
-        "M15 pullback touched EMA50 without closing through EMA200": buy_touch if side == "BUY" else sell_touch if side == "SELL" else False,
-        "M15 completed candle reclaimed EMA50": buy_trigger if side == "BUY" else sell_trigger if side == "SELL" else False,
-    }
+    market_entry = float(x.close)
+    # LIMIT zone hugs EMA50 and uses only the outer wick of the latest valid
+    # closed pullback candle: BUY [pullback Low, EMA50], SELL [EMA50, pullback High].
+    pb = (buy_rows.iloc[-1] if side == "BUY" and buy_touch else
+          sell_rows.iloc[-1] if side == "SELL" and sell_touch else None)
+    if pb is not None and side == "BUY":
+        zone_low, zone_high = float(pb.low), float(pb.ema50)
+    elif pb is not None and side == "SELL":
+        zone_low, zone_high = float(pb.ema50), float(pb.high)
+    else:
+        zone_low = zone_high = np.nan
+    zone_mid = (zone_low + zone_high) / 2.0 if pb is not None else np.nan
+    zone_valid = bool(direction and np.isfinite(zone_mid) and zone_low < zone_high and
+                       ((side == "BUY" and zone_high < market_entry) or
+                        (side == "SELL" and zone_low > market_entry)))
+    # LIMIT is suitable while its pullback zone remains reasonably reachable.
+    # Otherwise use MARKET only if the confirmed close is not excessively extended.
+    limit_distance_atr = abs(market_entry - zone_mid) / atr_m15 if zone_valid else float("inf")
+    entry_type = "LIMIT" if zone_valid and limit_distance_atr <= 2.25 else "MARKET"
+    if direction:
+        entry = zone_mid if entry_type == "LIMIT" else market_entry
+        risk_distance = 1.5 * atr_m15
+        sl = entry - direction * risk_distance
+        tp = entry + direction * 2.5 * risk_distance
+        tps = [tp, tp, tp]
+    else:
+        entry, sl, tps = market_entry, np.nan, [np.nan, np.nan, np.nan]
     trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
-    return {
-        "side": side, "score": score,
-        "grade": "A" if side in ("BUY", "SELL") else "—",
-        "risk_label": "CLASSIC RULES VALID" if side in ("BUY", "SELL") else "NO TRADE",
-        "session": "Not filtered", "market_open": True, "market_state": "MARKET OPEN",
-        "price": entry, "entry_low": entry, "entry_high": entry,
-        "sl": float(sl) if direction else np.nan, "tps": tps,
-        "rr": "1:2.50" if direction else "—", "invalidation": float(sl) if direction else np.nan,
-        "reason": "H1 trend + M15 EMA50 pullback/reclaim confirmed" if direction else "WAIT — Classic H1/M15 conditions not satisfied",
-        "checks": checks, "rsi": np.nan, "adx": np.nan,
-        "atr": atr_m15, "atr_m15": atr_m15,
-        "support_level": np.nan, "resistance_level": np.nan, "target_levels": [],
-        "trend_direction": trend_dir, "trend_15m": "—", "trend_1h": trend_dir,
-        "trend_4h": "—", "trend_1d": "—", "ema20_trend": float(h1.ema50),
-        "ema20_entry": float(x.ema50), "entry_label": "M15", "profile": "Unified",
-        "trend_label": "H1", "setup_type": "TREND" if direction else "WAIT",
-        "candle_time": a.index[-2], "signal_number": None,
-        "stop_atr_multiple": 1.5, "target_r_multiple": 2.5,
-        "exit_on_h1_ema50_cross": True,
+    checks = {
+        "H1 close beyond EMA50/EMA200 and ordered EMA50/EMA200": bull if side == "BUY" else bear if side == "SELL" else False,
+        "H1 EMA50 rising/falling (not flat)": bull if side == "BUY" else bear if side == "SELL" else False,
+        "M15 pullback touched EMA50 without close through EMA200": buy_touch if side == "BUY" else sell_touch if side == "SELL" else False,
+        "M15 completed candle crossed back over EMA50": buy_trigger if side == "BUY" else sell_trigger if side == "SELL" else False,
     }
+    return {"side":side,"score":score,"grade":"A" if direction else "—","risk_label":"CLASSIC RULES VALID" if direction else "NO TRADE",
+            "session":"Not filtered","market_open":True,"market_state":"MARKET OPEN","price":float(entry),"market_price":market_entry,
+            "entry_low":zone_low if entry_type == "LIMIT" else entry,"entry_high":zone_high if entry_type == "LIMIT" else entry,
+            "pullback_zone_low":zone_low,"pullback_zone_high":zone_high,"pullback_ema50":float(pb.ema50) if pb is not None else np.nan,
+            "entry_type":entry_type,"sl":float(sl) if direction else np.nan,"tps":tps,"rr":"1:2.50" if direction else "—",
+            "invalidation":float(sl) if direction else np.nan,"reason":f"H1 trend + M15 EMA50 pullback/reclaim; {entry_type} selected" if direction else "WAIT — Classic H1/M15 conditions not satisfied",
+            "checks":checks,"rsi":np.nan,"adx":np.nan,"atr":atr_m15,"atr_m15":atr_m15,"support_level":np.nan,"resistance_level":np.nan,"target_levels":[],
+            "trend_direction":trend_dir,"trend_15m":"—","trend_1h":trend_dir,"trend_4h":"—","trend_1d":"—",
+            "ema20_trend":float(h1.ema50),"ema20_entry":float(x.ema50),"entry_label":"M15","profile":"Unified","trend_label":"H1",
+            "setup_type":"TREND" if direction else "WAIT","candle_time":a.index[-2],"signal_number":None,"stop_atr_multiple":1.5,"target_r_multiple":2.5,
+            "exit_on_h1_ema50_cross":True,"strategy_id":"XAU_CLASSIC_H1_M15"}
 
 def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
                  entry_label="M15", trend_label="H1", profile="Unified", asset="XAU/USD"):
@@ -1064,13 +1063,28 @@ def supabase_get_entry_snapshot(signal_key):
 def calculate_limit_snapshot(signal, signal_key, created_at=None):
     """Build a LIMIT zone for legacy strategies; XAU Classic is MARKET-only."""
     if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-        market = float(signal["price"])
-        return {"signal_key": signal_key, "limit_available": False,
-                "entry_low": market, "entry_high": market, "entry_mid": market,
-                "stop_loss": float(signal["sl"]),
-                "tp1": float(signal["tps"][0]), "tp2": float(signal["tps"][1]),
-                "tp3": float(signal["tps"][2]),
-                "created_at": created_at or datetime.now(timezone.utc).isoformat()}
+        side = str(signal.get("side", "WAIT")).upper()
+        low = float(signal.get("pullback_zone_low", np.nan))
+        high = float(signal.get("pullback_zone_high", np.nan))
+        market = float(signal.get("market_price", signal["price"]))
+        atr_value = float(signal.get("atr_m15", signal.get("atr", np.nan)))
+        valid = bool(side in ("BUY", "SELL") and np.isfinite(low) and np.isfinite(high)
+                     and low < high and np.isfinite(atr_value) and atr_value > 0
+                     and ((side == "BUY" and high < market) or (side == "SELL" and low > market)))
+        if valid:
+            mid = (low + high) / 2.0
+            direction = 1 if side == "BUY" else -1
+            risk = 1.5 * atr_value
+            stop = mid - direction * risk
+            target = mid + direction * 2.5 * risk
+            return {"signal_key":signal_key,"limit_available":True,"entry_low":low,"entry_high":high,"entry_mid":mid,
+                    "stop_loss":stop,"tp1":target,"tp2":target,"tp3":target,
+                    "created_at":created_at or datetime.now(timezone.utc).isoformat()}
+        market_entry = float(signal["market_price"])
+        return {"signal_key":signal_key,"limit_available":False,"entry_low":market_entry,"entry_high":market_entry,
+                "entry_mid":market_entry,"stop_loss":float(signal["sl"]),"tp1":float(signal["tps"][0]),
+                "tp2":float(signal["tps"][1]),"tp3":float(signal["tps"][2]),
+                "created_at":created_at or datetime.now(timezone.utc).isoformat()}
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
@@ -1337,6 +1351,23 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
     if not opened_at and entry_type == "LIMIT":
+        # XAU LIMIT invalidation is checked on completed M15 candles before activation.
+        if active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15" or active_row.get("asset") == "XAU/USD":
+            later = closed_candles_after(candles, active_row.get("generated_at"))
+            side = str(active_row.get("direction", "")).upper()
+            try:
+                zl, zh = float(active_row["zone_low"]), float(active_row["zone_high"])
+                broken = ((pd.to_numeric(later["low"], errors="coerce") < zl).any() if side == "BUY"
+                          else (pd.to_numeric(later["high"], errors="coerce") > zh).any()) if not later.empty else False
+            except Exception:
+                broken = False
+            if broken:
+                supabase_update_signal(active_row["signal_key"], {
+                    "status":"INVALIDATED", "closed_at":pd.Timestamp(later.index[-1]).isoformat(),
+                    "last_review_at":now_utc.isoformat(),
+                    "last_review_reason":f"PULLBACK ZONE BROKEN — {side} LIMIT CANCELLED",
+                })
+                return None, {"state":"LIMIT_ZONE_BROKEN"}
         touch_time = find_limit_entry_touch(active_row, candles)
         if touch_time:
             if limit_entry_candle_stop_hit(active_row, candles, touch_time):
@@ -1636,9 +1667,18 @@ def choose_entry_plan(signal, limit_candidate):
     """XAU Classic uses MARKET; legacy strategies may use validated LIMIT zones."""
     market_price = float(signal["price"])
     if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-        return {"entry_type": "MARKET", "entry_price": market_price,
-                "zone_low": market_price, "zone_high": market_price,
-                "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]]}
+        market_price = float(signal.get("market_price", signal["price"]))
+        atr_value = max(float(signal.get("atr_m15", signal.get("atr", 1.0))), 1e-9)
+        if limit_candidate and limit_candidate.get("limit_available"):
+            low, high = float(limit_candidate["entry_low"]), float(limit_candidate["entry_high"])
+            midpoint = float(limit_candidate["entry_mid"])
+            distance_atr = abs(market_price - midpoint) / atr_value
+            if low < high and low <= midpoint <= high and distance_atr <= 2.25:
+                return {"entry_type":"LIMIT","entry_price":midpoint,"zone_low":low,"zone_high":high,
+                        "stop_loss":float(limit_candidate["stop_loss"]),
+                        "tps":[float(limit_candidate[k]) for k in ("tp1","tp2","tp3")]}
+        return {"entry_type":"MARKET","entry_price":market_price,"zone_low":market_price,"zone_high":market_price,
+                "stop_loss":float(signal["sl"]),"tps":[float(v) for v in signal["tps"]]}
     atr_value = max(float(signal["atr"]), 1e-9)
     if limit_candidate and limit_candidate.get("limit_available"):
         low = float(limit_candidate.get("entry_low", np.nan))
