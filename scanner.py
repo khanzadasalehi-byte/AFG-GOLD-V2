@@ -467,8 +467,8 @@ def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
         raise ValueError("Structural SL is not on the protective side of the entry.")
     return float(stop)
 
-def add_classic_indicators(frame):
-    """Calculate only the three indicators used by XAU Classic strategy."""
+def add_shared_indicators(frame):
+    """Calculate EMA50, EMA200 and ATR14 for the shared H1/M15 strategy."""
     data = frame.copy()
     data["ema50"] = ema(data["close"], 50)
     data["ema200"] = ema(data["close"], 200)
@@ -476,11 +476,11 @@ def add_classic_indicators(frame):
     return data.dropna(subset=["open", "high", "low", "close", "ema50", "ema200", "atr"]).copy()
 
 
-def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
-    """Rule-based XAU trend: H1 bias, M15 pullback/reclaim, one selected entry."""
-    a, b = add_classic_indicators(entry_df), add_classic_indicators(trend_df)
+def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
+    """Shared XAU/BTC Rule-Based Trend: H1 bias, M15 EMA50 pullback/reclaim, one selected entry."""
+    a, b = add_shared_indicators(entry_df), add_shared_indicators(trend_df)
     if len(a) < 55 or len(b) < 205:
-        raise ValueError("XAU H1/M15 strategy needs at least 205 candles on both timeframes for EMA200.")
+        raise ValueError("Shared H1/M15 strategy needs at least 205 H1 candles and 55 M15 candles for EMA calculations.")
     x, prev, h1, h1_prev = a.iloc[-2], a.iloc[-3], b.iloc[-2], b.iloc[-3]
     atr_m15 = float(x.atr)
     atr_h1 = float(h1.atr)
@@ -508,6 +508,10 @@ def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
     score = 100 if side in ("BUY", "SELL") else 0
     if score < int(min_score):
         side, score = "WAIT", 0
+    now = utc_now()
+    market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
+    if not market_open:
+        side, score = "WAIT", 0
     direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
     market_entry = float(x.close)
     limit_price = float(x.ema50)
@@ -531,7 +535,7 @@ def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
     }
     return {"side":side,"score":score,"grade":"A" if direction else "—",
             "risk_label":"CLASSIC RULES VALID" if direction else "NO TRADE",
-            "session":"Not filtered","market_open":True,"market_state":"MARKET OPEN",
+            "session":"Not filtered","market_open":market_open,"market_state":market_state,
             "price":float(entry),"market_price":market_entry,
             "entry_low":float(entry),"entry_high":float(entry),
             "pullback_zone_low":limit_price,"pullback_zone_high":limit_price,
@@ -542,18 +546,18 @@ def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
             "checks":checks,"rsi":np.nan,"adx":np.nan,"atr":atr_m15,"atr_m15":atr_m15,
             "support_level":np.nan,"resistance_level":np.nan,"target_levels":[],
             "trend_direction":trend_dir,"trend_15m":"—","trend_1h":trend_dir,
-            "trend_4h":"—","trend_1d":"—","ema20_trend":float(h1.ema50),
-            "ema20_entry":float(x.ema50),"entry_label":"M15","profile":"Unified","trend_label":"H1",
+            "trend_4h":"—","trend_1d":"—","ema50_trend":float(h1.ema50),
+            "ema50_entry":float(x.ema50),"entry_label":"M15","profile":"Unified","trend_label":"H1",
             "setup_type":"TREND" if direction else "WAIT","candle_time":a.index[-2],
             "signal_number":None,"stop_atr_multiple":2.0,"target_r_multiple":2.5,
             "exit_on_m15_ema50_cross":True,"exit_on_h1_ema50_cross":False,
-            "strategy_id":"XAU_CLASSIC_H1_M15"}
+            "strategy_id":"AFG_SHARED_H1_M15"}
 
 def build_signal(entry_df, trend_df, min_adx, min_score, asset,
                  entry_label="M15", trend_label="H1"):
-    """XAU Classic H1/M15; BTC strategy remains on its existing rules."""
-    if asset == "XAU/USD":
-        return build_xau_classic_h1_m15(entry_df, trend_df, min_score)
+    """Shared H1/M15 Rule-Based Trend for both XAU/USD and BTC/USD."""
+    if asset in ("XAU/USD", "BTC/USD"):
+        return build_shared_h1_m15(entry_df, trend_df, min_score, asset=asset)
     a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5: raise ValueError(f"Not enough {entry_label}/{trend_label} candles for EMA200.")
     x, p, trend = a.iloc[-2], a.iloc[-3], b.iloc[-2]
@@ -625,7 +629,7 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
         raise ValueError("Not enough completed candles to calculate risk from the live quote")
     direction = 1 if signal["side"] == "BUY" else -1
     signal["price"] = price
-    if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
         risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
         hard_tp = price + direction * 2.5 * risk_distance
@@ -817,9 +821,9 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
 
     if not opened_at and entry_type == "LIMIT":
         # Cancel pending XAU LIMIT if a completed H1 candle closes across H1 EMA50.
-        if active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15" or active_row.get("asset") == "XAU/USD":
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
             try:
-                h1_data = add_classic_indicators(h1_candles) if h1_candles is not None else None
+                h1_data = add_shared_indicators(h1_candles) if h1_candles is not None else None
                 h1_last = h1_data.iloc[-2] if h1_data is not None and len(h1_data) >= 3 else None
                 pending_side = str(active_row.get("direction", "")).upper()
                 h1_cancel = bool(h1_last is not None and (
@@ -834,7 +838,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                 pass
             # Reprice the pending LIMIT at the latest completed M15 EMA50 once per candle.
             try:
-                m15_data = add_classic_indicators(candles)
+                m15_data = add_shared_indicators(candles)
                 m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
                 if m15_last is not None:
                     candle_stamp = pd.Timestamp(m15_data.index[-2]).isoformat()
@@ -905,9 +909,9 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
 
         # Evaluate the M15 EMA50 trend exit after fixed SL/TP checks. If the
         # completed candle already touched SL or 2.5R TP, that price exit wins.
-        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
             try:
-                m15_data = add_classic_indicators(candles)
+                m15_data = add_shared_indicators(candles)
                 m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
                 side = str(active_row.get("direction", "")).upper()
                 crossed = bool(m15_last is not None and (
@@ -929,7 +933,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
     return active_row, "PENDING_LIMIT"
 
 def calculate_limit_snapshot(signal, signal_key, created_at):
-    if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
         side = str(signal.get("side", "WAIT")).upper()
         limit_price = float(signal.get("limit_price", signal.get("pullback_ema50", np.nan)))
         market = float(signal.get("market_price", signal["price"]))
@@ -1000,7 +1004,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
 
 def choose_entry_plan(signal, limit_row):
     market_price = float(signal["price"])
-    if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
         market_price = float(signal.get("market_price", signal["price"]))
         if limit_row and limit_row.get("limit_available"):
             price = float(limit_row["entry_mid"])
@@ -1425,7 +1429,7 @@ def evaluate_auto_timeframe(asset):
             c["_entry_data"], c["_trend_data"] = frames[entry_label], frames[trend_label]
             c["_available_frames"] = frames
             atr_value = max(float(c.get("atr", 0) or 0), 1e-12)
-            extension = abs(float(c.get("price", 0)) - float(c.get("ema20_entry", 0))) / atr_value
+            extension = abs(float(c.get("price", 0)) - float(c.get("ema50_entry", 0))) / atr_value
             c["entry_extension_atr"] = extension
             tp3_distance = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0)))
             c["trade_capacity_atr"] = tp3_distance / atr_value
