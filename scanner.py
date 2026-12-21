@@ -626,7 +626,7 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
     direction = 1 if signal["side"] == "BUY" else -1
     signal["price"] = price
     if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-        risk_distance = 1.5 * volatility
+        risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
         hard_tp = price + direction * 2.5 * risk_distance
         signal["tps"] = [hard_tp, hard_tp, hard_tp]
@@ -879,28 +879,6 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
             opened_at = active_row.get("trade_opened_at") or touch_time
 
     if opened_at:
-        # XAU exit: completed M15 candle closes across M15 EMA50 against the trade.
-        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-            try:
-                m15_data = add_classic_indicators(candles)
-                m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
-                side = str(active_row.get("direction", "")).upper()
-                crossed = bool(m15_last is not None and (
-                    (side == "BUY" and float(m15_last.close) < float(m15_last.ema50)) or
-                    (side == "SELL" and float(m15_last.close) > float(m15_last.ema50))))
-                if crossed:
-                    close_at = pd.Timestamp(m15_data.index[-2]).isoformat()
-                    reason = "EXIT — COMPLETED M15 CANDLE CLOSED ACROSS M15 EMA50"
-                    update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_at)
-                    return None, reason
-                ny_now = utc_now().astimezone(ZoneInfo("America/New_York"))
-                cutoff = ny_now.replace(hour=16, minute=30, second=0, microsecond=0)
-                if cutoff <= ny_now < cutoff.replace(hour=17, minute=0):
-                    reason = "DAILY CUTOFF — 30 MINUTES BEFORE NEW YORK ROLLOVER"
-                    update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, utc_now().isoformat())
-                    return None, reason
-            except Exception:
-                pass
         if live_quote is not None:
             try:
                 q = float(live_quote)
@@ -924,6 +902,24 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                 event["reason"], event["time"],
             )
             return None, event["reason"]
+
+        # Evaluate the M15 EMA50 trend exit after fixed SL/TP checks. If the
+        # completed candle already touched SL or 2.5R TP, that price exit wins.
+        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+            try:
+                m15_data = add_classic_indicators(candles)
+                m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
+                side = str(active_row.get("direction", "")).upper()
+                crossed = bool(m15_last is not None and (
+                    (side == "BUY" and float(m15_last.close) < float(m15_last.ema50)) or
+                    (side == "SELL" and float(m15_last.close) > float(m15_last.ema50))))
+                if crossed:
+                    close_at = pd.Timestamp(m15_data.index[-2]).isoformat()
+                    reason = "EXIT — COMPLETED M15 CANDLE CLOSED ACROSS M15 EMA50"
+                    update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_at)
+                    return None, reason
+            except Exception:
+                pass
 
     # Do not expire an active trend signal by age. Keep it active until SL, TP3,
     # or a valid opposite-direction Rule-Based Trend setup is confirmed.
