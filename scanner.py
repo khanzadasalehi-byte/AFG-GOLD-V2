@@ -1,7 +1,8 @@
 """AFG GOLD independent market scanner.
 
-Uses the same unified Rule-Based Trend Following engine as the Streamlit app:
-all timeframes M1–Monthly may trigger when projected movement is meaningful (not scalping). SL is structural with an ATR buffer; TP1/TP2/TP3 are 2R/3R/4R. Minimum score 40.
+Uses the same Rule-Based Trend Following engine as the Streamlit app:
+H1/H4 define the trend setup and M15 confirms entry. H1 targets are 2R/3R/4R;
+H4 targets are 3R/5R/6R. SL is structural with an ATR buffer. Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -17,10 +18,10 @@ TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
 ASSETS = ("XAU/USD", "BTC/USD")
 PROFILE = "Unified"
-TIMEFRAME_SPECS = (("1min","M1"),("5min","M5"),("15min","M15"),("30min","M30"),("1h","H1"),("2h","H2"),("4h","H4"),("8h","H8"),("12h","H12"),("1day","D1"),("1week","W1"),("1month","MN"))
-TRADE_TIMEFRAMES = tuple(label for _interval,label in TIMEFRAME_SPECS)
-HIGHER_CONTEXT = {"M1":"M5","M5":"M15","M15":"M30","M30":"H1","H1":"H2","H2":"H4","H4":"H8","H8":"H12","H12":"D1","D1":"W1","W1":"MN","MN":"MN"}
-MIN_SUBHOUR_TP3_H1_ATR = 1.5
+TIMEFRAME_SPECS = (("15min", "M15"), ("1h", "H1"), ("4h", "H4"))
+TRADE_TIMEFRAMES = ("H1", "H4")
+SIGNAL_TIMEFRAME_PAIRS = (("M15", "H1"), ("M15", "H4"))
+HIGHER_CONTEXT = {"H1": "M15", "H4": "M15"}
 TIMEFRAME_INTERVAL = {label: interval for interval,label in TIMEFRAME_SPECS}
 MIN_ADX = 20
 MIN_SCORE = 40
@@ -395,11 +396,11 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE):
-    """Return staged Rule-Based Trend targets at fixed risk multiples: 2R, 3R, 4R.
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE, trend_label="H1"):
+    """Calculate fixed R-multiple targets for the selected H1/H4 trend setup.
 
-    The final target is exactly 4R from entry. ATR, structure and profile do not
-    move profit targets; the stop distance alone defines R.
+    H1 + M15: 2R / 3R / 4R. H4 + M15: 3R / 5R / 6R.
+    R is always the absolute distance between the selected entry and structural SL.
     """
     entry = float(entry)
     stop = float(stop)
@@ -411,7 +412,8 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    return [entry + direction * risk * multiple for multiple in (2.0, 3.0, 4.0)]
+    multiples = (3.0, 5.0, 6.0) if str(trend_label).upper() == "H4" else (2.0, 3.0, 4.0)
+    return [entry + direction * risk * multiple for multiple in multiples]
 def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
     """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
 
@@ -505,13 +507,14 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset,
         try:
             sl=structural_stop(price,direction,volatility,a,PROFILE)
             risk=abs(price-sl); barrier=resistance if direction>0 else support; room=(barrier-price)*direction
-            if room>0 and room<2*risk: raise ValueError("Nearby market structure blocks the minimum 2R target.")
+            minimum_target_r = 3.0 if trend_label == "H4" else 2.0
+            if room>0 and room<minimum_target_r*risk: raise ValueError(f"Nearby market structure blocks the minimum {minimum_target_r:.0f}R target.")
         except ValueError as exc:
             side,score,checks,direction,sl="WAIT",0,{},0,np.nan; reason=f"WAIT — NO VALID EARLY ENTRY / STRUCTURAL SL: {exc}"
         entry_low,entry_high=price-0.10*volatility,price+0.10*volatility
     else: sl=entry_low=entry_high=np.nan; direction=0
     if side!="WAIT":
-        tps=adaptive_targets(price,sl,direction,volatility,[v for v in piv_l[-30:]+piv_h[-30:] if np.isfinite(v)],PROFILE)
+        tps=adaptive_targets(price,sl,direction,volatility,[v for v in piv_l[-30:]+piv_h[-30:] if np.isfinite(v)],PROFILE,trend_label)
         rr=format_rr(calculate_target_rrs(price,sl,tps)[2]); invalidation=sl
         grade="A+" if score>=95 else "A" if score>=85 else "B" if score>=65 else "C"
         risk_label="RULES ALIGNED" if score>=85 else "SETUP VALID"; reason="Fresh pullback and confirmed trend resumption; entry is not extended"
@@ -530,7 +533,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset,
 
 
 def apply_live_quote_to_signal(signal, quote, entry_candles):
-    """Use the same confirmed swing + 0.3 ATR SL and 2R/3R/4R targets as the site."""
+    """Use the same structural SL and selected H1/H4 R-multiple targets as the site."""
     price = float(quote)
     volatility = float(signal["atr"])
     if len(entry_candles) < 9 or not np.isfinite(volatility) or volatility <= 0:
@@ -539,7 +542,8 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
     signal["price"] = price
     signal["sl"] = structural_stop(price, direction, volatility, entry_candles)
     signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
-                                      signal.get("target_levels", ()))
+                                      signal.get("target_levels", ()), PROFILE,
+                                      signal.get("trend_label", "H1"))
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["rr"] = format_rr(target_rrs[2])
     signal["live_quote_time"] = utc_now()
@@ -806,7 +810,8 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
         else:
             targets = adaptive_targets(
                 midpoint, structural_sl, direction, atr_value,
-                signal.get("target_levels", ()),
+                signal.get("target_levels", ()), PROFILE,
+                signal.get("trend_label", "H1"),
             )
             row.update({
                 "entry_low": low, "entry_high": high, "entry_mid": midpoint,
@@ -904,7 +909,10 @@ def build_telegram_message(row):
     else:
         entry_text = format_price(entry)
     risk = abs(entry - stop)
-    rr = f"1:{abs(targets[1] - entry) / risk:.2f}" if risk > 0 else "—"
+    rr = " | ".join(
+        f"TP{i+1} 1:{abs(float(targets[i]) - entry) / risk:.0f}"
+        for i in range(3)
+    ) if risk > 0 else "—"
     asset_label = "GOLD" if asset == "XAU/USD" else "BTC"
     generated = pd.Timestamp(row["generated_at"])
     if generated.tzinfo is None:
@@ -926,8 +934,8 @@ def build_telegram_message(row):
         "",
         f"Score: {int(round(float(row['score'])))}/100 | Grade: {row.get('grade') or '—'}",
         f"Session: {row.get('session') or '—'} | R:R: {rr}",
-        f"Selected entry timeframe: {row.get('entry_timeframe') or '—'}",
-        f"Trend context timeframe: {row.get('trend_timeframe') or '—'}",
+        f"Trend Timeframe: {row.get('trend_timeframe') or '—'}",
+        f"Entry Confirmation: {row.get('entry_timeframe') or '—'}",
         "",
         "Signal remains active until a new valid strategy setup replaces it.",
         "Not financial advice. Verify price and risk before trading.",
@@ -1105,20 +1113,9 @@ def should_replace(active_row, candidate):
 
 
 def has_meaningful_non_scalping_capacity(signal, frames):
-    """Allow lower-TF entries only when TP3 spans at least 1.5 H1 ATR."""
-    if signal.get("entry_label") not in ("M1", "M5", "M15", "M30"):
-        return True
-    if not isinstance(frames, dict) or "H1" not in frames:
-        return False
-    h1 = add_indicators(frames["H1"])
-    if len(h1) < 2:
-        return False
-    h1_atr = float(h1.iloc[-2].atr)
-    tp3 = (signal.get("tps") or [None, None, None])[2]
-    price = float(signal.get("price", 0) or 0)
-    if tp3 is None or not np.isfinite(h1_atr) or h1_atr <= 0:
-        return False
-    return abs(float(tp3) - price) >= MIN_SUBHOUR_TP3_H1_ATR * h1_atr
+    """Validate M15 confirmation is attached to an H1 or H4 trend setup."""
+    # M15 is a confirmation timeframe, not an independent scalping signal.
+    return signal.get("entry_label") == "M15" and signal.get("trend_label") in ("H1", "H4")
 
 
 def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
@@ -1217,7 +1214,7 @@ def deliver_recent_active_signals():
 
 
 def evaluate_auto_timeframe(asset):
-    """Scan every interval; accept sub-hour entries only with meaningful hourly movement capacity."""
+    """Evaluate only H1/H4 trend setups with M15 entry confirmation."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
@@ -1230,14 +1227,7 @@ def evaluate_auto_timeframe(asset):
             if isinstance(exc, TwelveDataRateLimit):
                 raise
     candidates = []
-    h1_atr_reference = None
-    if "H1" in frames:
-        try:
-            h1_atr_reference = float(add_indicators(frames["H1"]).iloc[-2].atr)
-        except Exception:
-            h1_atr_reference = None
-    for entry_label in TRADE_TIMEFRAMES:
-        trend_label = HIGHER_CONTEXT[entry_label]
+    for entry_label, trend_label in SIGNAL_TIMEFRAME_PAIRS:
         if entry_label not in frames or trend_label not in frames:
             continue
         try:
@@ -1249,25 +1239,17 @@ def evaluate_auto_timeframe(asset):
             extension = abs(float(c.get("price", 0)) - float(c.get("ema20_entry", 0))) / atr_value
             c["entry_extension_atr"] = extension
             tp3_distance = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0)))
-            if entry_label in ("M1", "M5", "M15", "M30") and c.get("side") in ("BUY", "SELL"):
-                if h1_atr_reference is None or not np.isfinite(h1_atr_reference) or h1_atr_reference <= 0 or tp3_distance < MIN_SUBHOUR_TP3_H1_ATR * h1_atr_reference:
-                    c.update({"side":"WAIT", "score":0, "grade":"—", "risk_label":"NO TRADE",
-                              "tps":[np.nan,np.nan,np.nan], "rr":"—", "setup_type":"WAIT",
-                              "reason":"WAIT — lower-timeframe setup lacks sufficient non-scalping movement capacity"})
-            capacity = tp3_distance / atr_value
-            capacity_h1 = (tp3_distance / h1_atr_reference) if h1_atr_reference and h1_atr_reference > 0 else 0.0
-            c["trade_capacity_atr"] = capacity
-            c["trade_capacity_h1_atr"] = capacity_h1
+            c["trade_capacity_atr"] = tp3_distance / atr_value
             candle_stamp = pd.Timestamp(c.get("candle_time")).timestamp() if c.get("candle_time") is not None else 0.0
-            # Compare opportunity quality and expected movement, not timeframe identity.
-            c["opportunity_rank"] = (int(c.get("score", 0)), capacity_h1, -extension, candle_stamp)
+            c["opportunity_rank"] = (int(c.get("score", 0)), -extension,
+                                      1 if trend_label == "H4" else 0, candle_stamp)
             candidates.append(c)
         except Exception as exc:
             failures.append(f"{entry_label}/{trend_label}: {exc}")
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     selected = max(valid, key=lambda c: c["opportunity_rank"]) if valid else (candidates[0] if candidates else None)
     if selected is None:
-        raise RuntimeError("No usable meaningful non-scalping timeframe setup. " + " | ".join(failures))
+        raise RuntimeError("No usable H1/H4 trend setup with M15 confirmation. " + " | ".join(failures))
     selected["candidate_count"] = len(valid)
     selected["candidate_failures"] = failures
     selected["scanned_timeframes"] = list(frames.keys())
@@ -1282,7 +1264,7 @@ def main():
             market_data[asset] = evaluate_auto_timeframe(asset)
             chosen = market_data[asset]
             if chosen.get("side") in ("BUY", "SELL"):
-                print(f"{asset}: all-timeframe scan (M1–Monthly), meaningful-move filter active; valid setup={chosen['candidate_count'] == 1}")
+                print(f"{asset}: H1/H4 trend scan with M15 entry confirmation; valid candidates={chosen['candidate_count']}")
             else:
                 print(f"{asset}: no valid early setup on available timeframe pairs")
         except TwelveDataRateLimit as exc:
