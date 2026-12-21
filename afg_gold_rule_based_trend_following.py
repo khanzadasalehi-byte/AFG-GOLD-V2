@@ -194,10 +194,17 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     direction = 1 if signal["side"] == "BUY" else -1
     profile = signal.get("profile", "Unified")
     signal["price"] = price
-    signal["sl"] = structural_stop(price, direction, volatility, entry_candles, profile)
-    signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
-                                      signal.get("target_levels", ()), profile,
-                                      signal.get("trend_label", "H1"))
+    if signal.get("asset") == "XAU/USD" or signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+        risk_distance = 1.5 * volatility
+        signal["sl"] = price - direction * risk_distance
+        hard_tp = price + direction * 2.5 * risk_distance
+        signal["tps"] = [hard_tp, hard_tp, hard_tp]
+        signal["rr"] = "1:2.50"
+    else:
+        signal["sl"] = structural_stop(price, direction, volatility, entry_candles, profile)
+        signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
+                                          signal.get("target_levels", ()), profile,
+                                          signal.get("trend_label", "H1"))
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["target_rrs"] = target_rrs
     signal["rr"] = format_rr(target_rrs[2])
@@ -266,16 +273,16 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-# Only H1/H4 trend setups are eligible; M15 is entry confirmation only.
-TIMEFRAME_SPECS = (("15min", "M15"), ("1h", "H1"), ("4h", "H4"))
-TRADE_TIMEFRAMES = ("H1", "H4")
-SIGNAL_TIMEFRAME_PAIRS = (("M15", "H1"), ("M15", "H4"))
-HIGHER_CONTEXT = {"H1": "M15", "H4": "M15"}
+# H1 trend setup only; M15 is its entry confirmation. H4 is intentionally disabled.
+TIMEFRAME_SPECS = (("15min", "M15"), ("1h", "H1"))
+TRADE_TIMEFRAMES = ("H1",)
+SIGNAL_TIMEFRAME_PAIRS = (("M15", "H1"),)
+HIGHER_CONTEXT = {"H1": "M15"}
 TIMEFRAME_INTERVAL = {label: interval for interval, label in TIMEFRAME_SPECS}
-PROFILE_TIMEFRAMES = {name: {"pairs": (("15min", "1h", "M15", "H1"), ("15min", "4h", "M15", "H4"))} for name in ("Scalping", "Intraday", "Swing", "Unified")}
+PROFILE_TIMEFRAMES = {name: {"pairs": (("15min", "1h", "M15", "H1"),)} for name in ("Scalping", "Intraday", "Swing", "Unified")}
 
 def load_profile_candles(api_key, profile, symbol):
-    """Load only M15 confirmation candles and H1/H4 trend candles."""
+    """Load only M15 confirmation candles and H1 trend candles; H4 is disabled."""
     frames = {}
     failures = []
     for interval, label in TIMEFRAME_SPECS:
@@ -294,13 +301,92 @@ def load_profile_candles(api_key, profile, symbol):
     context = frames.get("H4") if "H4" in frames else base
     return base, context, {"frames": frames, "pairs": PROFILE_TIMEFRAMES[profile]["pairs"], "failures": failures}
 
+
+def add_classic_indicators(frame):
+    """Calculate only the three indicators used by XAU Classic strategy."""
+    data = frame.copy()
+    data["ema50"] = ema(data["close"], 50)
+    data["ema200"] = ema(data["close"], 200)
+    data["atr"] = atr(data, 14)
+    return data.dropna(subset=["open", "high", "low", "close", "ema50", "ema200", "atr"]).copy()
+
+
+def build_xau_classic_h1_m15(entry_df, trend_df, min_score=40):
+    """XAUUSD Classic Trend-Following: H1 trend + M15 pullback/reclaim.
+
+    The last row is treated as the still-forming candle; all decisions use
+    completed candles only. No session-time or rollover filter is applied.
+    """
+    a, b = add_classic_indicators(entry_df), add_classic_indicators(trend_df)
+    if len(a) < 20 or len(b) < 205:
+        raise ValueError("XAU Classic strategy needs 20 M15 and 205 H1 candles.")
+    # Last completed candles; the final row is presumed to be forming.
+    x = a.iloc[-2]
+    h1 = b.iloc[-2]
+    h1_prev = b.iloc[-3]
+    if not np.isfinite(float(x.atr)) or float(x.atr) <= 0:
+        raise ValueError("M15 ATR(14) is unavailable.")
+
+    bull = bool(h1.close > h1.ema50 and h1.close > h1.ema200
+                and h1.ema50 > h1.ema200 and h1.ema50 > h1_prev.ema50)
+    bear = bool(h1.close < h1.ema50 and h1.close < h1.ema200
+                and h1.ema50 < h1.ema200 and h1.ema50 < h1_prev.ema50)
+
+    # A pullback must precede the reclaim candle, within the previous 8 closed M15 candles.
+    prior = a.iloc[-10:-2]
+    buy_touch = bool(((prior.low <= prior.ema50) & (prior.close >= prior.ema200)).any()) if len(prior) else False
+    sell_touch = bool(((prior.high >= prior.ema50) & (prior.close <= prior.ema200)).any()) if len(prior) else False
+    buy_trigger = bool(x.close > x.ema50)
+    sell_trigger = bool(x.close < x.ema50)
+    buy_valid = bull and buy_touch and buy_trigger
+    sell_valid = bear and sell_touch and sell_trigger
+    side = "BUY" if buy_valid and not sell_valid else "SELL" if sell_valid and not buy_valid else "WAIT"
+    score = 100 if side in ("BUY", "SELL") else 0
+    if score < int(min_score):
+        side, score = "WAIT", 0
+
+    entry = float(x.close)
+    atr_m15 = float(x.atr)
+    direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
+    sl = entry - direction * 1.5 * atr_m15 if direction else np.nan
+    risk = abs(entry - sl) if direction else np.nan
+    hard_tp = entry + direction * 2.5 * risk if direction else np.nan
+    # Legacy storage/UI has three TP columns. All three point to the same single
+    # hard-exit level; it is one full-exit target, not a scale-out ladder.
+    tps = [hard_tp, hard_tp, hard_tp] if direction else [np.nan, np.nan, np.nan]
+    checks = {
+        "H1 close on correct side of EMA50 and EMA200": bull if side == "BUY" else bear if side == "SELL" else False,
+        "H1 EMA50/EMA200 ordered and EMA50 sloping": bull if side == "BUY" else bear if side == "SELL" else False,
+        "M15 pullback touched EMA50 without closing through EMA200": buy_touch if side == "BUY" else sell_touch if side == "SELL" else False,
+        "M15 completed candle reclaimed EMA50": buy_trigger if side == "BUY" else sell_trigger if side == "SELL" else False,
+    }
+    trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
+    return {
+        "side": side, "score": score,
+        "grade": "A" if side in ("BUY", "SELL") else "—",
+        "risk_label": "CLASSIC RULES VALID" if side in ("BUY", "SELL") else "NO TRADE",
+        "session": "Not filtered", "market_open": True, "market_state": "MARKET OPEN",
+        "price": entry, "entry_low": entry, "entry_high": entry,
+        "sl": float(sl) if direction else np.nan, "tps": tps,
+        "rr": "1:2.50" if direction else "—", "invalidation": float(sl) if direction else np.nan,
+        "reason": "H1 trend + M15 EMA50 pullback/reclaim confirmed" if direction else "WAIT — Classic H1/M15 conditions not satisfied",
+        "checks": checks, "rsi": np.nan, "adx": np.nan,
+        "atr": atr_m15, "atr_m15": atr_m15,
+        "support_level": np.nan, "resistance_level": np.nan, "target_levels": [],
+        "trend_direction": trend_dir, "trend_15m": "—", "trend_1h": trend_dir,
+        "trend_4h": "—", "trend_1d": "—", "ema20_trend": float(h1.ema50),
+        "ema20_entry": float(x.ema50), "entry_label": "M15", "profile": "Unified",
+        "trend_label": "H1", "setup_type": "TREND" if direction else "WAIT",
+        "candle_time": a.index[-2], "signal_number": None,
+        "stop_atr_multiple": 1.5, "target_r_multiple": 2.5,
+        "exit_on_h1_ema50_cross": True,
+    }
+
 def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
                  entry_label="M15", trend_label="H1", profile="Unified", asset="XAU/USD"):
-    """Pure Rule-Based Trend: aligned trend, fresh pullback, and early resumption.
-
-    EMA structure is the trend definition. ADX/RSI are diagnostics only, not gates.
-    A setup is rejected if price is already extended from the entry EMA.
-    """
+    """Rule-Based Trend engine. XAU uses the dedicated Classic H1/M15 rules; BTC is unchanged."""
+    if asset == "XAU/USD":
+        return build_xau_classic_h1_m15(entry_df, trend_df, min_score)
     a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5:
         raise ValueError(f"Not enough {entry_label}/{trend_label} candles for EMA200.")
@@ -415,6 +501,9 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
         entry_df, trend_df, min_adx, min_score, use_session,
         entry_label, trend_label, profile, asset
     )
+    signal["asset"] = asset
+    if asset == "XAU/USD":
+        signal["strategy_id"] = "XAU_CLASSIC_H1_M15"
     signal["limit_reference_buy"] = np.nan
     signal["limit_reference_sell"] = np.nan
     signal["entry_label"] = entry_label
@@ -429,7 +518,7 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Evaluate H1 and H4 trend setups, each confirmed by M15."""
+    """Evaluate only the H1 trend setup confirmed by M15."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
@@ -474,9 +563,9 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     return selected
 
 def has_meaningful_non_scalping_capacity(signal, frames):
-    """Validate that the selected pair is H1/H4 trend with M15 confirmation."""
+    """Validate that only H1 trend with M15 confirmation is selected."""
     # M15 is a confirmation timeframe, not an independent scalping signal.
-    return signal.get("entry_label") == "M15" and signal.get("trend_label") in ("H1", "H4")
+    return signal.get("entry_label") == "M15" and signal.get("trend_label") == "H1"
 
 
 def timeframe_direction(frame, label):
@@ -973,7 +1062,15 @@ def supabase_get_entry_snapshot(signal_key):
     return rows[0] if rows else None
 
 def calculate_limit_snapshot(signal, signal_key, created_at=None):
-    """Build a two-price LIMIT zone from completed-candle structure; derive SL/TP from its midpoint."""
+    """Build a LIMIT zone for legacy strategies; XAU Classic is MARKET-only."""
+    if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+        market = float(signal["price"])
+        return {"signal_key": signal_key, "limit_available": False,
+                "entry_low": market, "entry_high": market, "entry_mid": market,
+                "stop_loss": float(signal["sl"]),
+                "tp1": float(signal["tps"][0]), "tp2": float(signal["tps"][1]),
+                "tp3": float(signal["tps"][2]),
+                "created_at": created_at or datetime.now(timezone.utc).isoformat()}
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
@@ -1230,7 +1327,7 @@ def profile_validity_minutes(profile):
     return 100 * 365 * 24 * 60
 
 
-def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None):
+def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidate_signal=None, h1_candles=None):
     """Persist target milestones and terminal results before replacing an old signal."""
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
     opened_at = active_row.get("trade_opened_at")
@@ -1254,6 +1351,27 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
 
     milestones = _saved_target_milestones(active_row)
     if opened_at:
+        # XAU Classic early exit: a completed H1 close across H1 EMA50 against the trade.
+        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+            try:
+                h1_data = add_classic_indicators(h1_candles) if h1_candles is not None else None
+                h1_last = h1_data.iloc[-2] if h1_data is not None and len(h1_data) >= 3 else None
+                active_side = str(active_row.get("direction", "")).upper()
+                crossed = bool(h1_last is not None and (
+                    (active_side == "BUY" and float(h1_last.close) < float(h1_last.ema50)) or
+                    (active_side == "SELL" and float(h1_last.close) > float(h1_last.ema50))))
+                if crossed:
+                    close_at = pd.Timestamp(h1_data.index[-2]).isoformat()
+                    reason = _compose_signal_review(milestones, "EARLY EXIT — COMPLETED H1 CANDLE CLOSED ACROSS EMA50")
+                    supabase_update_signal(active_row["signal_key"], {
+                        "status": "INVALIDATED", "closed_at": close_at,
+                        "last_review_at": now_utc.isoformat(), "last_review_reason": reason,
+                    })
+                    return None, {"state": "H1_EMA50_EARLY_EXIT", "reason": reason,
+                                  "previous_direction": active_side}
+            except Exception:
+                # Fail closed for this extra exit check; standard SL/TP monitoring continues.
+                pass
         newly_reached, candle_terminal = trade_progress_event(active_row, candles)
         milestones = list(dict.fromkeys(milestones + newly_reached))
 
@@ -1515,8 +1633,12 @@ def telegram_outbox_send(signal_key, message):
         return False, f"UNKNOWN: {exc}"
 
 def choose_entry_plan(signal, limit_candidate):
-    """Prefer a real structural LIMIT zone; use MARKET only when no valid zone exists."""
+    """XAU Classic uses MARKET; legacy strategies may use validated LIMIT zones."""
     market_price = float(signal["price"])
+    if signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+        return {"entry_type": "MARKET", "entry_price": market_price,
+                "zone_low": market_price, "zone_high": market_price,
+                "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]]}
     atr_value = max(float(signal["atr"]), 1e-9)
     if limit_candidate and limit_candidate.get("limit_available"):
         low = float(limit_candidate.get("entry_low", np.nan))
@@ -1662,7 +1784,7 @@ profile = "Unified"  # one unified strategy stream per asset
 # ADX and RSI are displayed as diagnostics only; neither is a mandatory signal gate.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: UNIFIED — H1/H4 trend setups with M15 entry confirmation.")
+st.sidebar.caption("Trading profile: UNIFIED — H1 trend setup with M15 entry confirmation.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1670,15 +1792,15 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("Only H1/H4 trend setups are eligible. M15 is used only to confirm entry; it never generates an independent signal.")
+st.sidebar.caption("Only H1 trend setup is eligible. M15 is used only to confirm entry; it never generates an independent signal. H4 is disabled.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"H1/H4 trend scan with M15 confirmation · minimum score {min_score}/100.")
+st.sidebar.caption(f"H1 trend scan with M15 confirmation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
-st.sidebar.caption("Risk settings are rule-based. No account balance is requested.")
+st.sidebar.caption("XAU Classic: SL = 1.5 × M15 ATR(14); hard TP = 2.5R; intended risk = 1%.")
 refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
 if refresh:
     # Rerun the UI without forcing six immediate API requests.
@@ -1857,7 +1979,10 @@ if supabase_ready():
                     "active signal was left unchanged."
                 )
             market_is_open_now = bool(signal.get("market_open", False))
-            managed_row, lifecycle_state = manage_active_signal(active_row, active_entry_data, now_utc, live_quote=live_quote, candidate_signal=signal)
+            managed_row, lifecycle_state = manage_active_signal(
+                active_row, active_entry_data, now_utc, live_quote=live_quote,
+                candidate_signal=signal, h1_candles=_xau_frames.get("H1")
+            )
             if managed_row is None:
                 _decision_due = True
                 st.session_state["_afg_last_decision_review"] = now_utc
@@ -2211,7 +2336,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption(("Selected setup: H1/H4 trend with M15 confirmation. " if signal.get("side") in ("BUY", "SELL") else "Evaluating H1/H4 with M15 confirmation; no valid setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
+    st.caption(("Selected setup: H1 trend with M15 confirmation. " if signal.get("side") in ("BUY", "SELL") else "Evaluating H1 with M15 confirmation; no valid setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
