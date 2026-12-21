@@ -195,7 +195,7 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     profile = signal.get("profile", "Unified")
     signal["price"] = price
     if signal.get("asset") == "XAU/USD" or signal.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-        risk_distance = 1.5 * volatility
+        risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
         hard_tp = price + direction * 2.5 * risk_distance
         signal["tps"] = [hard_tp, hard_tp, hard_tp]
@@ -1418,35 +1418,6 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
 
     milestones = _saved_target_milestones(active_row)
     if opened_at:
-        # XAU exit: M15 completed close across M15 EMA50 against the position.
-        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
-            try:
-                m15_data = add_classic_indicators(candles)
-                m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
-                active_side = str(active_row.get("direction", "")).upper()
-                crossed = bool(m15_last is not None and (
-                    (active_side == "BUY" and float(m15_last.close) < float(m15_last.ema50)) or
-                    (active_side == "SELL" and float(m15_last.close) > float(m15_last.ema50))))
-                if crossed:
-                    close_at = pd.Timestamp(m15_data.index[-2]).isoformat()
-                    reason = _compose_signal_review(milestones, "EXIT — COMPLETED M15 CANDLE CLOSED ACROSS M15 EMA50")
-                    supabase_update_signal(active_row["signal_key"], {
-                        "status":"INVALIDATED", "closed_at":close_at,
-                        "last_review_at":now_utc.isoformat(), "last_review_reason":reason,
-                    })
-                    return None, {"state":"M15_EMA50_EXIT", "reason":reason}
-                # Daily XAU rollover is 17:00 New York time; close at 16:30 NY.
-                ny_now = now_utc.astimezone(ZoneInfo("America/New_York"))
-                cutoff = ny_now.replace(hour=16, minute=30, second=0, microsecond=0)
-                if cutoff <= ny_now < cutoff.replace(hour=17, minute=0):
-                    reason = _compose_signal_review(milestones, "DAILY CUTOFF — 30 MINUTES BEFORE NEW YORK ROLLOVER")
-                    supabase_update_signal(active_row["signal_key"], {
-                        "status":"INVALIDATED", "closed_at":now_utc.isoformat(),
-                        "last_review_at":now_utc.isoformat(), "last_review_reason":reason,
-                    })
-                    return None, {"state":"DAILY_ROLLOVER_EXIT", "reason":reason}
-            except Exception:
-                pass
         newly_reached, candle_terminal = trade_progress_event(active_row, candles)
         milestones = list(dict.fromkeys(milestones + newly_reached))
 
@@ -1479,6 +1450,27 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             })
             return None, {"state": "LIVE_STOP_LOSS_HIT", "reason": reason,
                         "previous_direction": str(active_row.get("direction", "")).upper()}
+
+        # Trend exit is evaluated after SL/TP checks: completed-candle EMA50 exit
+        # closes any trade that has not already hit its fixed 1:2.5 target or SL.
+        if active_row.get("asset") == "XAU/USD" or active_row.get("strategy_id") == "XAU_CLASSIC_H1_M15":
+            try:
+                m15_data = add_classic_indicators(candles)
+                m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
+                active_side = str(active_row.get("direction", "")).upper()
+                crossed = bool(m15_last is not None and (
+                    (active_side == "BUY" and float(m15_last.close) < float(m15_last.ema50)) or
+                    (active_side == "SELL" and float(m15_last.close) > float(m15_last.ema50))))
+                if crossed:
+                    close_at = pd.Timestamp(m15_data.index[-2]).isoformat()
+                    reason = _compose_signal_review(milestones, "EXIT — COMPLETED M15 CANDLE CLOSED ACROSS M15 EMA50")
+                    supabase_update_signal(active_row["signal_key"], {
+                        "status":"INVALIDATED", "closed_at":close_at,
+                        "last_review_at":now_utc.isoformat(), "last_review_reason":reason,
+                    })
+                    return None, {"state":"M15_EMA50_EXIT", "reason":reason}
+            except Exception:
+                pass
 
         # Persist newly reached partial targets even while the trade remains open.
         old_milestones = _saved_target_milestones(active_row)
