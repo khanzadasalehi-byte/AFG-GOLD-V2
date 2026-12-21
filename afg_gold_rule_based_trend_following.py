@@ -114,11 +114,11 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile="Unified"):
-    """Return staged Rule-Based Trend targets at fixed risk multiples: 2R, 3R, 4R.
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile="Unified", trend_label="H1"):
+    """Calculate fixed R-multiple targets for the selected H1/H4 trend setup.
 
-    The final target is exactly 4R from entry. ATR, structure and profile do not
-    move profit targets; the stop distance alone defines R.
+    H1 + M15: 2R / 3R / 4R. H4 + M15: 3R / 5R / 6R.
+    R is always the absolute distance between the selected entry and structural SL.
     """
     entry = float(entry)
     stop = float(stop)
@@ -130,7 +130,8 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    return [entry + direction * risk * multiple for multiple in (2.0, 3.0, 4.0)]
+    multiples = (3.0, 5.0, 6.0) if str(trend_label).upper() == "H4" else (2.0, 3.0, 4.0)
+    return [entry + direction * risk * multiple for multiple in multiples]
 
 def structural_stop(entry, direction, atr_value, candles, profile="Unified"):
     """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
@@ -195,7 +196,8 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     signal["price"] = price
     signal["sl"] = structural_stop(price, direction, volatility, entry_candles, profile)
     signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
-                                      signal.get("target_levels", ()), profile)
+                                      signal.get("target_levels", ()), profile,
+                                      signal.get("trend_label", "H1"))
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["target_rrs"] = target_rrs
     signal["rr"] = format_rr(target_rrs[2])
@@ -264,28 +266,16 @@ def make_signal_key(profile, side, candle_time, asset="XAU/USD", publication_tim
     raw = f"{asset}|{profile}|{side}|{candle_stamp}|{publication_stamp}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-# Every supported interval from M1 through Monthly may identify an entry.
-# No timeframe receives a ranking bonus or fixed priority.
-TIMEFRAME_SPECS = (
-    ("1min", "M1"), ("5min", "M5"), ("15min", "M15"), ("30min", "M30"),
-    ("1h", "H1"), ("2h", "H2"), ("4h", "H4"), ("8h", "H8"),
-    ("12h", "H12"), ("1day", "D1"), ("1week", "W1"), ("1month", "MN"),
-)
-TRADE_TIMEFRAMES = tuple(label for _interval, label in TIMEFRAME_SPECS)
-HIGHER_CONTEXT = {
-    "M1":"M5", "M5":"M15", "M15":"M30", "M30":"H1",
-    "H1":"H2", "H2":"H4", "H4":"H8", "H8":"H12",
-    "H12":"D1", "D1":"W1", "W1":"MN", "MN":"MN",
-}
-# Sub-hour entries are allowed only when their projected TP3 distance is
-# large enough to exceed ordinary hourly noise; this filters scalping without
-# banning lower-timeframe early entries.
-MIN_SUBHOUR_TP3_H1_ATR = 1.5
-TIMEFRAME_INTERVAL = dict((label, interval) for interval, label in TIMEFRAME_SPECS)
-PROFILE_TIMEFRAMES = {name: {"pairs": tuple((TIMEFRAME_INTERVAL[t], TIMEFRAME_INTERVAL[HIGHER_CONTEXT[t]], t, HIGHER_CONTEXT[t]) for t in TRADE_TIMEFRAMES)} for name in ("Scalping", "Intraday", "Swing", "Unified")}
+# Only H1/H4 trend setups are eligible; M15 is entry confirmation only.
+TIMEFRAME_SPECS = (("15min", "M15"), ("1h", "H1"), ("4h", "H4"))
+TRADE_TIMEFRAMES = ("H1", "H4")
+SIGNAL_TIMEFRAME_PAIRS = (("M15", "H1"), ("M15", "H4"))
+HIGHER_CONTEXT = {"H1": "M15", "H4": "M15"}
+TIMEFRAME_INTERVAL = {label: interval for interval, label in TIMEFRAME_SPECS}
+PROFILE_TIMEFRAMES = {name: {"pairs": (("15min", "1h", "M15", "H1"), ("15min", "4h", "M15", "H4"))} for name in ("Scalping", "Intraday", "Swing", "Unified")}
 
 def load_profile_candles(api_key, profile, symbol):
-    """Load every supported interval; every interval may produce a candidate."""
+    """Load only M15 confirmation candles and H1/H4 trend candles."""
     frames = {}
     failures = []
     for interval, label in TIMEFRAME_SPECS:
@@ -301,7 +291,7 @@ def load_profile_candles(api_key, profile, symbol):
         raise RuntimeError("No timeframe data available. " + " | ".join(failures))
     # Compatibility return values; actual selection is performed by the evaluator.
     base = frames.get("H1") if "H1" in frames else next(iter(frames.values()))
-    context = frames.get("H2") if "H2" in frames else (frames.get("H4") if "H4" in frames else base)
+    context = frames.get("H4") if "H4" in frames else base
     return base, context, {"frames": frames, "pairs": PROFILE_TIMEFRAMES[profile]["pairs"], "failures": failures}
 
 def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
@@ -369,11 +359,12 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         try:
             sl = structural_stop(price, direction, volatility, a, profile)
             risk = abs(price - sl)
-            # Do not enter when a nearby opposing swing blocks the first 2R target.
+            # Require enough structural room for the first target of this trend TF.
             barrier = resistance_level if direction > 0 else support_level
             room = (barrier - price) * direction
-            if room > 0 and room < 2.0 * risk:
-                raise ValueError("Nearby market structure blocks the minimum 2R target.")
+            minimum_target_r = 3.0 if trend_label == "H4" else 2.0
+            if room > 0 and room < minimum_target_r * risk:
+                raise ValueError(f"Nearby market structure blocks the minimum {minimum_target_r:.0f}R target.")
         except ValueError as stop_error:
             side, score, checks, direction, sl = "WAIT", 0, {}, 0, np.nan
             reason = f"WAIT — NO VALID EARLY ENTRY / STRUCTURAL SL: {stop_error}"
@@ -383,7 +374,8 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
         direction = 0
     if side != "WAIT":
         tps = adaptive_targets(price, sl, direction, volatility,
-                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)], profile)
+                               [v for v in (pivot_lows[-30:] + pivot_highs[-30:]) if np.isfinite(v)], profile,
+                               trend_label)
         rr_values = calculate_target_rrs(price, sl, tps)
         rr_text, invalidation = format_rr(rr_values[2]), sl
         grade = "A+" if score >= 95 else "A" if score >= 85 else "B" if score >= 65 else "C"
@@ -415,7 +407,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
 
 def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
                                  use_session, profile="Unified", asset="XAU/USD",
-                                 entry_label="1M", trend_label="15M"):
+                                 entry_label="M15", trend_label="H1"):
     """Run the single Rule-Based Trend engine on the selected profile pair."""
     if min(len(entry_df), len(trend_df)) < 40:
         raise ValueError(f"Rule-Based Trend Following needs sufficient {entry_label}/{trend_label} candles.")
@@ -437,7 +429,7 @@ def build_rule_based_trend_signal(entry_df, trend_df, min_adx, min_score,
 
 
 def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session=False):
-    """Scan every interval and choose the best meaningful non-scalping opportunity."""
+    """Evaluate H1 and H4 trend setups, each confirmed by M15."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
@@ -448,14 +440,7 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
         except Exception as exc:
             failures.append(f"{label}: {exc}")
     candidates = []
-    h1_atr_reference = None
-    if "H1" in frames:
-        try:
-            h1_atr_reference = float(add_indicators(frames["H1"]).iloc[-2].atr)
-        except Exception:
-            h1_atr_reference = None
-    for entry_label in TRADE_TIMEFRAMES:
-        trend_label = HIGHER_CONTEXT[entry_label]
+    for entry_label, trend_label in SIGNAL_TIMEFRAME_PAIRS:
         if entry_label not in frames or trend_label not in frames:
             continue
         try:
@@ -466,23 +451,14 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
             c["_tf_config"] = {"entry_interval": TIMEFRAME_INTERVAL[entry_label],
                 "trend_interval": TIMEFRAME_INTERVAL[trend_label], "entry_label": entry_label,
                 "trend_label": trend_label, "entry_output": 300, "trend_output": 300}
-            # Rank setup quality only; never use timeframe identity as a tie-breaker.
             atr_value = max(float(c.get("atr", 0) or 0), 1e-12)
             extension = abs(float(c.get("price", 0)) - float(c.get("ema20_entry", 0))) / atr_value
             c["entry_extension_atr"] = extension
             tp3_distance = abs(float((c.get("tps") or [0, 0, 0])[2]) - float(c.get("price", 0)))
-            if entry_label in ("M1", "M5", "M15", "M30") and c.get("side") in ("BUY", "SELL"):
-                if h1_atr_reference is None or not np.isfinite(h1_atr_reference) or h1_atr_reference <= 0 or tp3_distance < MIN_SUBHOUR_TP3_H1_ATR * h1_atr_reference:
-                    c.update({"side":"WAIT", "score":0, "grade":"—", "risk_label":"NO TRADE",
-                              "tps":[np.nan,np.nan,np.nan], "rr":"—", "setup_type":"WAIT",
-                              "reason":"WAIT — lower-timeframe setup lacks sufficient non-scalping movement capacity"})
-            capacity = tp3_distance / atr_value
-            capacity_h1 = (tp3_distance / h1_atr_reference) if h1_atr_reference and h1_atr_reference > 0 else 0.0
-            c["trade_capacity_atr"] = capacity
-            c["trade_capacity_h1_atr"] = capacity_h1
-            candle_stamp = pd.Timestamp(c.get("candle_time")).timestamp() if c.get("candle_time") is not None else 0.0
-            # Compare opportunity quality and expected movement, not timeframe identity.
-            c["opportunity_rank"] = (int(c.get("score", 0)), capacity_h1, -extension, candle_stamp)
+            c["trade_capacity_atr"] = tp3_distance / atr_value
+            c["opportunity_rank"] = (int(c.get("score", 0)), -extension,
+                                      1 if trend_label == "H4" else 0,
+                                      pd.Timestamp(c.get("candle_time")).timestamp() if c.get("candle_time") is not None else 0.0)
             candidates.append(c)
         except Exception as exc:
             failures.append(f"{entry_label}/{trend_label}: {exc}")
@@ -498,20 +474,9 @@ def evaluate_best_rule_based_candidate(api_key, asset, min_score=40, use_session
     return selected
 
 def has_meaningful_non_scalping_capacity(signal, frames):
-    """Require sub-hour TP3 distance to exceed 1.5 times the current H1 ATR."""
-    if signal.get("entry_label") not in ("M1", "M5", "M15", "M30"):
-        return True
-    if not isinstance(frames, dict) or "H1" not in frames:
-        return False
-    h1 = add_indicators(frames["H1"])
-    if len(h1) < 2:
-        return False
-    h1_atr = float(h1.iloc[-2].atr)
-    tp3 = (signal.get("tps") or [None, None, None])[2]
-    price = float(signal.get("price", 0) or 0)
-    if tp3 is None or not np.isfinite(h1_atr) or h1_atr <= 0:
-        return False
-    return abs(float(tp3) - price) >= MIN_SUBHOUR_TP3_H1_ATR * h1_atr
+    """Validate that the selected pair is H1/H4 trend with M15 confirmation."""
+    # M15 is a confirmation timeframe, not an independent scalping signal.
+    return signal.get("entry_label") == "M15" and signal.get("trend_label") in ("H1", "H4")
 
 
 def timeframe_direction(frame, label):
@@ -821,9 +786,6 @@ def get_candles(api_key, interval, outputsize, symbol="XAU/USD"):
     return result
 
 
-def get_m1_candles(api_key, interval="1min", outputsize=500, symbol="XAU/USD"):
-    """M1 adapter used by the automatic timeframe selector."""
-    return get_candles(api_key, interval, outputsize, symbol=symbol)
 telegram_chat_id = secret_value("TELEGRAM_CHAT_ID")
 
 # Telegram delivery is handled only by the GitHub Actions Scanner.
@@ -1049,7 +1011,8 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
             row["limit_available"] = False
         else:
             limit_tps = adaptive_targets(midpoint, structural_sl, direction, atr_value,
-                                         signal.get("target_levels", ()), profile)
+                                         signal.get("target_levels", ()), profile,
+                                         signal.get("trend_label", "H1"))
             row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
                         "stop_loss": structural_sl, "tp1": limit_tps[0],
                         "tp2": limit_tps[1], "tp3": limit_tps[2]})
@@ -1669,6 +1632,8 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     profile = str(signal.get("profile", "Unified"))
     profile_label = "UNIFIED"
     signal_number = signal.get("signal_number")
+    risk_distance = abs(float(entry) - float(sl))
+    rr_parts = [f"TP{i+1} 1:{abs(float(tps[i])-float(entry))/risk_distance:.0f}" for i in range(3)] if risk_distance > 0 else [f"TP{i+1} —" for i in range(3)]
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Signal Number: #{signal_number if signal_number is not None else 'MISSING'}\n"
@@ -1678,9 +1643,10 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
         f"Entry: {fmt(entry)}\nStop Loss: {fmt(sl)}\n"
         f"TP1: {fmt(tps[0])}\nTP2: {fmt(tps[1])}\nTP3: {fmt(tps[2])}\n"
         f"Score: {signal['score']}/100 | Grade: {signal['grade']}\n"
-        f"Session: {signal['session']} | R:R: {signal['rr']}\n"
+        f"Session: {signal['session']} | R:R: {' | '.join(rr_parts)}\n"
         f"Direction trend ({signal.get('direction_label', signal.get('trend_label', '—'))}): {direction_summary(signal)}\n"
-        f"Selected entry timeframe: {signal.get('entry_label', '—')}\n"
+        f"Trend Timeframe: {signal.get('trend_label', '—')}\n"
+        f"Entry Confirmation: {signal.get('entry_label', '—')}\n"
         f"Signal remains active until a new valid strategy setup replaces it.\n"
         f"{note}\nNot financial advice. Verify price and risk before trading."
     )
@@ -1696,7 +1662,7 @@ profile = "Unified"  # one unified strategy stream per asset
 # ADX and RSI are displayed as diagnostics only; neither is a mandatory signal gate.
 min_score = 40
 min_adx = 20
-st.sidebar.caption("Trading profile: UNIFIED — all timeframes M1–Monthly may trigger when movement is meaningful.")
+st.sidebar.caption("Trading profile: UNIFIED — H1/H4 trend setups with M15 entry confirmation.")
 st.sidebar.caption("Minimum signal score: 40/100. Every mandatory Rule-Based Trend condition must also pass; otherwise WAIT.")
 use_session = st.sidebar.checkbox(
     "All sessions enabled (Asia, London, New York & Overlap)",
@@ -1704,11 +1670,11 @@ use_session = st.sidebar.checkbox(
     disabled=True,
 )
 valid_minutes = profile_validity_minutes(profile)
-st.sidebar.caption("No timeframe has priority. Every interval from M1 to Monthly may trigger, but sub-hour entries must show meaningful hourly movement capacity; scalping is filtered out.")
+st.sidebar.caption("Only H1/H4 trend setups are eligible. M15 is used only to confirm entry; it never generates an independent signal.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
 st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are display-only diagnostics; they never gate or score signals.")
-st.sidebar.caption(f"All timeframe scan (M1–Monthly); non-scalping movement filter · minimum score {min_score}/100.")
+st.sidebar.caption(f"H1/H4 trend scan with M15 confirmation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
 st.sidebar.caption("TP allocation: TP1 = 50%  ·  TP2 = 30%  ·  TP3 = 20%")
@@ -1834,7 +1800,7 @@ try:
             signal["reason"] = "SIGNAL BLOCKED — FRESH LIVE QUOTE UNAVAILABLE"
             signal["checks"] = dict(signal.get("checks") or {})
             signal["checks"]["Fresh live quote available"] = False
-        m15 = trend_data  # Display H4 trend context.
+        m15 = entry_data  # M15 is the entry-confirmation timeframe.
 except Exception as exc:
     last_good = st.session_state.get("_afg_last_good_candles")
     if last_good and last_good.get("profile") == profile:
@@ -1842,7 +1808,7 @@ except Exception as exc:
         trend_data = last_good["trend"]
         confirmation_data = last_good.get("confirmation")
         _, _, entry_label, trend_label = last_good["timeframes"]
-        m15 = trend_data
+        m15 = entry_data
         signal = build_rule_based_trend_signal(
             entry_data, trend_data, min_adx, min_score,
             use_session, profile=profile, asset="XAU/USD",
@@ -2231,7 +2197,7 @@ else:
 st.markdown("### MARKET FILTERS")
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("XAU/USD", fmt(signal["price"]))
-m2.metric("SELECTED ENTRY TF", signal.get("selected_entry_timeframe") or signal.get("entry_label", "—"))
+m2.metric("TREND TIMEFRAME", signal.get("selected_trend_timeframe") or signal.get("trend_label", "—"))
 m3.metric(f"{signal['entry_label']} RSI", f"{signal['rsi']:.1f}")
 m4.metric(f"{signal['entry_label']} ATR", fmt(signal["atr"]))
 t1, t2 = st.columns(2)
@@ -2245,7 +2211,7 @@ with st.expander("Show rule-by-rule signal checklist"):
             st.write(("✅ " if passed else "❌ ") + name)
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
-    st.caption(("Selected pair: automatic all-timeframe scan. " if signal.get("side") in ("BUY", "SELL") else "Evaluating all timeframes; no valid meaningful setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
+    st.caption(("Selected setup: H1/H4 trend with M15 confirmation. " if signal.get("side") in ("BUY", "SELL") else "Evaluating H1/H4 with M15 confirmation; no valid setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
 
 with st.expander("Recent XAU/USD candles"):
     st.line_chart(m15.tail(120)["close"], height=220)
