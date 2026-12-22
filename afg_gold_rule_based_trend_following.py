@@ -1890,7 +1890,7 @@ use_session = st.sidebar.checkbox(
     value=False,
     disabled=True,
 )
-valid_minutes = profile_validity_minutes(profile, signal.get("session", "Asia"))
+valid_minutes = profile_validity_minutes(profile, market_session(datetime.now(timezone.utc)))
 st.sidebar.caption("Only H1 trend setup is eligible. M15 is used only to confirm entry; it never generates an independent signal. H4 is disabled.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
