@@ -702,6 +702,14 @@ def publish_signal_atomic(snapshot, entry_snapshot):
     saved, entry = result.get("signal"), result.get("entry")
     if not isinstance(saved, dict) or not isinstance(entry, dict):
         raise RuntimeError("Supabase did not return both immutable snapshots")
+    _checks = snapshot.get("strategy_checks") or {}
+    _checks_rows = sb_patch(
+        "signals", {"signal_key": f"eq.{snapshot['signal_key']}"},
+        {"strategy_checks": _checks},
+    )
+    if not isinstance(_checks_rows, list) or not _checks_rows:
+        raise RuntimeError("Supabase did not confirm saving the signal's historical rule checklist")
+    saved = _checks_rows[0]
     if saved.get("status") != "ACTIVE":
         raise RuntimeError("Signal already exists but is not ACTIVE; Telegram delivery blocked")
     if saved.get("asset") != snapshot["asset"] or saved.get("profile") != snapshot["profile"]:
@@ -1123,6 +1131,8 @@ def persist_signal(signal, asset, profile):
         "entry_timeframe": str(signal.get("entry_label", "—")),
         "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
+        # Store the mandatory checks from this exact evaluated candle.
+        "strategy_checks": {str(k): bool(v) for k, v in (signal.get("checks") or {}).items()},
         "generated_at": now_iso,
         "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile, signal.get("session")))).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
