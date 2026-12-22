@@ -1598,6 +1598,17 @@ def restore_signal_snapshot(signal, snapshot):
         signal["entry_price"], signal["sl"], signal["tps"]
     )
     signal["rr"] = format_rr(signal["target_rrs"][2])
+    # Historical checklist must come from the same database snapshot as the
+    # original entry. Never leave the current candle evaluation attached to an
+    # older persisted signal. Legacy rows without strategy_checks are explicitly
+    # marked unavailable rather than displaying today's checks as historical.
+    _saved_checks = snapshot.get("strategy_checks")
+    if isinstance(_saved_checks, dict) and _saved_checks:
+        signal["checks"] = {str(k): bool(v) for k, v in _saved_checks.items()}
+        signal["checks_snapshot_available"] = True
+    else:
+        signal["checks"] = {}
+        signal["checks_snapshot_available"] = False
     signal["reason"] = "PERSISTED SIGNAL — ORIGINAL ENTRY / SL / TP SNAPSHOT"
     signal["live_quote_time"] = None  # Stored entry is immutable; do not label it as a fresh quote.
     return signal
@@ -1651,6 +1662,21 @@ def supabase_publish_signal_atomic(snapshot, entry_snapshot):
     entry = result.get("entry")
     if not isinstance(saved, dict) or not isinstance(entry, dict):
         raise RuntimeError("Supabase did not return both immutable signal snapshots.")
+    # The existing SQL RPC may use an explicit INSERT column list. Persist the
+    # JSONB checklist through REST after the RPC so both site and scanner use
+    # the same schema without silently dropping the historical validation.
+    _checks = snapshot.get("strategy_checks") or {}
+    _checks_response = requests.patch(
+        f"{supabase_url}/rest/v1/signals",
+        params={"signal_key": f"eq.{snapshot['signal_key']}"},
+        json={"strategy_checks": _checks},
+        headers=supabase_service_headers("return=representation"), timeout=15,
+    )
+    _checks_response.raise_for_status()
+    _checks_rows = _checks_response.json()
+    if not isinstance(_checks_rows, list) or not _checks_rows:
+        raise RuntimeError("Supabase did not confirm saving the signal's historical rule checklist.")
+    saved = _checks_rows[0]
     if saved.get("status") != "ACTIVE":
         raise RuntimeError(
             "This signal already exists but is no longer ACTIVE. "
@@ -1824,6 +1850,8 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "entry_timeframe": str(signal.get("entry_label", "—")),
         "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
+        # Immutable rule results evaluated for this exact signal/candle.
+        "strategy_checks": {str(k): bool(v) for k, v in (signal.get("checks") or {}).items()},
         "generated_at": now.isoformat(),
         # Persist the session-specific deadline used to expire an unactivated LIMIT entry.
         "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile, signal.get("session")))).isoformat(),
@@ -1840,6 +1868,7 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
     if str(saved.get("entry_type", selected["entry_type"])).upper() == "MARKET" and not saved.get("trade_opened_at"):
         saved = supabase_mark_trade_open(saved["signal_key"], saved["generated_at"])
     signal["limit_snapshot"] = entry_row
+    signal["checks_snapshot_available"] = bool(snapshot.get("strategy_checks"))
     signal["signal_number"] = saved.get("signal_number")
     signal["entry_type"] = saved.get("entry_type", selected["entry_type"])
     signal["entry_price"] = float(saved["entry_price"])
@@ -2496,9 +2525,12 @@ t2.metric("RULE-BASED SCORE", f"{signal.get('score', 0)}/100")
 
 
 with st.expander("Show rule-by-rule signal checklist"):
-    if signal["checks"]:
+    if signal.get("checks_snapshot_available") and signal["checks"]:
+        st.caption("Historical validation saved when this signal was generated.")
         for name, passed in signal["checks"].items():
             st.write(("✅ " if passed else "❌ ") + name)
+    elif signal.get("side") in ("BUY", "SELL"):
+        st.warning("Historical validation unavailable for this saved signal. Current market checks are not proof of the original setup.")
     else:
         st.write("No trade: at least one required trend-following condition is not satisfied.")
     st.caption(("Selected setup: H1 trend with M15 confirmation. " if signal.get("side") in ("BUY", "SELL") else "Evaluating H1 with M15 confirmation; no valid setup currently. ") + "Only the Rule-Based Trend checklist determines BUY / SELL / WAIT; scores are not win probabilities.")
@@ -2754,9 +2786,12 @@ if profile == "Unified":
             st.line_chart(_btc_trend_data.tail(120)["close"], height=220)
         render_directional_zones(btc_signal, "BTC/USD")
         with st.expander("BTC rule-by-rule checklist"):
-            if btc_signal["checks"]:
+            if btc_signal.get("checks_snapshot_available") and btc_signal["checks"]:
+                st.caption("Historical validation saved when this signal was generated.")
                 for _btc_rule, _btc_passed in btc_signal["checks"].items():
                     st.write(("✅ " if _btc_passed else "❌ ") + _btc_rule)
+            elif btc_signal.get("side") in ("BUY", "SELL"):
+                st.warning("Historical validation unavailable for this saved BTC signal. Current market checks are not proof of the original setup.")
             else:
                 st.write("No BTC trade: waiting for valid trend conditions.")
         with st.expander("BTC Telegram status"):
