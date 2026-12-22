@@ -1788,7 +1788,7 @@ def persist_market_snapshot(signal, profile, valid_minutes, asset="XAU/USD"):
         "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now.isoformat(),
-        # Legacy schema compatibility only; the application does not expire signals by time.
+        # Persist the session-specific deadline used to expire an unactivated LIMIT entry.
         "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile, signal.get("session")))).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
     }
@@ -1854,7 +1854,7 @@ def telegram_signal_message(signal, entry_type, entry, sl, tps, note=""):
     profile_label = "UNIFIED"
     signal_number = signal.get("signal_number")
     risk_distance = abs(float(entry) - float(sl))
-    rr_parts = [f"TP{i+1} 1:{abs(float(tps[i])-float(entry))/risk_distance:.0f}" for i in range(3)] if risk_distance > 0 else [f"TP{i+1} —" for i in range(3)]
+    rr_parts = [f"TP{i+1} 1:{abs(float(tps[i])-float(entry))/risk_distance:.2f}" for i in range(3)] if risk_distance > 0 else [f"TP{i+1} —" for i in range(3)]
     return (
         f"🇦🇫 AFG GOLD — {label}\n"
         f"Signal Number: #{signal_number if signal_number is not None else 'MISSING'}\n"
@@ -1890,7 +1890,7 @@ use_session = st.sidebar.checkbox(
     value=False,
     disabled=True,
 )
-valid_minutes = profile_validity_minutes(profile, market_session(datetime.now(timezone.utc)))
+valid_minutes = profile_validity_minutes(profile, market_session(datetime.now(timezone.utc))[0])
 st.sidebar.caption("Only H1 trend setup is eligible. M15 is used only to confirm entry; it never generates an independent signal. H4 is disabled.")
 st.sidebar.caption("One Rule-Based Trend strategy only. Score must be at least 40/100 AND every mandatory condition must pass; otherwise WAIT.")
 st.sidebar.caption("Duplicate protection uses the saved signal identity; repeated price refreshes do not create duplicate alerts.")
