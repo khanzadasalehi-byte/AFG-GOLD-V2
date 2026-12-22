@@ -1,8 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same Rule-Based Trend Following engine as the Streamlit app:
-H1 defines the trend setup and M15 confirms entry; H4 is disabled. H1 targets are 2R/3R/4R;
-H4 targets are 3R/5R/6R. SL is structural with an ATR buffer. Minimum score 40.
+H1 defines the trend setup and M15 confirms entry; H4 is disabled. Targets are 1.2R / 1.3R / 1.4R. SL is structural with an ATR buffer. Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -349,6 +348,11 @@ def market_session_statuses(now_utc):
     }
 
 
+def session_validity_minutes(session):
+    """Pending-entry activation window: Asia 30 minutes; all other sessions 45."""
+    return 30 if str(session or "").strip().lower() == "asia" else 45
+
+
 def market_session(now_utc):
     statuses = market_session_statuses(now_utc)
     if statuses["London–New York Overlap"]:
@@ -397,11 +401,7 @@ def format_rr(value):
 
 
 def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE, trend_label="H1"):
-    """Calculate fixed R-multiple targets for the selected H1/H4 trend setup.
-
-    H1 + M15: 2R / 3R / 4R. H4 + M15: 3R / 5R / 6R.
-    R is always the absolute distance between the selected entry and structural SL.
-    """
+    """Calculate TP1/TP2/TP3 at 1.2R, 1.3R and 1.4R from the selected entry and SL."""
     entry = float(entry)
     stop = float(stop)
     risk = abs(entry - stop)
@@ -412,7 +412,7 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    multiples = (3.0, 5.0, 6.0) if str(trend_label).upper() == "H4" else (2.0, 3.0, 4.0)
+    multiples = (1.2, 1.3, 1.4)
     return [entry + direction * risk * multiple for multiple in multiples]
 def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
     """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
@@ -509,6 +509,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
     if score < int(min_score):
         side, score = "WAIT", 0
     now = utc_now()
+    session, _ = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
     if not market_open:
         side, score = "WAIT", 0
@@ -524,8 +525,8 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
     entry = limit_price if entry_type == "LIMIT" else market_entry
     risk_distance = 2.0 * atr_m15
     sl = entry - direction * risk_distance if direction else np.nan
-    tp = entry + direction * 2.5 * risk_distance if direction else np.nan
-    tps = [tp, tp, tp] if direction else [np.nan, np.nan, np.nan]
+    tps = ([entry + direction * risk_distance * multiple for multiple in (1.2, 1.3, 1.4)]
+           if direction else [np.nan, np.nan, np.nan])
     trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
     checks = {
         "H1 price and EMA50/EMA200 trend alignment": bull if side == "BUY" else bear if side == "SELL" else False,
@@ -535,13 +536,13 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
     }
     return {"side":side,"score":score,"grade":"A" if direction else "—",
             "risk_label":"CLASSIC RULES VALID" if direction else "NO TRADE",
-            "session":"Not filtered","market_open":market_open,"market_state":market_state,
+            "session":session,"market_open":market_open,"market_state":market_state,
             "price":float(entry),"market_price":market_entry,
             "entry_low":float(entry),"entry_high":float(entry),
             "pullback_zone_low":limit_price,"pullback_zone_high":limit_price,
             "pullback_ema50":limit_price,"limit_price":limit_price,
             "entry_type":entry_type,"sl":float(sl) if direction else np.nan,"tps":tps,
-            "rr":"1:2.50" if direction else "—","invalidation":float(sl) if direction else np.nan,
+            "rr":"1:1.40" if direction else "—","invalidation":float(sl) if direction else np.nan,
             "reason":f"H1 trend + M15 EMA50 pullback/reclaim; one {entry_type} entry selected" if direction else "WAIT — H1/M15 mandatory conditions not satisfied",
             "checks":checks,"rsi":np.nan,"adx":np.nan,"atr":atr_m15,"atr_m15":atr_m15,
             "support_level":np.nan,"resistance_level":np.nan,"target_levels":[],
@@ -549,7 +550,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
             "trend_4h":"—","trend_1d":"—","ema50_trend":float(h1.ema50),
             "ema50_entry":float(x.ema50),"entry_label":"M15","profile":"Unified","trend_label":"H1",
             "setup_type":"TREND" if direction else "WAIT","candle_time":a.index[-2],
-            "signal_number":None,"stop_atr_multiple":2.0,"target_r_multiple":2.5,
+            "signal_number":None,"stop_atr_multiple":2.0,"target_r_multiples":[1.2,1.3,1.4],
             "exit_on_m15_ema50_cross":True,"exit_on_h1_ema50_cross":False,
             "strategy_id":"AFG_SHARED_H1_M15"}
 
@@ -596,7 +597,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset,
         try:
             sl=structural_stop(price,direction,volatility,a,PROFILE)
             risk=abs(price-sl); barrier=resistance if direction>0 else support; room=(barrier-price)*direction
-            minimum_target_r = 3.0 if trend_label == "H4" else 2.0
+            minimum_target_r = 1.2
             if room>0 and room<minimum_target_r*risk: raise ValueError(f"Nearby market structure blocks the minimum {minimum_target_r:.0f}R target.")
         except ValueError as exc:
             side,score,checks,direction,sl="WAIT",0,{},0,np.nan; reason=f"WAIT — NO VALID EARLY ENTRY / STRUCTURAL SL: {exc}"
@@ -632,9 +633,8 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
     if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
         risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
-        hard_tp = price + direction * 2.5 * risk_distance
-        signal["tps"] = [hard_tp, hard_tp, hard_tp]
-        signal["rr"] = "1:2.50"
+        signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.2, 1.3, 1.4)]
+        signal["rr"] = "1:1.40"
     else:
         signal["sl"] = structural_stop(price, direction, volatility, entry_candles)
         signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
@@ -648,9 +648,9 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
 
 # ---------------- Supabase snapshots and lifecycle ----------------
 
-def profile_validity_minutes(profile="Unified"):
-    # Unified signals remain active until strategy lifecycle closes/replaces them.
-    return 100 * 365 * 24 * 60
+def profile_validity_minutes(profile="Unified", session="Asia"):
+    # Pending LIMIT activation window: Asia 30 minutes; London/NY/overlap 45.
+    return session_validity_minutes(session)
 
 
 def get_active_signal(asset, profile):
@@ -820,7 +820,30 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
 
     if not opened_at and entry_type == "LIMIT":
-        # Cancel pending XAU LIMIT if a completed H1 candle closes across H1 EMA50.
+        # Same persisted UTC expiry as the website: Asia 30m; other sessions 45m.
+        try:
+            expiry = pd.Timestamp(active_row.get("expires_at"))
+            expiry = expiry.tz_localize("UTC") if expiry.tzinfo is None else expiry.tz_convert("UTC")
+            touched_before_deadline = False
+            try:
+                prior_touch = find_limit_entry_touch(active_row, candles)
+                if prior_touch:
+                    touch_stamp = pd.Timestamp(prior_touch)
+                    touch_stamp = touch_stamp.tz_localize("UTC") if touch_stamp.tzinfo is None else touch_stamp.tz_convert("UTC")
+                    touched_before_deadline = touch_stamp <= expiry
+            except Exception:
+                touched_before_deadline = False
+            if utc_now() >= expiry.to_pydatetime() and not touched_before_deadline:
+                close_at = utc_now().isoformat()
+                update_signal_lifecycle(
+                    active_row["signal_key"], "INVALIDATED",
+                    "PENDING LIMIT EXPIRED — NOT ACTIVATED WITHIN SESSION WINDOW", close_at
+                )
+                return None, "PENDING_LIMIT_EXPIRED"
+        except Exception as expiry_exc:
+            if not active_row.get("expires_at"):
+                raise RuntimeError("Pending LIMIT has no persisted expiry timestamp; refusing unsafe continuation.") from expiry_exc
+        # Pending XAU LIMIT is cancelled if a completed H1 candle closes across H1 EMA50.
         if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
             try:
                 h1_data = add_shared_indicators(h1_candles) if h1_candles is not None else None
@@ -852,9 +875,9 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                         direction = 1 if side == "BUY" else -1
                         risk = 2.0 * float(m15_last.atr)
                         new_sl = new_limit - direction * risk
-                        new_tp = new_limit + direction * 2.5 * risk
+                        new_tps = [new_limit + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
                         patch = {"entry_price":new_limit,"zone_low":new_limit,"zone_high":new_limit,
-                                 "stop_loss":new_sl,"tp1":new_tp,"tp2":new_tp,"tp3":new_tp,
+                                 "stop_loss":new_sl,"tp1":new_tps[0],"tp2":new_tps[1],"tp3":new_tps[2],
                                  "last_review_at":utc_now().isoformat(),"last_review_reason":marker}
                         rows = sb_patch("signals", {"signal_key":f"eq.{active_row['signal_key']}","status":"eq.ACTIVE"}, patch)
                         if rows:
@@ -908,7 +931,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
             return None, event["reason"]
 
         # Evaluate the M15 EMA50 trend exit after fixed SL/TP checks. If the
-        # completed candle already touched SL or 2.5R TP, that price exit wins.
+        # completed candle already touched SL or 1.4R TP3, that price exit wins.
         if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
             try:
                 m15_data = add_shared_indicators(candles)
@@ -946,18 +969,18 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
             direction = 1 if side == "BUY" else -1
             risk = 2.0 * atr_value
             stop = limit_price - direction * risk
-            target = limit_price + direction * 2.5 * risk
+            targets = [limit_price + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
             return {"signal_key":signal_key,"limit_available":True,
                     "entry_low":limit_price,"entry_high":limit_price,"entry_mid":limit_price,
-                    "stop_loss":stop,"tp1":target,"tp2":target,"tp3":target,
+                    "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
                     "created_at":created_at or datetime.now(timezone.utc).isoformat()}
         market_risk = 2.0 * atr_value
         direction = 1 if side == "BUY" else -1
         stop = market - direction * market_risk
-        target = market + direction * 2.5 * market_risk
+        targets = [market + direction * market_risk * multiple for multiple in (1.2, 1.3, 1.4)]
         return {"signal_key":signal_key,"limit_available":False,
                 "entry_low":market,"entry_high":market,"entry_mid":market,
-                "stop_loss":stop,"tp1":target,"tp2":target,"tp3":target,
+                "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
                 "created_at":created_at or datetime.now(timezone.utc).isoformat()}
     market = float(signal["price"])
     atr_value = float(signal["atr"])
@@ -1067,7 +1090,7 @@ def persist_signal(signal, asset, profile):
         "trend_timeframe": str(signal.get("trend_label", "—")),
         "candle_time": pd.Timestamp(signal["candle_time"]).isoformat(),
         "generated_at": now_iso,
-        "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile))).isoformat(),
+        "expires_at": (now + timedelta(minutes=profile_validity_minutes(profile, signal.get("session")))).isoformat(),
         "status": "ACTIVE", "extension_count": 0,
     }
     saved, saved_entry = publish_signal_atomic(snapshot, entry_row)
@@ -1354,11 +1377,20 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
             # same-direction candidate on a newer candle is not a new signal.
             # Keep gold snapshots unchanged during market closure, but continue
             # to monitor active BTC and open XAU trades when data is available.
-            if asset == "XAU/USD" and not candidate["market_open"]:
-                return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
-            active_tf = str(active.get("entry_timeframe") or "H1")
             lifecycle_frames = candidate.get("_available_frames") or {}
+            active_tf = str(active.get("entry_timeframe") or "H1")
             lifecycle_candles = lifecycle_frames.get(active_tf, entry_df)
+            # Even while gold is closed, the real-time pending LIMIT deadline
+            # continues. An already-open trade/snapshot is otherwise preserved.
+            if asset == "XAU/USD" and not candidate["market_open"]:
+                if not active.get("trade_opened_at") and str(active.get("entry_type", "")).upper() == "LIMIT":
+                    managed, lifecycle = manage_active_trade(
+                        active, lifecycle_candles, live_quote=None,
+                        h1_candles=lifecycle_frames.get("H1")
+                    )
+                    if managed is None:
+                        return f"{asset}/{profile}: pending signal closed during market closure ({lifecycle})"
+                return f"{asset}/{profile}: gold closed; active snapshot left unchanged"
             managed, lifecycle = manage_active_trade(
                 active, lifecycle_candles,
                 live_quote=live_quote if asset == "XAU/USD" else None,
