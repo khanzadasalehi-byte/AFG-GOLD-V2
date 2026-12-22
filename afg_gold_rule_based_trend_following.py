@@ -1358,6 +1358,43 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
         active_row = supabase_mark_trade_open(active_row["signal_key"], active_row["generated_at"])
         opened_at = active_row.get("trade_opened_at") or active_row["generated_at"]
     if not opened_at and entry_type == "LIMIT":
+        # Retire pre-update pending snapshots: old rows may carry the former 1:2.5
+        # target, duplicate TP prices, "Not filtered" session, or a far-future expiry.
+        # They must not remain live under the new 1.2R/1.3R/1.4R + session TTL rules.
+        try:
+            _legacy_entry = float(active_row.get("entry_price"))
+            _legacy_sl = float(active_row.get("stop_loss"))
+            _legacy_risk = abs(_legacy_entry - _legacy_sl)
+            _legacy_targets = [float(active_row.get(k)) for k in ("tp1", "tp2", "tp3")]
+            _legacy_rrs = [abs(v - _legacy_entry) / _legacy_risk for v in _legacy_targets] if _legacy_risk > 0 else []
+            _target_ok = len(_legacy_rrs) == 3 and all(
+                abs(a - b) <= 0.03 for a, b in zip(_legacy_rrs, (1.2, 1.3, 1.4))
+            )
+            _session_name = str(active_row.get("session") or "").strip()
+            _session_ok = _session_name in ("Asia", "London", "New York", "London–New York Overlap")
+            _generated = pd.Timestamp(active_row.get("generated_at"))
+            _generated = _generated.tz_localize("UTC") if _generated.tzinfo is None else _generated.tz_convert("UTC")
+            _ttl = session_validity_minutes(_session_name if _session_ok else market_session(_generated)[0])
+            _stored_expiry = pd.Timestamp(active_row.get("expires_at"))
+            _stored_expiry = _stored_expiry.tz_localize("UTC") if _stored_expiry.tzinfo is None else _stored_expiry.tz_convert("UTC")
+            _expiry_ok = 0 <= (_stored_expiry - _generated).total_seconds() <= (_ttl + 2) * 60
+            if not (_target_ok and _session_ok and _expiry_ok):
+                _closed = pd.Timestamp(now_utc).tz_convert("UTC").isoformat()
+                supabase_update_signal(active_row["signal_key"], {
+                    "status": "INVALIDATED", "closed_at": _closed,
+                    "last_review_at": _closed,
+                    "last_review_reason": "LEGACY PENDING LIMIT INVALIDATED — UPDATED SESSION AND 1.2R/1.3R/1.4R RULES REQUIRE A NEW SIGNAL",
+                })
+                return None, {"state": "LEGACY_PENDING_INVALIDATED"}
+        except Exception as _legacy_exc:
+            # Do not silently keep an un-verifiable legacy order active.
+            _closed = pd.Timestamp(now_utc).tz_convert("UTC").isoformat()
+            supabase_update_signal(active_row["signal_key"], {
+                "status": "INVALIDATED", "closed_at": _closed,
+                "last_review_at": _closed,
+                "last_review_reason": "LEGACY PENDING LIMIT INVALIDATED — SNAPSHOT COULD NOT BE VERIFIED",
+            })
+            return None, {"state": "LEGACY_PENDING_INVALIDATED", "error": str(_legacy_exc)}
         # A pending entry must activate within its session-specific real-time window.
         try:
             expiry = pd.Timestamp(active_row.get("expires_at"))
