@@ -468,91 +468,100 @@ def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
     return float(stop)
 
 def add_shared_indicators(frame):
-    """Calculate EMA50, EMA200 and ATR14 for the shared H1/M15 strategy."""
+    """Calculate EMA20/50/200 and ATR14 for the shared H1/M15 strategy."""
     data = frame.copy()
+    data["ema20"] = ema(data["close"], 20)
     data["ema50"] = ema(data["close"], 50)
     data["ema200"] = ema(data["close"], 200)
     data["atr"] = atr(data, 14)
-    return data.dropna(subset=["open", "high", "low", "close", "ema50", "ema200", "atr"]).copy()
-
+    return data.dropna(subset=["open", "high", "low", "close", "ema20", "ema50", "ema200", "atr"]).copy()
 
 def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
-    """Shared XAU/BTC Rule-Based Trend: H1 bias, M15 EMA50 pullback/reclaim, one selected entry."""
+    """Shared XAU/BTC H1 trend engine with independently valid Pullback, Breakout and Momentum entries."""
     a, b = add_shared_indicators(entry_df), add_shared_indicators(trend_df)
-    if len(a) < 55 or len(b) < 205:
-        raise ValueError("Shared H1/M15 strategy needs at least 205 H1 candles and 55 M15 candles for EMA calculations.")
+    if len(a) < 30 or len(b) < 205:
+        raise ValueError("Shared H1/M15 strategy needs 205 H1 candles and 30 M15 candles.")
     x, prev, h1, h1_prev = a.iloc[-2], a.iloc[-3], b.iloc[-2], b.iloc[-3]
-    atr_m15 = float(x.atr)
-    atr_h1 = float(h1.atr)
+    atr_m15, atr_h1 = float(x.atr), float(h1.atr)
     if not np.isfinite(atr_m15) or atr_m15 <= 0 or not np.isfinite(atr_h1) or atr_h1 <= 0:
         raise ValueError("M15/H1 ATR(14) is unavailable.")
 
-    # H1 trend direction: close relative to EMA200 and EMA50/EMA200 order.
-    # Reject flat/tangled averages using a small volatility-normalized separation
-    # and require EMA50 slope to point in the trend direction.
-    ema_gap = abs(float(h1.ema50) - float(h1.ema200))
-    separated = ema_gap >= 0.05 * atr_h1
-    bull = bool(h1.close > h1.ema200 and h1.ema50 > h1.ema200 and
-                h1.ema50 > h1_prev.ema50 and separated)
-    bear = bool(h1.close < h1.ema200 and h1.ema50 < h1.ema200 and
-                h1.ema50 < h1_prev.ema50 and separated)
+    # Mandatory H1 directional filter: EMA20/50/200 stack, price position,
+    # aligned EMA20+EMA50 slopes, and volatility-normalized separation.
+    gap = min(abs(float(h1.ema20-h1.ema50)), abs(float(h1.ema50-h1.ema200)))
+    separated = gap >= 0.025 * atr_h1
+    bull = bool(h1.close > h1.ema200 and h1.ema20 > h1.ema50 > h1.ema200 and
+                h1.ema20 > h1_prev.ema20 and h1.ema50 > h1_prev.ema50 and separated)
+    bear = bool(h1.close < h1.ema200 and h1.ema20 < h1.ema50 < h1.ema200 and
+                h1.ema20 < h1_prev.ema20 and h1.ema50 < h1_prev.ema50 and separated)
 
-    prior = a.iloc[-10:-2]
-    buy_rows = prior[(prior.low <= prior.ema50) & (prior.close >= prior.ema200)]
-    sell_rows = prior[(prior.high >= prior.ema50) & (prior.close <= prior.ema200)]
-    buy_touch, sell_touch = not buy_rows.empty, not sell_rows.empty
-    buy_trigger = bool(prev.close <= prev.ema50 and x.close > x.ema50)
-    sell_trigger = bool(prev.close >= prev.ema50 and x.close < x.ema50)
-    buy_valid, sell_valid = bull and buy_touch and buy_trigger, bear and sell_touch and sell_trigger
-    side = "BUY" if buy_valid and not sell_valid else "SELL" if sell_valid and not buy_valid else "WAIT"
+    # All three entry methods are enabled as alternatives, never as cumulative gates.
+    recent = a.iloc[-9:-2]
+    pullback_buy = bool((recent.low <= recent.ema20 + 0.20*recent.atr).any() and
+                        x.close > x.ema20 and x.close > x.open and x.close > prev.high)
+    pullback_sell = bool((recent.high >= recent.ema20 - 0.20*recent.atr).any() and
+                         x.close < x.ema20 and x.close < x.open and x.close < prev.low)
+    range_rows = a.iloc[-14:-2]
+    breakout_buy = bool(x.close > float(range_rows.high.max()) and x.close > x.open and x.close > x.ema20)
+    breakout_sell = bool(x.close < float(range_rows.low.min()) and x.close < x.open and x.close < x.ema20)
+    body = abs(float(x.close)-float(x.open))
+    momentum_buy = bool(x.close > x.open and x.close > prev.high and x.close > x.ema20 and body >= 0.65*atr_m15)
+    momentum_sell = bool(x.close < x.open and x.close < prev.low and x.close < x.ema20 and body >= 0.65*atr_m15)
+
+    methods_buy = [("PULLBACK", pullback_buy), ("BREAKOUT", breakout_buy), ("MOMENTUM", momentum_buy)]
+    methods_sell = [("PULLBACK", pullback_sell), ("BREAKOUT", breakout_sell), ("MOMENTUM", momentum_sell)]
+    buy_method = next((name for name, ok in methods_buy if ok), None) if bull else None
+    sell_method = next((name for name, ok in methods_sell if ok), None) if bear else None
+    side = "BUY" if buy_method and not sell_method else "SELL" if sell_method and not buy_method else "WAIT"
+    method = buy_method if side == "BUY" else sell_method if side == "SELL" else None
     score = 100 if side in ("BUY", "SELL") else 0
-    if score < int(min_score):
-        side, score = "WAIT", 0
-    now = utc_now()
+    if score < int(min_score): side, score, method = "WAIT", 0, None
+
+    now = datetime.now(timezone.utc)
     session, _ = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
-    if not market_open:
-        side, score = "WAIT", 0
+    if not market_open: side, score, method = "WAIT", 0, None
     direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
-    market_entry = float(x.close)
-    limit_price = float(x.ema50)
-    limit_valid = bool(direction and ((side == "BUY" and limit_price < market_entry) or
-                                      (side == "SELL" and limit_price > market_entry)))
-    # Choose exactly one entry per opportunity: LIMIT at EMA50 if correctly
-    # positioned and within 2.25 ATR; otherwise use the confirmed MARKET close.
-    limit_distance_atr = abs(market_entry - limit_price) / atr_m15 if limit_valid else float("inf")
-    entry_type = "LIMIT" if limit_valid and limit_distance_atr <= 2.25 else "MARKET"
-    entry = limit_price if entry_type == "LIMIT" else market_entry
+    market_entry, limit_price = float(x.close), float(x.ema20)
+    # Pullback can use a post-close EMA20 LIMIT; breakout/momentum use confirmed MARKET.
+    limit_valid = bool(direction and method == "PULLBACK" and
+                        ((side == "BUY" and limit_price < market_entry) or
+                         (side == "SELL" and limit_price > market_entry)))
+    entry_type = "LIMIT" if limit_valid else "MARKET"
+    entry = limit_price if limit_valid else market_entry
     risk_distance = 2.0 * atr_m15
-    sl = entry - direction * risk_distance if direction else np.nan
-    tps = ([entry + direction * risk_distance * multiple for multiple in (1.2, 1.3, 1.4)]
-           if direction else [np.nan, np.nan, np.nan])
+    sl = entry - direction*risk_distance if direction else np.nan
+    tps = [entry + direction*risk_distance*r for r in (1.2,1.3,1.4)] if direction else [np.nan]*3
     trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
-    checks = {
-        "H1 price and EMA50/EMA200 trend alignment": bull if side == "BUY" else bear if side == "SELL" else False,
-        "H1 EMAs separated and EMA50 sloping": bull if side == "BUY" else bear if side == "SELL" else False,
-        "M15 pullback touched EMA50 without close through EMA200": buy_touch if side == "BUY" else sell_touch if side == "SELL" else False,
-        "M15 completed candle crossed back over EMA50": buy_trigger if side == "BUY" else sell_trigger if side == "SELL" else False,
-    }
+    selected = {"PULLBACK": (pullback_buy if side=="BUY" else pullback_sell),
+                "BREAKOUT": (breakout_buy if side=="BUY" else breakout_sell),
+                "MOMENTUM": (momentum_buy if side=="BUY" else momentum_sell)} if direction else {}
+    checks = {"H1 EMA20/EMA50/EMA200 trend alignment": bool(direction and (bull if side=="BUY" else bear)),
+              "Selected entry method: "+(method or "NONE"): bool(method),
+              "M15 completed-candle confirmation": bool(method)}
     return {"side":side,"score":score,"grade":"A" if direction else "—",
-            "risk_label":"CLASSIC RULES VALID" if direction else "NO TRADE",
-            "session":session,"market_open":market_open,"market_state":market_state,
-            "price":float(entry),"market_price":market_entry,
-            "entry_low":float(entry),"entry_high":float(entry),
+            "risk_label":"RULES VALID — "+(method or "WAIT"),"session":session,
+            "market_open":market_open,"market_state":market_state,"price":float(entry),
+            "market_price":market_entry,"entry_low":float(entry),"entry_high":float(entry),
             "pullback_zone_low":limit_price,"pullback_zone_high":limit_price,
-            "pullback_ema50":limit_price,"limit_price":limit_price,
-            "entry_type":entry_type,"sl":float(sl) if direction else np.nan,"tps":tps,
+            "pullback_ema50":limit_price,"limit_price":limit_price,"entry_type":entry_type,
+            "sl":float(sl) if direction else np.nan,"tps":tps,
             "rr":"1:1.40" if direction else "—","invalidation":float(sl) if direction else np.nan,
-            "reason":f"H1 trend + M15 EMA50 pullback/reclaim; one {entry_type} entry selected" if direction else "WAIT — H1/M15 mandatory conditions not satisfied",
-            "checks":checks,"rsi":np.nan,"adx":np.nan,"atr":atr_m15,"atr_m15":atr_m15,
+            "reason":(f"H1 trend + M15 {method} confirmation; {entry_type} selected") if direction else "WAIT — no complete H1 trend and M15 entry setup",
+            "checks":checks,"entry_method":method,"enabled_entry_methods":["PULLBACK","BREAKOUT","MOMENTUM"],
+            "entry_method_status":{"PULLBACK":bool(pullback_buy or pullback_sell),
+                                   "BREAKOUT":bool(breakout_buy or breakout_sell),
+                                   "MOMENTUM":bool(momentum_buy or momentum_sell)},
+            "rsi":np.nan,"adx":np.nan,"atr":atr_m15,"atr_m15":atr_m15,
             "support_level":np.nan,"resistance_level":np.nan,"target_levels":[],
             "trend_direction":trend_dir,"trend_15m":"—","trend_1h":trend_dir,
             "trend_4h":"—","trend_1d":"—","ema50_trend":float(h1.ema50),
-            "ema50_entry":float(x.ema50),"entry_label":"M15","profile":"Unified","trend_label":"H1",
+            "ema50_entry":float(x.ema50),"ema20_trend":float(h1.ema20),"ema20_entry":float(x.ema20),
+            "entry_label":"M15","profile":"Unified","trend_label":"H1",
             "setup_type":"TREND" if direction else "WAIT","candle_time":a.index[-2],
             "signal_number":None,"stop_atr_multiple":2.0,"target_r_multiples":[1.2,1.3,1.4],
-            "exit_on_m15_ema50_cross":True,"exit_on_h1_ema50_cross":False,
-            "strategy_id":"AFG_SHARED_H1_M15"}
+            "exit_on_m15_ema50_cross":False,"exit_on_h1_ema50_cross":False,
+            "strategy_id":"AFG_SHARED_H1_M15_3ENTRY"}
 
 def build_signal(entry_df, trend_df, min_adx, min_score, asset,
                  entry_label="M15", trend_label="H1"):
