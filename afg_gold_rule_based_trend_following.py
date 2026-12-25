@@ -116,7 +116,7 @@ def format_rr(value):
 
 
 def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile="Unified", trend_label="H1"):
-    """Calculate TP1/TP2/TP3 at 1.2R, 1.3R and 1.4R from the selected entry and SL."""
+    """Calculate TP1/TP2/TP3 at 1.0R, 1.5R and 2.5R from the selected entry and SL."""
     entry = float(entry)
     stop = float(stop)
     risk = abs(entry - stop)
@@ -127,7 +127,7 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    multiples = (1.2, 1.3, 1.4)
+    multiples = (1.0, 1.5, 2.5)
     return [entry + direction * risk * multiple for multiple in multiples]
 
 def structural_stop(entry, direction, atr_value, candles, profile="Unified"):
@@ -191,11 +191,11 @@ def apply_live_quote_to_signal(signal, quote, quote_time, entry_candles):
     direction = 1 if signal["side"] == "BUY" else -1
     profile = signal.get("profile", "Unified")
     signal["price"] = price
-    if signal.get("asset") == "XAU/USD" or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
-        signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.2, 1.3, 1.4)]
-        signal["rr"] = "1:1.40"
+        signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.0, 1.5, 2.5)]
+        signal["rr"] = "1:2.50"
     else:
         signal["sl"] = structural_stop(price, direction, volatility, entry_candles, profile)
         signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
@@ -383,7 +383,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
     entry = limit_price if limit_valid else market_entry
     risk_distance = 2.0 * atr_m15
     sl = entry - direction * risk_distance if direction else np.nan
-    tps = [entry + direction * risk_distance * r for r in (1.2, 1.3, 1.4)] if direction else [np.nan] * 3
+    tps = [entry + direction * risk_distance * r for r in (1.0, 1.5, 2.5)] if direction else [np.nan] * 3
     trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
     checks = {
         "H1 price/EMA50/EMA200 trend alignment": bool(direction and (bull if side == "BUY" else bear)),
@@ -402,7 +402,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
         "pullback_zone_high": limit_price if direction else np.nan,
         "pullback_ema50": limit_price, "limit_price": limit_price, "entry_type": entry_type,
         "sl": float(sl) if direction else np.nan, "tps": tps,
-        "rr": "1:1.40" if direction else "—", "invalidation": float(sl) if direction else np.nan,
+        "rr": "1:2.50" if direction else "—", "invalidation": float(sl) if direction else np.nan,
         "reason": (f"H1 standard trend + M15 {method} confirmation; {entry_type} selected") if direction else "WAIT — standard H1 trend or completed M15 entry confirmation is missing",
         "checks": checks, "entry_method": method,
         "enabled_entry_methods": ["PULLBACK", "BREAKOUT", "MOMENTUM"],
@@ -416,7 +416,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
         "ema50_entry": float(x.ema50), "ema20_trend": float(h1.ema20), "ema20_entry": float(x.ema20),
         "entry_label": "M15", "profile": "Unified", "trend_label": "H1",
         "setup_type": "TREND" if direction else "WAIT", "candle_time": a.index[-2],
-        "signal_number": None, "stop_atr_multiple": 2.0, "target_r_multiples": [1.2, 1.3, 1.4],
+        "signal_number": None, "stop_atr_multiple": 2.0, "target_r_multiples": [1.0, 1.5, 2.5],
         "exit_on_m15_ema50_cross": False, "exit_on_h1_ema50_cross": False,
         "strategy_id": "AFG_SHARED_H1_M15_STANDARD_3ENTRY",
     }
@@ -487,7 +487,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, use_session,
             # Require enough structural room for the first target of this trend TF.
             barrier = resistance_level if direction > 0 else support_level
             room = (barrier - price) * direction
-            minimum_target_r = 1.2
+            minimum_target_r = 1.0
             if room > 0 and room < minimum_target_r * risk:
                 raise ValueError(f"Nearby market structure blocks the minimum {minimum_target_r:.0f}R target.")
         except ValueError as stop_error:
@@ -1102,7 +1102,7 @@ def supabase_get_entry_snapshot(signal_key):
 
 def calculate_limit_snapshot(signal, signal_key, created_at=None):
     """Build a LIMIT zone for legacy strategies; Shared H1/M15 strategy uses its selected MARKET/LIMIT entry."""
-    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         side = str(signal.get("side", "WAIT")).upper()
         limit_price = float(signal.get("limit_price", signal.get("pullback_ema50", np.nan)))
         market = float(signal.get("market_price", signal["price"]))
@@ -1115,7 +1115,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
             direction = 1 if side == "BUY" else -1
             risk = 2.0 * atr_value
             stop = limit_price - direction * risk
-            targets = [limit_price + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
+            targets = [limit_price + direction * risk * multiple for multiple in (1.0, 1.5, 2.5)]
             return {"signal_key":signal_key,"limit_available":True,
                     "entry_low":limit_price,"entry_high":limit_price,"entry_mid":limit_price,
                     "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
@@ -1123,7 +1123,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at=None):
         market_risk = 2.0 * atr_value
         direction = 1 if side == "BUY" else -1
         stop = market - direction * market_risk
-        targets = [market + direction * market_risk * multiple for multiple in (1.2, 1.3, 1.4)]
+        targets = [market + direction * market_risk * multiple for multiple in (1.0, 1.5, 2.5)]
         return {"signal_key":signal_key,"limit_available":False,
                 "entry_low":market,"entry_high":market,"entry_mid":market,
                 "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
@@ -1391,7 +1391,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
     if not opened_at and entry_type == "LIMIT":
         # Retire pre-update pending snapshots: old rows may carry the former 1:2.5
         # target, duplicate TP prices, "Not filtered" session, or a far-future expiry.
-        # They must not remain live under the new 1.2R/1.3R/1.4R + session TTL rules.
+        # They must not remain live under the new 1.0R/1.5R/2.5R + session TTL rules.
         try:
             _legacy_entry = float(active_row.get("entry_price"))
             _legacy_sl = float(active_row.get("stop_loss"))
@@ -1399,7 +1399,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             _legacy_targets = [float(active_row.get(k)) for k in ("tp1", "tp2", "tp3")]
             _legacy_rrs = [abs(v - _legacy_entry) / _legacy_risk for v in _legacy_targets] if _legacy_risk > 0 else []
             _target_ok = len(_legacy_rrs) == 3 and all(
-                abs(a - b) <= 0.03 for a, b in zip(_legacy_rrs, (1.2, 1.3, 1.4))
+                abs(a - b) <= 0.03 for a, b in zip(_legacy_rrs, (1.0, 1.5, 2.5))
             )
             _session_name = str(active_row.get("session") or "").strip()
             _session_ok = _session_name in ("Asia", "London", "New York", "London–New York Overlap")
@@ -1414,7 +1414,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
                 supabase_update_signal(active_row["signal_key"], {
                     "status": "INVALIDATED", "closed_at": _closed,
                     "last_review_at": _closed,
-                    "last_review_reason": "LEGACY PENDING LIMIT INVALIDATED — UPDATED SESSION AND 1.2R/1.3R/1.4R RULES REQUIRE A NEW SIGNAL",
+                    "last_review_reason": "LEGACY PENDING LIMIT INVALIDATED — UPDATED SESSION AND 1.0R/1.5R/2.5R RULES REQUIRE A NEW SIGNAL",
                 })
                 return None, {"state": "LEGACY_PENDING_INVALIDATED"}
         except Exception as _legacy_exc:
@@ -1451,7 +1451,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
             if not active_row.get("expires_at"):
                 raise RuntimeError("Pending LIMIT has no persisted expiry timestamp; refusing unsafe continuation.") from expiry_exc
         # Pending XAU LIMIT is cancelled if a completed H1 candle closes across H1 EMA50.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
             try:
                 h1_data = add_shared_indicators(h1_candles) if h1_candles is not None else None
                 h1_last = h1_data.iloc[-2] if h1_data is not None and len(h1_data) >= 3 else None
@@ -1485,7 +1485,7 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
                         direction = 1 if side == "BUY" else -1
                         risk = 2.0 * float(m15_last.atr)
                         new_sl = new_limit - direction * risk
-                        new_tps = [new_limit + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
+                        new_tps = [new_limit + direction * risk * multiple for multiple in (1.0, 1.5, 2.5)]
                         patch = {"entry_price":new_limit,"zone_low":new_limit,"zone_high":new_limit,
                                  "stop_loss":new_sl,"tp1":new_tps[0],"tp2":new_tps[1],"tp3":new_tps[2],
                                  "last_review_at":now_utc.isoformat(),"last_review_reason":marker}
@@ -1545,8 +1545,8 @@ def manage_active_signal(active_row, candles, now_utc, live_quote=None, candidat
                         "previous_direction": str(active_row.get("direction", "")).upper()}
 
         # Trend exit is evaluated after SL/TP checks: completed-candle EMA50 exit
-        # closes any trade that has not already hit its fixed 1.2R / 1.3R / 1.4R targets or SL.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
+        # closes any trade that has not already hit its fixed 1.0R / 1.5R / 2.5R targets or SL.
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
             try:
                 m15_data = add_shared_indicators(candles)
                 m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
@@ -1821,7 +1821,7 @@ def telegram_outbox_send(signal_key, message):
 def choose_entry_plan(signal, limit_candidate):
     """Shared H1/M15 strategy uses its selected MARKET/LIMIT entry; legacy strategies may use validated LIMIT zones."""
     market_price = float(signal["price"])
-    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         market_price = float(signal.get("market_price", signal["price"]))
         if limit_candidate and limit_candidate.get("limit_available"):
             price = float(limit_candidate["entry_mid"])
@@ -1995,8 +1995,8 @@ st.sidebar.caption("ONE STRATEGY ONLY: Rule-Based Trend Following. RSI/MACD are 
 st.sidebar.caption(f"H1 trend scan with M15 confirmation · minimum score {min_score}/100.")
 st.sidebar.caption("Entry type is selected from valid structure; no forced MARKET/LIMIT quota.")
 st.sidebar.caption("MARKET uses the latest Twelve Data quote. LIMIT uses a confirmed support/resistance zone.")
-st.sidebar.caption("TP levels: TP1 = 1.2R  ·  TP2 = 1.3R  ·  TP3 = 1.4R")
-st.sidebar.caption("Shared XAU/BTC H1/M15: EMA50/EMA200 trend, EMA50 pullback, SL = 2.0 × M15 ATR(14), TP = 1.2R / 1.3R / 1.4R, EMA50 exit.")
+st.sidebar.caption("TP levels: TP1 = 1.0R  ·  TP2 = 1.5R  ·  TP3 = 2.5R (Final R:R = 1:2.5)")
+st.sidebar.caption("Shared XAU/BTC H1/M15: EMA50/EMA200 trend, Pullback/Breakout/Momentum entries, SL = 2.0 × M15 ATR(14), TP = 1.0R / 1.5R / 2.5R (final R:R 1:2.5).")
 refresh = st.sidebar.button("↻ RELOAD DASHBOARD", use_container_width=True)
 if refresh:
     # Rerun the UI without forcing six immediate API requests.
