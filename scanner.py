@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
 Uses the same Rule-Based Trend Following engine as the Streamlit app:
-H1 defines the trend setup and M15 confirms entry; H4 is disabled. SL is 2.0 × M15 ATR(14); targets are 1.2R / 1.3R / 1.4R. Minimum score 40.
+H1 defines the trend setup and M15 confirms entry; H4 is disabled. SL is 2.0 × M15 ATR(14); targets are 1.0R / 1.5R / 2.5R (final R:R 1:2.5). Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -401,7 +401,7 @@ def format_rr(value):
 
 
 def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE, trend_label="H1"):
-    """Calculate TP1/TP2/TP3 at 1.2R, 1.3R and 1.4R from the selected entry and SL."""
+    """Calculate TP1/TP2/TP3 at 1.0R, 1.5R and 2.5R from the selected entry and SL."""
     entry = float(entry)
     stop = float(stop)
     risk = abs(entry - stop)
@@ -412,7 +412,7 @@ def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(
         raise ValueError("Direction must be 1 for BUY or -1 for SELL.")
     if (direction == 1 and stop >= entry) or (direction == -1 and stop <= entry):
         raise ValueError("Stop loss is not on the protective side of entry.")
-    multiples = (1.2, 1.3, 1.4)
+    multiples = (1.0, 1.5, 2.5)
     return [entry + direction * risk * multiple for multiple in multiples]
 def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
     """Place SL beyond the latest confirmed swing with a 0.3 x ATR(14) buffer.
@@ -547,7 +547,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
     entry = limit_price if limit_valid else market_entry
     risk_distance = 2.0 * atr_m15
     sl = entry - direction * risk_distance if direction else np.nan
-    tps = [entry + direction * risk_distance * r for r in (1.2, 1.3, 1.4)] if direction else [np.nan] * 3
+    tps = [entry + direction * risk_distance * r for r in (1.0, 1.5, 2.5)] if direction else [np.nan] * 3
     trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
     checks = {
         "H1 price/EMA50/EMA200 trend alignment": bool(direction and (bull if side == "BUY" else bear)),
@@ -566,7 +566,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
         "pullback_zone_high": limit_price if direction else np.nan,
         "pullback_ema50": limit_price, "limit_price": limit_price, "entry_type": entry_type,
         "sl": float(sl) if direction else np.nan, "tps": tps,
-        "rr": "1:1.40" if direction else "—", "invalidation": float(sl) if direction else np.nan,
+        "rr": "1:2.50" if direction else "—", "invalidation": float(sl) if direction else np.nan,
         "reason": (f"H1 standard trend + M15 {method} confirmation; {entry_type} selected") if direction else "WAIT — standard H1 trend or completed M15 entry confirmation is missing",
         "checks": checks, "entry_method": method,
         "enabled_entry_methods": ["PULLBACK", "BREAKOUT", "MOMENTUM"],
@@ -580,7 +580,7 @@ def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
         "ema50_entry": float(x.ema50), "ema20_trend": float(h1.ema20), "ema20_entry": float(x.ema20),
         "entry_label": "M15", "profile": "Unified", "trend_label": "H1",
         "setup_type": "TREND" if direction else "WAIT", "candle_time": a.index[-2],
-        "signal_number": None, "stop_atr_multiple": 2.0, "target_r_multiples": [1.2, 1.3, 1.4],
+        "signal_number": None, "stop_atr_multiple": 2.0, "target_r_multiples": [1.0, 1.5, 2.5],
         "exit_on_m15_ema50_cross": False, "exit_on_h1_ema50_cross": False,
         "strategy_id": "AFG_SHARED_H1_M15_STANDARD_3ENTRY",
     }
@@ -628,7 +628,7 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset,
         try:
             sl=structural_stop(price,direction,volatility,a,PROFILE)
             risk=abs(price-sl); barrier=resistance if direction>0 else support; room=(barrier-price)*direction
-            minimum_target_r = 1.2
+            minimum_target_r = 1.0
             if room>0 and room<minimum_target_r*risk: raise ValueError(f"Nearby market structure blocks the minimum {minimum_target_r:.0f}R target.")
         except ValueError as exc:
             side,score,checks,direction,sl="WAIT",0,{},0,np.nan; reason=f"WAIT — NO VALID EARLY ENTRY / STRUCTURAL SL: {exc}"
@@ -661,11 +661,11 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
         raise ValueError("Not enough completed candles to calculate risk from the live quote")
     direction = 1 if signal["side"] == "BUY" else -1
     signal["price"] = price
-    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
-        signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.2, 1.3, 1.4)]
-        signal["rr"] = "1:1.40"
+        signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.0, 1.5, 2.5)]
+        signal["rr"] = "1:2.50"
     else:
         signal["sl"] = structural_stop(price, direction, volatility, entry_candles)
         signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
@@ -868,7 +868,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
             _legacy_targets = [float(active_row.get(k)) for k in ("tp1", "tp2", "tp3")]
             _legacy_rrs = [abs(v - _legacy_entry) / _legacy_risk for v in _legacy_targets] if _legacy_risk > 0 else []
             _target_ok = len(_legacy_rrs) == 3 and all(
-                abs(a - b) <= 0.03 for a, b in zip(_legacy_rrs, (1.2, 1.3, 1.4))
+                abs(a - b) <= 0.03 for a, b in zip(_legacy_rrs, (1.0, 1.5, 2.5))
             )
             _session_name = str(active_row.get("session") or "").strip()
             _session_ok = _session_name in ("Asia", "London", "New York", "London–New York Overlap")
@@ -882,7 +882,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                 _closed = utc_now().isoformat()
                 update_signal_lifecycle(
                     active_row["signal_key"], "INVALIDATED",
-                    "LEGACY PENDING LIMIT INVALIDATED — UPDATED SESSION AND 1.2R/1.3R/1.4R RULES REQUIRE A NEW SIGNAL",
+                    "LEGACY PENDING LIMIT INVALIDATED — UPDATED SESSION AND 1.0R/1.5R/2.5R RULES REQUIRE A NEW SIGNAL",
                     _closed,
                 )
                 return None, "LEGACY_PENDING_INVALIDATED"
@@ -917,7 +917,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
             if not active_row.get("expires_at"):
                 raise RuntimeError("Pending LIMIT has no persisted expiry timestamp; refusing unsafe continuation.") from expiry_exc
         # Pending XAU LIMIT is cancelled if a completed H1 candle closes across H1 EMA50.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
             try:
                 h1_data = add_shared_indicators(h1_candles) if h1_candles is not None else None
                 h1_last = h1_data.iloc[-2] if h1_data is not None and len(h1_data) >= 3 else None
@@ -948,7 +948,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                         direction = 1 if side == "BUY" else -1
                         risk = 2.0 * float(m15_last.atr)
                         new_sl = new_limit - direction * risk
-                        new_tps = [new_limit + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
+                        new_tps = [new_limit + direction * risk * multiple for multiple in (1.0, 1.5, 2.5)]
                         patch = {"entry_price":new_limit,"zone_low":new_limit,"zone_high":new_limit,
                                  "stop_loss":new_sl,"tp1":new_tps[0],"tp2":new_tps[1],"tp3":new_tps[2],
                                  "last_review_at":utc_now().isoformat(),"last_review_reason":marker}
@@ -1004,8 +1004,8 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
             return None, event["reason"]
 
         # Evaluate the M15 EMA50 trend exit after fixed SL/TP checks. If the
-        # completed candle already touched SL or 1.4R TP3, that price exit wins.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15") or active_row.get("asset") == "XAU/USD":
+        # completed candle already touched SL or 2.5R TP3, that price exit wins.
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
             try:
                 m15_data = add_shared_indicators(candles)
                 m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
@@ -1029,7 +1029,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
     return active_row, "PENDING_LIMIT"
 
 def calculate_limit_snapshot(signal, signal_key, created_at):
-    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         side = str(signal.get("side", "WAIT")).upper()
         limit_price = float(signal.get("limit_price", signal.get("pullback_ema50", np.nan)))
         market = float(signal.get("market_price", signal["price"]))
@@ -1042,7 +1042,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
             direction = 1 if side == "BUY" else -1
             risk = 2.0 * atr_value
             stop = limit_price - direction * risk
-            targets = [limit_price + direction * risk * multiple for multiple in (1.2, 1.3, 1.4)]
+            targets = [limit_price + direction * risk * multiple for multiple in (1.0, 1.5, 2.5)]
             return {"signal_key":signal_key,"limit_available":True,
                     "entry_low":limit_price,"entry_high":limit_price,"entry_mid":limit_price,
                     "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
@@ -1050,7 +1050,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
         market_risk = 2.0 * atr_value
         direction = 1 if side == "BUY" else -1
         stop = market - direction * market_risk
-        targets = [market + direction * market_risk * multiple for multiple in (1.2, 1.3, 1.4)]
+        targets = [market + direction * market_risk * multiple for multiple in (1.0, 1.5, 2.5)]
         return {"signal_key":signal_key,"limit_available":False,
                 "entry_low":market,"entry_high":market,"entry_mid":market,
                 "stop_loss":stop,"tp1":targets[0],"tp2":targets[1],"tp3":targets[2],
@@ -1100,7 +1100,7 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
 
 def choose_entry_plan(signal, limit_row):
     market_price = float(signal["price"])
-    if signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15"):
+    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
         market_price = float(signal.get("market_price", signal["price"]))
         if limit_row and limit_row.get("limit_available"):
             price = float(limit_row["entry_mid"])
@@ -1276,9 +1276,17 @@ def send_telegram(message):
 
 
 def claim_outbox(signal_key, message, row):
-    now = utc_now().isoformat()
+    """Atomically claim delivery; recover PENDING rows abandoned for >3 minutes.
+
+    SENT and UNKNOWN remain blocked. A stale PENDING recovery is at-least-once:
+    if Telegram accepted a message but the sender crashed before recording SENT,
+    retrying can produce a duplicate because Telegram has no idempotency key.
+    """
+    now_dt = utc_now()
+    now = now_dt.isoformat()
+    base = f"{SUPABASE_URL}/rest/v1/telegram_outbox"
     response = requests.post(
-        f"{SUPABASE_URL}/rest/v1/telegram_outbox",
+        base,
         params={"on_conflict": "signal_key"},
         json={
             "signal_key": signal_key, "status": "PENDING",
@@ -1294,22 +1302,36 @@ def claim_outbox(signal_key, message, row):
     if isinstance(inserted, list) and inserted:
         return True
 
-    # Only a definite FAILED state can be reclaimed. SENT/PENDING/UNKNOWN
-    # remain blocked: an earlier process may have delivered the message.
+    # First reclaim definite Telegram failures.
     retry = requests.patch(
-        f"{SUPABASE_URL}/rest/v1/telegram_outbox",
+        base,
         params={"signal_key": f"eq.{signal_key}", "status": "eq.FAILED"},
-        json={
-            "status": "PENDING", "error_message": None,
-            "telegram_message_id": None, "sent_at": None,
-            "updated_at": now,
-        },
+        json={"status": "PENDING", "error_message": None,
+              "telegram_message_id": None, "sent_at": None, "updated_at": now},
         headers=supabase_headers("return=representation"),
         timeout=TIMEOUT,
     )
     retry.raise_for_status()
     claimed = retry.json()
-    return isinstance(claimed, list) and bool(claimed)
+    if isinstance(claimed, list) and claimed:
+        return True
+
+    # Website/scanner may have crashed after inserting PENDING. Reclaim only
+    # when updated_at is older than 3 minutes, using a conditional update so
+    # concurrent scanners cannot both win the same stale claim.
+    stale_before = (now_dt - timedelta(minutes=3)).isoformat()
+    stale = requests.patch(
+        base,
+        params={"signal_key": f"eq.{signal_key}", "status": "eq.PENDING",
+                "updated_at": f"lt.{stale_before}"},
+        json={"status": "PENDING", "error_message": "Recovered stale PENDING delivery claim; retrying Telegram send.",
+              "updated_at": now},
+        headers=supabase_headers("return=representation"),
+        timeout=TIMEOUT,
+    )
+    stale.raise_for_status()
+    recovered = stale.json()
+    return isinstance(recovered, list) and bool(recovered)
 
 
 def deliver_signal(row):
