@@ -1,7 +1,7 @@
 """AFG GOLD independent market scanner.
 
-Uses the same Rule-Based Trend Following engine as the Streamlit app:
-H1 defines the trend setup and M15 confirms entry; H4 is disabled. SL is 2.0 × M15 ATR(14); targets are 1.0R / 1.5R / 2.5R (final R:R 1:2.5). Minimum score 40.
+Uses the same Price Action engine as the Streamlit app:
+H4 defines market structure and the latest completed M15 candle confirms entry. Structural SL; targets are 1.0R / 1.5R / 2.5R (final R:R 1:2.5). Minimum score 40.
 One active signal stream is maintained independently for XAU/USD and BTC/USD.
 """
 import os
@@ -17,18 +17,17 @@ TIMEOUT = 12
 TWELVE_DATA_URL = "https://api.twelvedata.com"
 ASSETS = ("XAU/USD", "BTC/USD")
 PROFILE = "Unified"
-TIMEFRAME_SPECS = (("15min", "M15"), ("1h", "H1"))
-TRADE_TIMEFRAMES = ("H1",)
-SIGNAL_TIMEFRAME_PAIRS = (("M15", "H1"),)
-HIGHER_CONTEXT = {"H1": "M15"}
+TIMEFRAME_SPECS = (("15min", "M15"), ("4h", "H4"))
+TRADE_TIMEFRAMES = ("H4",)
+SIGNAL_TIMEFRAME_PAIRS = (("M15", "H4"),)
+HIGHER_CONTEXT = {"H4": "M15"}
 TIMEFRAME_INTERVAL = {label: interval for interval,label in TIMEFRAME_SPECS}
 MIN_ADX = 20
 MIN_SCORE = 40
 MAX_SIGNAL_AGE_HOURS = 24
 USE_SESSION_FILTER = False  # Same as the disabled checkbox in the website.
-OUTPUTSIZE_H1 = 300
 OUTPUTSIZE_H4 = 300
-AUTO_TIMEFRAME_SPECS = (("1h", "1h", "H1", "H1"),)
+AUTO_TIMEFRAME_SPECS = (("4h", "4h", "H4", "H4"),)
 KABUL = ZoneInfo("Asia/Kabul")
 
 # Twelve Data applies limits at account/API-key level. Once one endpoint returns
@@ -97,7 +96,7 @@ def supabase_headers(prefer=None):
 # format, so only one side normally spends a credit for a given candle set.
 SHARED_CANDLE_TABLE = "market_data_cache"
 # Match the website TTLs; candles are cached until shortly before the next bar close.
-SHARED_CANDLE_TTLS = {"1min": 50, "1m": 50, "5min": 260, "15min": 885, "30min": 1785, "1h": 3585, "2h": 7185, "4h": 14385, "1day": 86385, "1week": 604785, "1month": 2591985}
+SHARED_CANDLE_TTLS = {"1min": 50, "1m": 50, "5min": 260, "15min": 885, "30min": 1785, "4h": 3585, "2h": 7185, "4h": 14385, "1day": 86385, "1week": 604785, "1month": 2591985}
 
 
 def shared_candle_cache_key(symbol, interval, outputsize):
@@ -400,7 +399,7 @@ def format_rr(value):
     return f"1:{float(value):.2f}" if np.isfinite(value) else "—"
 
 
-def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE, trend_label="H1"):
+def adaptive_targets(entry, stop, direction, atr_value=None, structural_levels=(), profile=PROFILE, trend_label="H4"):
     """Calculate TP1/TP2/TP3 at 1.0R, 1.5R and 2.5R from the selected entry and SL."""
     entry = float(entry)
     stop = float(stop)
@@ -468,7 +467,7 @@ def structural_stop(entry, direction, atr_value, candles, profile=PROFILE):
     return float(stop)
 
 def add_shared_indicators(frame):
-    """Calculate EMA20/50/200 and ATR14 for the shared H1/M15 strategy."""
+    """Calculate EMA20/50/200 and ATR14 for the shared H4/M15 strategy."""
     data = frame.copy()
     data["ema20"] = ema(data["close"], 20)
     data["ema50"] = ema(data["close"], 50)
@@ -476,120 +475,255 @@ def add_shared_indicators(frame):
     data["atr"] = atr(data, 14)
     return data.dropna(subset=["open", "high", "low", "close", "ema20", "ema50", "ema200", "atr"]).copy()
 
-def build_shared_h1_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
-    """Standard shared H1 trend filter with independent M15 pullback, breakout and momentum entries."""
-    a, b = add_shared_indicators(entry_df), add_shared_indicators(trend_df)
-    if len(a) < 30 or len(b) < 205:
-        raise ValueError("Shared H1/M15 strategy needs 205 H1 candles and 30 M15 candles.")
-    x, prev, h1, h1_prev = a.iloc[-2], a.iloc[-3], b.iloc[-2], b.iloc[-3]
-    atr_m15, atr_h1 = float(x.atr), float(h1.atr)
-    if not np.isfinite(atr_m15) or atr_m15 <= 0 or not np.isfinite(atr_h1) or atr_h1 <= 0:
-        raise ValueError("M15/H1 ATR(14) is unavailable.")
+def add_pa_indicators(frame):
+    """Prepare OHLC, ATR and display-only RSI/ADX/MACD diagnostics; no EMA filters."""
+    data = frame.copy()
+    data["atr"] = atr(data, 14)
+    data["rsi"] = rsi(data["close"], 14)
+    data["adx"] = adx(data, 14)
+    macd_line = ema(data["close"], 12) - ema(data["close"], 26)
+    macd_signal = ema(macd_line, 9)
+    data["macd"] = macd_line
+    data["macd_signal"] = macd_signal
+    data["macd_hist"] = macd_line - macd_signal
+    return data.dropna(subset=["open", "high", "low", "close", "atr"]).copy()
 
-    # Standard H1 trend: price and EMA50 must agree relative to EMA200;
-    # EMA50 must slope in trend direction and remain clearly separated from EMA200.
-    ema_gap = abs(float(h1.ema50 - h1.ema200))
-    separated = ema_gap >= 0.05 * atr_h1
-    bull = bool(h1.close > h1.ema200 and h1.ema50 > h1.ema200 and
-                h1.ema50 > h1_prev.ema50 and separated)
-    bear = bool(h1.close < h1.ema200 and h1.ema50 < h1.ema200 and
-                h1.ema50 < h1_prev.ema50 and separated)
+def _pa_pivots(frame, left=2, right=2):
+    """Confirmed swing highs/lows; only pivots with right-side confirmation are returned."""
+    closed = frame.iloc[:-1].copy() if len(frame) > 1 else frame.copy()
+    highs = pd.to_numeric(closed["high"], errors="coerce").to_numpy(float)
+    lows = pd.to_numeric(closed["low"], errors="coerce").to_numpy(float)
+    ph, pl = [], []
+    for i in range(left, len(closed) - right):
+        wh = highs[i-left:i+right+1]
+        wl = lows[i-left:i+right+1]
+        if np.isfinite(highs[i]) and highs[i] >= np.nanmax(wh):
+            ph.append((i, float(highs[i])))
+        if np.isfinite(lows[i]) and lows[i] <= np.nanmin(wl):
+            pl.append((i, float(lows[i])))
+    return closed, ph, pl
 
-    # M15 completed candles only. Each entry method is an alternative, not an extra gate.
-    recent = a.iloc[-9:-2]
-    pullback_buy = bool(
-        (recent.low <= recent.ema50 + 0.20 * recent.atr).any() and
-        (recent.close >= recent.ema200).all() and
-        x.close > x.ema50 and x.close > x.open
-    )
-    pullback_sell = bool(
-        (recent.high >= recent.ema50 - 0.20 * recent.atr).any() and
-        (recent.close <= recent.ema200).all() and
-        x.close < x.ema50 and x.close < x.open
-    )
 
-    range_rows = a.iloc[-14:-2]
-    breakout_buy = bool(x.close > float(range_rows.high.max()) and x.close > x.ema50 and x.close > x.open)
-    breakout_sell = bool(x.close < float(range_rows.low.min()) and x.close < x.ema50 and x.close < x.open)
-
-    candle_range = max(float(x.high - x.low), 1e-12)
+def _pa_candle_patterns(frame, level_up=None, level_down=None):
+    """Evaluate confirmed M15 candle patterns on the latest completed candle."""
+    if len(frame) < 5:
+        return {}
+    x, p, mother = frame.iloc[-2], frame.iloc[-3], frame.iloc[-4]
+    rng = max(float(x.high - x.low), 1e-12)
     body = abs(float(x.close - x.open))
-    close_location = (float(x.close - x.low) / candle_range)
-    momentum_buy = bool(x.close > x.open and x.close > prev.high and x.close > x.ema50 and
-                        body >= 0.50 * candle_range and close_location >= 0.75)
-    momentum_sell = bool(x.close < x.open and x.close < prev.low and x.close < x.ema50 and
-                         body >= 0.50 * candle_range and close_location <= 0.25)
+    body_safe = max(body, rng * 0.02)
+    lower = min(float(x.open), float(x.close)) - float(x.low)
+    upper = float(x.high) - max(float(x.open), float(x.close))
+    bull_pin = bool(lower >= 2.0 * body_safe and upper <= 1.2 * body_safe and x.close > x.open and (x.close-x.low)/rng >= .60)
+    bear_pin = bool(upper >= 2.0 * body_safe and lower <= 1.2 * body_safe and x.close < x.open and (x.high-x.close)/rng >= .60)
+    bull_engulf = bool(x.close > x.open and p.close < p.open and x.open <= p.close and x.close >= p.open)
+    bear_engulf = bool(x.close < x.open and p.close > p.open and x.open >= p.close and x.close <= p.open)
+    inside_prev = bool(p.high <= mother.high and p.low >= mother.low)
+    inside_buy = bool(inside_prev and x.close > mother.high)
+    inside_sell = bool(inside_prev and x.close < mother.low)
+    fakey_buy = bool(inside_prev and x.low < p.low and x.close > p.low and x.close > x.open)
+    fakey_sell = bool(inside_prev and x.high > p.high and x.close < p.high and x.close < x.open)
+    retest_buy = bool(level_up is not None and p.close > level_up and x.low <= level_up and x.close > level_up and x.close > x.open)
+    retest_sell = bool(level_down is not None and p.close < level_down and x.high >= level_down and x.close < level_down and x.close < x.open)
+    momentum_buy = bool(x.close > x.open and body >= .55*rng and (x.close-x.low)/rng >= .80 and (level_up is not None and x.close > level_up))
+    momentum_sell = bool(x.close < x.open and body >= .55*rng and (x.high-x.close)/rng >= .80 and (level_down is not None and x.close < level_down))
+    return {
+        "PIN_BAR": (bull_pin, bear_pin),
+        "ENGULFING": (bull_engulf, bear_engulf),
+        "INSIDE_BAR_BREAKOUT": (inside_buy, inside_sell),
+        "FAKEY": (fakey_buy, fakey_sell),
+        "BREAKOUT_RETEST": (retest_buy, retest_sell),
+        "MOMENTUM_BREAKOUT": (momentum_buy, momentum_sell),
+    }
 
-    methods_buy = [("PULLBACK", pullback_buy), ("BREAKOUT", breakout_buy), ("MOMENTUM", momentum_buy)]
-    methods_sell = [("PULLBACK", pullback_sell), ("BREAKOUT", breakout_sell), ("MOMENTUM", momentum_sell)]
-    buy_method = next((name for name, ok in methods_buy if ok), None) if bull else None
-    sell_method = next((name for name, ok in methods_sell if ok), None) if bear else None
-    side = "BUY" if buy_method and not sell_method else "SELL" if sell_method and not buy_method else "WAIT"
-    method = buy_method if side == "BUY" else sell_method if side == "SELL" else None
-    score = 100 if side in ("BUY", "SELL") else 0
-    if score < int(min_score):
-        side, score, method = "WAIT", 0, None
+
+def _pa_structural_stop(entry, direction, atr_value, candles, signal_candle):
+    """Stop beyond the more conservative of the confirmed swing or signal-candle extreme."""
+    closed, piv_h, piv_l = _pa_pivots(candles)
+    if closed.empty:
+        raise ValueError("No completed candles for structural invalidation.")
+    if direction > 0:
+        candidates = [v for _, v in piv_l if v < entry]
+        swing = candidates[-1] if candidates else float(closed.low.tail(12).min())
+        invalidation = min(float(swing), float(signal_candle.low))
+        stop = invalidation - 0.15 * atr_value
+        risk = entry - stop
+    else:
+        candidates = [v for _, v in piv_h if v > entry]
+        swing = candidates[-1] if candidates else float(closed.high.tail(12).max())
+        invalidation = max(float(swing), float(signal_candle.high))
+        stop = invalidation + 0.15 * atr_value
+        risk = stop - entry
+    if not np.isfinite(risk) or risk <= 0 or risk > 6.0 * atr_value:
+        raise ValueError("Structural stop is invalid or wider than 6 ATR; setup skipped.")
+    return float(stop)
+
+
+def build_shared_h4_m15(entry_df, trend_df, min_score=40, asset="XAU/USD"):
+    """Price Action engine shared by XAU/USD and BTC/USD: H4 structure, M15 zone/pattern confirmation."""
+    a, b = add_pa_indicators(entry_df), add_pa_indicators(trend_df)
+    if len(a) < 40 or len(b) < 40:
+        raise ValueError("Price Action H4/M15 requires at least 40 candles on each timeframe.")
+    m15_closed, m15_ph, m15_pl = _pa_pivots(a)
+    h4_closed, h4_ph, h4_pl = _pa_pivots(b)
+    if len(h4_ph) < 2 or len(h4_pl) < 2 or len(m15_closed) < 10:
+        raise ValueError("Not enough confirmed swing structure for Price Action.")
+    x, prev = a.iloc[-2], a.iloc[-3]
+    h4 = b.iloc[-2]
+    atr_m15, atr_h4 = float(x.atr), float(h4.atr)
+    if not np.isfinite(atr_m15) or atr_m15 <= 0 or not np.isfinite(atr_h4) or atr_h4 <= 0:
+        raise ValueError("ATR(14) is unavailable for PA risk and zones.")
+
+    highs = [v for _, v in h4_ph[-8:]]
+    lows = [v for _, v in h4_pl[-8:]]
+    hh = highs[-1] > highs[-2]
+    lh = highs[-1] < highs[-2]
+    hl = lows[-1] > lows[-2]
+    ll = lows[-1] < lows[-2]
+    bull = bool(hh and hl and float(h4.close) > float(lows[-1]))
+    bear = bool(lh and ll and float(h4.close) < float(highs[-1]))
+    structure = "BULLISH HH/HL" if bull else "BEARISH LH/LL" if bear else "RANGE / MIXED"
+
+    market = float(x.close)
+    supports = sorted({v for _, v in (h4_pl[-30:] + m15_pl[-30:]) if v < market}, reverse=True)
+    resistances = sorted({v for _, v in (h4_ph[-30:] + m15_ph[-30:]) if v > market})
+    support = supports[0] if supports else float(h4_closed.low.tail(30).min())
+    resistance = resistances[0] if resistances else float(h4_closed.high.tail(30).max())
+    zone_half = max(0.20 * atr_h4, 0.10 * atr_m15)
+    near_support = bool(abs(float(x.low) - support) <= zone_half + 0.45 * atr_m15 or abs(market-support) <= zone_half + 0.45*atr_m15)
+    near_resistance = bool(abs(float(x.high) - resistance) <= zone_half + 0.45 * atr_m15 or abs(market-resistance) <= zone_half + 0.45*atr_m15)
+
+    # Breakout levels are calculated from candles preceding the two latest completed bars.
+    prior = m15_closed.iloc[-16:-2]
+    if len(prior) < 8:
+        raise ValueError("Insufficient M15 history to validate breakout levels.")
+    breakout_up = float(prior.high.max())
+    breakout_down = float(prior.low.min())
+    patterns = _pa_candle_patterns(a, breakout_up, breakout_down)
+    bull_patterns = [name for name, pair in patterns.items() if pair[0]]
+    bear_patterns = [name for name, pair in patterns.items() if pair[1]]
+    # A candle trigger is valid only at a meaningful support/resistance zone or a confirmed retest/breakout.
+    bull_trigger = bool(bull_patterns and (near_support or "BREAKOUT_RETEST" in bull_patterns or "MOMENTUM_BREAKOUT" in bull_patterns))
+    bear_trigger = bool(bear_patterns and (near_resistance or "BREAKOUT_RETEST" in bear_patterns or "MOMENTUM_BREAKOUT" in bear_patterns))
+    range_buy = bool(not bull and not bear and near_support and any(patterns[k][0] for k in ("PIN_BAR","ENGULFING","FAKEY")))
+    range_sell = bool(not bull and not bear and near_resistance and any(patterns[k][1] for k in ("PIN_BAR","ENGULFING","FAKEY")))
+    buy_valid = bool((bull and bull_trigger) or range_buy)
+    sell_valid = bool((bear and bear_trigger) or range_sell)
+    side = "BUY" if buy_valid and not sell_valid else "SELL" if sell_valid and not buy_valid else "WAIT"
+    direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
+    selected_patterns = bull_patterns if side == "BUY" else bear_patterns if side == "SELL" else []
+    method = ("PULLBACK" if near_support and side == "BUY" or near_resistance and side == "SELL" else
+              "BREAKOUT_RETEST" if "BREAKOUT_RETEST" in selected_patterns else
+              "MOMENTUM" if "MOMENTUM_BREAKOUT" in selected_patterns else "CANDLE_REVERSAL") if direction else None
+
+    # For a range, only trade the edges; never issue a signal from the middle third.
+    range_high = float(h4_closed.high.tail(40).max())
+    range_low = float(h4_closed.low.tail(40).min())
+    range_position = (market-range_low)/max(range_high-range_low, 1e-12)
+    mid_range = bool(not bull and not bear and 0.25 < range_position < 0.75)
+    if mid_range or (buy_valid and sell_valid):
+        side, direction, method, selected_patterns = "WAIT", 0, None, []
 
     now = datetime.now(timezone.utc)
     session, _ = market_session(now)
     market_open, market_state = gold_market_is_open(now) if asset == "XAU/USD" else (True, "24/7 MARKET")
     if not market_open:
-        side, score, method = "WAIT", 0, None
-    direction = 1 if side == "BUY" else -1 if side == "SELL" else 0
+        side, direction, method, selected_patterns = "WAIT", 0, None, []
 
-    market_entry = float(x.close)
-    limit_price = float(x.ema50)
-    # A pullback may use an EMA50 limit only after the confirmation candle closes.
-    limit_valid = bool(direction and method == "PULLBACK" and
-                        ((side == "BUY" and limit_price < market_entry) or
-                         (side == "SELL" and limit_price > market_entry)))
-    entry_type = "LIMIT" if limit_valid else "MARKET"
-    entry = limit_price if limit_valid else market_entry
-    risk_distance = 2.0 * atr_m15
-    sl = entry - direction * risk_distance if direction else np.nan
-    tps = [entry + direction * risk_distance * r for r in (1.0, 1.5, 2.5)] if direction else [np.nan] * 3
-    trend_dir = "BULLISH" if bull else "BEARISH" if bear else "NEUTRAL"
+    # LIMIT is allowed only for a confirmed pullback after the M15 candle has closed.
+    candidate_side, candidate_direction = side, direction
+    candidate_patterns = list(selected_patterns)
+    limit_level = support if direction > 0 else resistance if direction < 0 else np.nan
+    limit_valid = bool(direction and method == "PULLBACK" and np.isfinite(limit_level) and
+                       ((direction > 0 and limit_level < market) or (direction < 0 and limit_level > market)))
+    entry = float(limit_level) if limit_valid else market
+    entry_low = entry - zone_half if limit_valid else market
+    entry_high = entry + zone_half if limit_valid else market
+    signal_candle = x
+    if direction:
+        try:
+            sl = _pa_structural_stop(entry, direction, atr_m15, a, signal_candle)
+            risk = abs(entry-sl)
+            obstacle = resistance if direction > 0 else support
+            room = (obstacle-entry)*direction
+            if room > 0 and room < 2.5*risk:
+                raise ValueError("Opposing support/resistance is too close for the required 1:2.5 final target.")
+            tps = [entry + direction*risk*r for r in (1.0, 1.5, 2.5)]
+        except ValueError as exc:
+            side, direction, method = "WAIT", 0, None
+            limit_valid = False
+            entry, entry_low, entry_high = market, market, market
+            sl, tps = np.nan, [np.nan, np.nan, np.nan]
+            reason = f"WAIT — PRICE ACTION RISK CHECK FAILED: {exc}"
+    else:
+        sl, tps = np.nan, [np.nan, np.nan, np.nan]
+        reason = "WAIT — market structure, key zone and completed-candle confirmation are not aligned"
+
+    score = 100 if direction else 0
+    grade = "A" if direction else "—"
+    trend_direction = "BULLISH" if bull else "BEARISH" if bear else "RANGE"
     checks = {
-        "H1 price/EMA50/EMA200 trend alignment": bool(direction and (bull if side == "BUY" else bear)),
-        "H1 EMA50 slope and separation": bool(direction and separated),
-        "Selected M15 entry method: " + (method or "NONE"): bool(method),
-        "M15 completed-candle confirmation": bool(method),
+        "H4 market structure identified (HH/HL, LH/LL or range)": bool(structure),
+        f"H4 structure classification: {structure}": bool(candidate_direction),
+        "Directional structure or valid range edge": bool((bull if candidate_side == "BUY" else bear if candidate_side == "SELL" else (range_buy or range_sell)) if candidate_direction else False),
+        "Price at key support/resistance or confirmed breakout/retest": bool((near_support if candidate_side == "BUY" else near_resistance if candidate_side == "SELL" else False) or ("BREAKOUT_RETEST" in candidate_patterns or "MOMENTUM_BREAKOUT" in candidate_patterns)),
+        "Completed M15 candle pattern confirmation": bool(candidate_patterns),
+        "Not entering the middle of a range": not mid_range,
+        "Structural invalidation and 1:2.5 final R:R valid": bool(direction and np.isfinite(sl) and np.isfinite(tps[2])),
     }
+    for _pattern_name, _pattern_directions in patterns.items():
+        checks[f"M15 {_pattern_name} trigger"] = bool(
+            candidate_direction and (_pattern_directions[0] if candidate_direction > 0 else _pattern_directions[1])
+        )
+    reason = (f"Price Action {structure}; {', '.join(candidate_patterns)}; {method or 'SETUP'}; {('LIMIT' if limit_valid else 'MARKET')} entry") if direction else locals().get("reason", "WAIT — Price Action conditions incomplete")
+    limit_sl = float(sl) if direction and limit_valid else np.nan
+    limit_tps = [float(v) for v in tps] if direction and limit_valid else [np.nan, np.nan, np.nan]
     return {
-        "side": side, "score": score, "grade": "A" if direction else "—",
-        "risk_label": "RULES VALID — " + (method or "WAIT"), "session": session,
-        "market_open": market_open, "market_state": market_state,
-        "price": float(entry) if direction else np.nan,
-        "market_price": market_entry, "entry_low": float(entry) if direction else np.nan,
-        "entry_high": float(entry) if direction else np.nan,
-        "pullback_zone_low": limit_price if direction else np.nan,
-        "pullback_zone_high": limit_price if direction else np.nan,
-        "pullback_ema50": limit_price, "limit_price": limit_price, "entry_type": entry_type,
+        "side": side, "score": score, "grade": grade,
+        "risk_label": "PRICE ACTION VALID" if direction else "NO TRADE",
+        "session": session, "market_open": market_open, "market_state": market_state,
+        "price": float(entry) if direction else np.nan, "market_price": market,
+        "entry_low": float(entry_low) if direction else np.nan,
+        "entry_high": float(entry_high) if direction else np.nan,
+        "limit_reference_buy": float(support) if direction > 0 else np.nan,
+        "limit_reference_sell": float(resistance) if direction < 0 else np.nan,
+        "limit_price": float(limit_level) if limit_valid else np.nan,
+        "limit_sl": limit_sl, "limit_tps": limit_tps,
+        "entry_type": "LIMIT" if limit_valid else "MARKET",
         "sl": float(sl) if direction else np.nan, "tps": tps,
         "rr": "1:2.50" if direction else "—", "invalidation": float(sl) if direction else np.nan,
-        "reason": (f"H1 standard trend + M15 {method} confirmation; {entry_type} selected") if direction else "WAIT — standard H1 trend or completed M15 entry confirmation is missing",
-        "checks": checks, "entry_method": method,
-        "enabled_entry_methods": ["PULLBACK", "BREAKOUT", "MOMENTUM"],
-        "entry_method_status": {"PULLBACK": bool(pullback_buy or pullback_sell),
-                                "BREAKOUT": bool(breakout_buy or breakout_sell),
-                                "MOMENTUM": bool(momentum_buy or momentum_sell)},
-        "rsi": np.nan, "adx": np.nan, "atr": atr_m15, "atr_m15": atr_m15,
-        "support_level": np.nan, "resistance_level": np.nan, "target_levels": [],
-        "trend_direction": trend_dir, "trend_15m": "—", "trend_1h": trend_dir,
-        "trend_4h": "—", "trend_1d": "—", "ema50_trend": float(h1.ema50),
-        "ema50_entry": float(x.ema50), "ema20_trend": float(h1.ema20), "ema20_entry": float(x.ema20),
-        "entry_label": "M15", "profile": "Unified", "trend_label": "H1",
-        "setup_type": "TREND" if direction else "WAIT", "candle_time": a.index[-2],
-        "signal_number": None, "stop_atr_multiple": 2.0, "target_r_multiples": [1.0, 1.5, 2.5],
-        "exit_on_m15_ema50_cross": False, "exit_on_h1_ema50_cross": False,
-        "strategy_id": "AFG_SHARED_H1_M15_STANDARD_3ENTRY",
+        "reason": reason, "checks": checks, "entry_method": method,
+        "pa_patterns": candidate_patterns, "market_structure": structure,
+        "manual_pre_trade_checks": [
+            "Verify high-impact economic news and current liquidity/spread manually.",
+            "Calculate position size from account balance, permitted risk and structural SL distance.",
+            "Save chart screenshot and entry rationale in the trading journal.",
+        ],
+        "support_level": float(support), "resistance_level": float(resistance),
+        "support_zones": [[float(v-zone_half), float(v+zone_half)] for v in supports[:3]],
+        "resistance_zones": [[float(v-zone_half), float(v+zone_half)] for v in resistances[:3]],
+        "range_position": float(range_position), "mid_range_blocked": mid_range,
+        "target_levels": sorted(set(supports[:3] + resistances[:3])),
+        "rsi": float(x.rsi), "adx": float(x.adx), "macd": float(x.macd),
+        "macd_signal": float(x.macd_signal), "macd_hist": float(x.macd_hist),
+        "atr": atr_m15, "atr_m15": atr_m15,
+        "trend_direction": trend_direction, "trend_15m": "—", "trend_4h": trend_direction,
+        "trend_1d": "—", "ema50_trend": np.nan,
+        "ema50_entry": np.nan, "ema20_trend": np.nan, "ema20_entry": np.nan,
+        "entry_label": "M15", "profile": "Unified", "trend_label": "H4",
+        "setup_type": "PRICE_ACTION" if direction else "WAIT", "candle_time": a.index[-2],
+        "signal_number": None, "stop_atr_multiple": np.nan,
+        "target_r_multiples": [1.0, 1.5, 2.5],
+        "exit_on_m15_ema50_cross": False, "exit_on_h4_ema50_cross": False,
+        "strategy_id": "AFG_PRICE_ACTION_H4_M15",
     }
 
+
 def build_signal(entry_df, trend_df, min_adx, min_score, asset,
-                 entry_label="M15", trend_label="H1"):
-    """Shared H1/M15 Rule-Based Trend for both XAU/USD and BTC/USD."""
+                 entry_label="M15", trend_label="H4"):
+    """Shared H4/M15 Price Action engine for both XAU/USD and BTC/USD."""
     if asset in ("XAU/USD", "BTC/USD"):
-        return build_shared_h1_m15(entry_df, trend_df, min_score, asset=asset)
+        return build_shared_h4_m15(entry_df, trend_df, min_score, asset=asset)
     a, b = add_indicators(entry_df), add_indicators(trend_df)
     if min(len(a), len(b)) < 5: raise ValueError(f"Not enough {entry_label}/{trend_label} candles for EMA200.")
     x, p, trend = a.iloc[-2], a.iloc[-3], b.iloc[-2]
@@ -647,21 +781,32 @@ def build_signal(entry_df, trend_df, min_adx, min_score, asset,
         "price":price,"entry_low":entry_low,"entry_high":entry_high,"sl":sl,"tps":tps,"rr":rr,"invalidation":invalidation,"reason":reason,"checks":checks,
         "rsi":float(trend.rsi),"adx":float(trend.adx),"atr":volatility,"support_level":support,"resistance_level":resistance,
         "target_levels":sorted(set(float(v) for v in piv_l[-30:]+piv_h[-30:] if np.isfinite(v))),"trend_direction":trend_dir,
-        "trend_15m":trend_dir if trend_label=="M15" else "—","trend_1h":trend_dir if trend_label=="H1" else "—",
-        "trend_4h":trend_dir if trend_label=="H4" else "—","trend_1d":"—","ema20_trend":float(trend.ema20),"ema20_entry":float(x.ema20),
+        "trend_15m":trend_dir if trend_label=="M15" else "—","trend_4h":trend_dir if trend_label=="H4" else "—","trend_1d":"—","ema20_trend":float(trend.ema20),"ema20_entry":float(x.ema20),
         "entry_label":entry_label,"profile":PROFILE,"trend_label":trend_label,"setup_type":"TREND" if side in ("BUY","SELL") else "WAIT",
         "candle_time":a.index[-2],"signal_number":None}
 
 
 def apply_live_quote_to_signal(signal, quote, entry_candles):
-    """Use the same structural SL and selected H1/H4 R-multiple targets as the site."""
+    """Use the same structural SL and selected H4/H4 R-multiple targets as the site."""
     price = float(quote)
     volatility = float(signal["atr"])
     if len(entry_candles) < 9 or not np.isfinite(volatility) or volatility <= 0:
         raise ValueError("Not enough completed candles to calculate risk from the live quote")
     direction = 1 if signal["side"] == "BUY" else -1
     signal["price"] = price
-    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
+    if signal.get("strategy_id") == "AFG_PRICE_ACTION_H4_M15":
+        original_stop = float(signal.get("sl", np.nan))
+        if np.isfinite(original_stop) and ((direction > 0 and price <= original_stop) or (direction < 0 and price >= original_stop)):
+            raise ValueError("Live quote has already crossed the setup's structural invalidation level.")
+        key_level = float(signal.get("support_level" if direction > 0 else "resistance_level", np.nan))
+        if np.isfinite(key_level) and ((direction > 0 and price < key_level - 0.15 * volatility) or (direction < 0 and price > key_level + 0.15 * volatility)):
+            raise ValueError("Live quote has broken the key Price Action support/resistance zone.")
+        signal["sl"] = _pa_structural_stop(price, direction, volatility, entry_candles, entry_candles.iloc[-2])
+        signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
+                                          signal.get("target_levels", ()), PROFILE,
+                                          signal.get("trend_label", "H4"))
+        signal["rr"] = "1:2.50"
+    elif signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H4_M15", "AFG_SHARED_H4_M15", "AFG_SHARED_H4_M15_STANDARD_3ENTRY"):
         risk_distance = 2.0 * volatility
         signal["sl"] = price - direction * risk_distance
         signal["tps"] = [price + direction * risk_distance * multiple for multiple in (1.0, 1.5, 2.5)]
@@ -670,7 +815,7 @@ def apply_live_quote_to_signal(signal, quote, entry_candles):
         signal["sl"] = structural_stop(price, direction, volatility, entry_candles)
         signal["tps"] = adaptive_targets(price, signal["sl"], direction, volatility,
                                           signal.get("target_levels", ()), PROFILE,
-                                          signal.get("trend_label", "H1"))
+                                          signal.get("trend_label", "H4"))
     target_rrs = calculate_target_rrs(price, signal["sl"], signal["tps"])
     signal["rr"] = format_rr(target_rrs[2])
     signal["live_quote_time"] = utc_now()
@@ -783,7 +928,7 @@ def closed_candles_after(candles, value):
 
 
 def find_limit_entry_touch(active_row, candles):
-    """Find the first completed H1 candle intersecting the saved LIMIT zone."""
+    """Find the first completed H4 candle intersecting the saved LIMIT zone."""
     try:
         low = float(active_row["zone_low"])
         high = float(active_row["zone_high"])
@@ -849,7 +994,7 @@ def terminal_trade_event(active_row, candles):
     return None
 
 
-def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
+def manage_active_trade(active_row, candles, live_quote=None, h4_candles=None):
     """Keep scanner-side LIMIT activation and SL/TP3 lifecycle aligned with the app."""
     opened_at = active_row.get("trade_opened_at")
     entry_type = str(active_row.get("entry_type", "MARKET")).upper()
@@ -916,18 +1061,18 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
         except Exception as expiry_exc:
             if not active_row.get("expires_at"):
                 raise RuntimeError("Pending LIMIT has no persisted expiry timestamp; refusing unsafe continuation.") from expiry_exc
-        # Pending XAU LIMIT is cancelled if a completed H1 candle closes across H1 EMA50.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
+        # Pending XAU LIMIT is cancelled if a completed H4 candle closes across H4 EMA50.
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H4_M15", "AFG_SHARED_H4_M15", "AFG_SHARED_H4_M15_STANDARD_3ENTRY"):
             try:
-                h1_data = add_shared_indicators(h1_candles) if h1_candles is not None else None
-                h1_last = h1_data.iloc[-2] if h1_data is not None and len(h1_data) >= 3 else None
+                h4_data = add_shared_indicators(h4_candles) if h4_candles is not None else None
+                h4_last = h4_data.iloc[-2] if h4_data is not None and len(h4_data) >= 3 else None
                 pending_side = str(active_row.get("direction", "")).upper()
-                h1_cancel = bool(h1_last is not None and (
-                    (pending_side == "BUY" and float(h1_last.close) < float(h1_last.ema50)) or
-                    (pending_side == "SELL" and float(h1_last.close) > float(h1_last.ema50))))
-                if h1_cancel:
-                    close_at = pd.Timestamp(h1_data.index[-2]).isoformat()
-                    reason = "PENDING LIMIT CANCELLED — H1 CLOSED ACROSS H1 EMA50"
+                h4_cancel = bool(h4_last is not None and (
+                    (pending_side == "BUY" and float(h4_last.close) < float(h4_last.ema50)) or
+                    (pending_side == "SELL" and float(h4_last.close) > float(h4_last.ema50))))
+                if h4_cancel:
+                    close_at = pd.Timestamp(h4_data.index[-2]).isoformat()
+                    reason = "PENDING LIMIT CANCELLED — H4 CLOSED ACROSS H4 EMA50"
                     update_signal_lifecycle(active_row["signal_key"], "INVALIDATED", reason, close_at)
                     return None, reason
             except Exception:
@@ -971,7 +1116,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
                 {
                     "trade_opened_at": touch_time,
                     "last_review_at": utc_now().isoformat(),
-                    "last_review_reason": "ENTRY ACTIVATED BY COMPLETED H1 CANDLE TOUCH",
+                    "last_review_reason": "ENTRY ACTIVATED BY COMPLETED H4 CANDLE TOUCH",
                 },
             )
             if rows:
@@ -1005,7 +1150,7 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
 
         # Evaluate the M15 EMA50 trend exit after fixed SL/TP checks. If the
         # completed candle already touched SL or 2.5R TP3, that price exit wins.
-        if active_row.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY") or active_row.get("asset") == "XAU/USD":
+        if active_row.get("strategy_id") in ("XAU_CLASSIC_H4_M15", "AFG_SHARED_H4_M15", "AFG_SHARED_H4_M15_STANDARD_3ENTRY"):
             try:
                 m15_data = add_shared_indicators(candles)
                 m15_last = m15_data.iloc[-2] if len(m15_data) >= 3 else None
@@ -1028,8 +1173,9 @@ def manage_active_trade(active_row, candles, live_quote=None, h1_candles=None):
         return active_row, "OPEN"
     return active_row, "PENDING_LIMIT"
 
-def calculate_limit_snapshot(signal, signal_key, created_at):
-    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
+def calculate_limit_snapshot(signal, signal_key, created_at=None):
+    """Build a LIMIT zone for legacy strategies; Shared H4/M15 strategy uses its selected MARKET/LIMIT entry."""
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H4_M15", "AFG_SHARED_H4_M15") and signal.get("strategy_id") != "AFG_PRICE_ACTION_H4_M15":
         side = str(signal.get("side", "WAIT")).upper()
         limit_price = float(signal.get("limit_price", signal.get("pullback_ema50", np.nan)))
         market = float(signal.get("market_price", signal["price"]))
@@ -1058,82 +1204,98 @@ def calculate_limit_snapshot(signal, signal_key, created_at):
     market = float(signal["price"])
     atr_value = float(signal["atr"])
     side = signal["side"]
+    profile = signal.get("profile", "Unified")
+    # A zone is a band around recent support (BUY) or resistance (SELL),
+    # with width scaled to current volatility rather than a hard-coded price.
     half_width = max(atr_value * 0.15, abs(market) * 0.00005)
     if side == "BUY":
-        level = float(signal.get("support_level", np.nan))
+        level = float(signal.get("limit_reference_buy", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("support_level", np.nan))
         low, high = level - half_width, level + half_width
-        available = np.isfinite(level) and high < market - 0.05 * atr_value
+        available = bool(signal.get("entry_type") == "LIMIT" and np.isfinite(level) and high < market - 0.05 * atr_value)
         direction = 1
-        structural_sl = low - 0.35 * atr_value
+        try:
+            _pa_frame = signal.get("_entry_data")
+            structural_sl = _pa_structural_stop((low + high) / 2.0, direction, atr_value, _pa_frame, _pa_frame.iloc[-2])
+        except Exception:
+            structural_sl = low - 0.35 * atr_value
+        _saved_limit_sl = signal.get("limit_sl")
+        if _saved_limit_sl is not None and np.isfinite(float(_saved_limit_sl)):
+            structural_sl = float(_saved_limit_sl)
     elif side == "SELL":
-        level = float(signal.get("resistance_level", np.nan))
+        level = float(signal.get("limit_reference_sell", np.nan))
+        if not np.isfinite(level):
+            level = float(signal.get("resistance_level", np.nan))
         low, high = level - half_width, level + half_width
-        available = np.isfinite(level) and low > market + 0.05 * atr_value
+        available = bool(signal.get("entry_type") == "LIMIT" and np.isfinite(level) and low > market + 0.05 * atr_value)
         direction = -1
-        structural_sl = high + 0.35 * atr_value
+        try:
+            _pa_frame = signal.get("_entry_data")
+            structural_sl = _pa_structural_stop((low + high) / 2.0, direction, atr_value, _pa_frame, _pa_frame.iloc[-2])
+        except Exception:
+            structural_sl = high + 0.35 * atr_value
+        _saved_limit_sl = signal.get("limit_sl")
+        if _saved_limit_sl is not None and np.isfinite(float(_saved_limit_sl)):
+            structural_sl = float(_saved_limit_sl)
     else:
         low = high = structural_sl = np.nan
-        available, direction = False, 0
-    row = {
-        "signal_key": signal_key,
-        "limit_available": bool(available),
-        "created_at": created_at,
-    }
+        available = False
+        direction = 0
+    row = {"signal_key": signal_key, "limit_available": bool(available),
+           "created_at": created_at or datetime.now(timezone.utc).isoformat()}
     if available:
         midpoint = (low + high) / 2.0
         risk_distance = abs(midpoint - structural_sl)
-        if not np.isfinite(risk_distance) or risk_distance <= 0:
+        opposing = float(signal.get("resistance_level" if direction > 0 else "support_level", np.nan))
+        room = (opposing - midpoint) * direction if np.isfinite(opposing) else np.inf
+        if (not np.isfinite(risk_distance) or risk_distance <= 0
+                or (room > 0 and room < 2.5 * risk_distance)):
+            available = False
             row["limit_available"] = False
         else:
-            targets = adaptive_targets(
-                midpoint, structural_sl, direction, atr_value,
-                signal.get("target_levels", ()), PROFILE,
-                signal.get("trend_label", "H1"),
-            )
-            row.update({
-                "entry_low": low, "entry_high": high, "entry_mid": midpoint,
-                "stop_loss": structural_sl, "tp1": targets[0],
-                "tp2": targets[1], "tp3": targets[2],
-            })
+            limit_tps = adaptive_targets(midpoint, structural_sl, direction, atr_value,
+                                         signal.get("target_levels", ()), profile,
+                                         signal.get("trend_label", "H4"))
+            row.update({"entry_low": low, "entry_high": high, "entry_mid": midpoint,
+                        "stop_loss": structural_sl, "tp1": limit_tps[0],
+                        "tp2": limit_tps[1], "tp3": limit_tps[2]})
     return row
 
-
-def choose_entry_plan(signal, limit_row):
+def choose_entry_plan(signal, limit_candidate):
+    """Shared H4/M15 strategy uses its selected MARKET/LIMIT entry; legacy strategies may use validated LIMIT zones."""
     market_price = float(signal["price"])
-    if signal.get("asset") in ("XAU/USD", "BTC/USD") or signal.get("strategy_id") in ("XAU_CLASSIC_H1_M15", "AFG_SHARED_H1_M15", "AFG_SHARED_H1_M15_STANDARD_3ENTRY"):
+    if signal.get("strategy_id") in ("XAU_CLASSIC_H4_M15", "AFG_SHARED_H4_M15") and signal.get("strategy_id") != "AFG_PRICE_ACTION_H4_M15":
         market_price = float(signal.get("market_price", signal["price"]))
-        if limit_row and limit_row.get("limit_available"):
-            price = float(limit_row["entry_mid"])
+        if limit_candidate and limit_candidate.get("limit_available"):
+            price = float(limit_candidate["entry_mid"])
             distance_atr = abs(market_price - price) / max(float(signal.get("atr_m15", signal.get("atr", 1.0))), 1e-9)
             if distance_atr <= 2.25:
                 return {"entry_type":"LIMIT","entry_price":price,"zone_low":price,"zone_high":price,
-                        "stop_loss":float(limit_row["stop_loss"]),
-                        "tps":[float(limit_row[k]) for k in ("tp1","tp2","tp3")]}
+                        "stop_loss":float(limit_candidate["stop_loss"]),
+                        "tps":[float(limit_candidate[k]) for k in ("tp1","tp2","tp3")]}
         return {"entry_type":"MARKET","entry_price":market_price,"zone_low":market_price,"zone_high":market_price,
                 "stop_loss":float(signal["sl"]),"tps":[float(v) for v in signal["tps"]]}
     atr_value = max(float(signal["atr"]), 1e-9)
-    if limit_row.get("limit_available"):
-        low, high = float(limit_row["entry_low"]), float(limit_row["entry_high"])
-        midpoint, stop = float(limit_row["entry_mid"]), float(limit_row["stop_loss"])
-        targets = [float(limit_row[k]) for k in ("tp1", "tp2", "tp3")]
-        valid = (
-            np.isfinite(low) and np.isfinite(high) and np.isfinite(midpoint)
-            and low < high and low <= midpoint <= high
-            and np.isfinite(stop) and all(np.isfinite(v) for v in targets)
-        )
-        distance_atr = abs(market_price - midpoint) / atr_value if valid else float("inf")
-        if valid and distance_atr <= 2.25:
-            return {
-                "entry_type": "LIMIT", "entry_price": midpoint,
-                "zone_low": low, "zone_high": high,
-                "stop_loss": stop, "tps": targets,
-            }
-    return {
-        "entry_type": "MARKET", "entry_price": market_price,
-        "zone_low": market_price, "zone_high": market_price,
-        "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]],
-    }
-
+    if limit_candidate and limit_candidate.get("limit_available"):
+        low = float(limit_candidate.get("entry_low", np.nan))
+        high = float(limit_candidate.get("entry_high", np.nan))
+        midpoint = float(limit_candidate.get("entry_mid", np.nan))
+        stop = float(limit_candidate.get("stop_loss", np.nan))
+        targets = [float(limit_candidate.get(k, np.nan)) for k in ("tp1", "tp2", "tp3")]
+        zone_valid = (np.isfinite(low) and np.isfinite(high) and np.isfinite(midpoint)
+                      and low < high and low <= midpoint <= high
+                      and np.isfinite(stop) and all(np.isfinite(v) for v in targets))
+        distance_atr = abs(market_price - midpoint) / atr_value if zone_valid else float("inf")
+        # Prefer LIMIT when a real, validated structural pullback zone exists and is
+        # still reasonably reachable. Never fabricate a zone just to force LIMIT.
+        if zone_valid and distance_atr <= 2.25:
+            return {"entry_type": "LIMIT", "entry_price": midpoint,
+                    "zone_low": low, "zone_high": high,
+                    "stop_loss": stop, "tps": targets}
+    return {"entry_type": "MARKET", "entry_price": market_price,
+            "zone_low": market_price, "zone_high": market_price,
+            "stop_loss": float(signal["sl"]), "tps": [float(v) for v in signal["tps"]]}
 
 def make_signal_key(asset, profile, side, candle_time, publication_time):
     raw = (
@@ -1425,15 +1587,16 @@ def should_replace(active_row, candidate):
 
 
 def has_meaningful_non_scalping_capacity(signal, frames):
-    """Validate M15 confirmation is attached only to an H1 trend setup."""
+    """Validate M15 confirmation is attached only to an H4 trend setup."""
     # M15 is a confirmation timeframe, not an independent scalping signal.
-    return signal.get("entry_label") == "M15" and signal.get("trend_label") == "H1"
+    return signal.get("entry_label") == "M15" and signal.get("trend_label") == "H4"
 
 
 def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_candidate=None):
     profile = PROFILE
     candidate = prebuilt_candidate or build_signal(entry_df, trend_df, MIN_ADX, MIN_SCORE, asset)
     candidate["profile"] = profile
+    candidate["asset"] = asset
 
     # Both assets must be rebased to a fresh spot quote before entry type,
     # SL and RR targets are selected. Never publish a candle-close price as MARKET.
@@ -1464,7 +1627,7 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
             close_time = utc_now().isoformat()
             reason = (
                 f"REPLACED BY INDEPENDENT SCANNER: NEW VALID {candidate['side']} "
-                "RULE-BASED TREND SETUP"
+                "PRICE ACTION SETUP"
             )
             update_signal_lifecycle(active["signal_key"], "INVALIDATED", reason, close_time)
             print(f"Previous signal closed for replacement: {active['signal_key']}")
@@ -1475,7 +1638,7 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
             # Keep gold snapshots unchanged during market closure, but continue
             # to monitor active BTC and open XAU trades when data is available.
             lifecycle_frames = candidate.get("_available_frames") or {}
-            active_tf = str(active.get("entry_timeframe") or "H1")
+            active_tf = str(active.get("entry_timeframe") or "H4")
             lifecycle_candles = lifecycle_frames.get(active_tf, entry_df)
             # Even while gold is closed, the real-time pending LIMIT deadline
             # continues. An already-open trade/snapshot is otherwise preserved.
@@ -1483,7 +1646,7 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
                 if not active.get("trade_opened_at") and str(active.get("entry_type", "")).upper() == "LIMIT":
                     managed, lifecycle = manage_active_trade(
                         active, lifecycle_candles, live_quote=None,
-                        h1_candles=lifecycle_frames.get("H1")
+                        h4_candles=lifecycle_frames.get("H4")
                     )
                     if managed is None:
                         return f"{asset}/{profile}: pending signal closed during market closure ({lifecycle})"
@@ -1491,7 +1654,7 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
             managed, lifecycle = manage_active_trade(
                 active, lifecycle_candles,
                 live_quote=live_quote if asset == "XAU/USD" else None,
-                h1_candles=lifecycle_frames.get("H1") if asset == "XAU/USD" else None,
+                h4_candles=lifecycle_frames.get("H4") if asset == "XAU/USD" else None,
             )
             if managed is not None:
                 return f"{asset}/{profile}: existing ACTIVE signal retained ({lifecycle})"
@@ -1536,13 +1699,13 @@ def deliver_recent_active_signals():
 
 
 def evaluate_auto_timeframe(asset):
-    """Evaluate only H1 trend setup with M15 entry confirmation."""
+    """Evaluate only H4 market structure with completed M15 Price Action confirmation."""
     frames, failures = {}, []
     for interval, label in TIMEFRAME_SPECS:
         try:
             frame = fetch_candles(asset, interval, 300)
-            if len(frame) < 205:
-                raise RuntimeError(f"Only {len(frame)} {label} candles; 205 required for EMA200")
+            if len(frame) < 40:
+                raise RuntimeError(f"Only {len(frame)} {label} candles; 40 required for Price Action structure")
             frames[label] = frame
         except Exception as exc:
             failures.append(f"{label}: {exc}")
@@ -1571,7 +1734,7 @@ def evaluate_auto_timeframe(asset):
     valid = [c for c in candidates if c.get("side") in ("BUY", "SELL")]
     selected = max(valid, key=lambda c: c["opportunity_rank"]) if valid else (candidates[0] if candidates else None)
     if selected is None:
-        raise RuntimeError("No usable H1 trend setup with M15 confirmation. " + " | ".join(failures))
+        raise RuntimeError("No usable H4 structure with M15 Price Action confirmation. " + " | ".join(failures))
     selected["candidate_count"] = len(valid)
     selected["candidate_failures"] = failures
     selected["scanned_timeframes"] = list(frames.keys())
@@ -1586,7 +1749,7 @@ def main():
             market_data[asset] = evaluate_auto_timeframe(asset)
             chosen = market_data[asset]
             if chosen.get("side") in ("BUY", "SELL"):
-                print(f"{asset}: H1 trend scan with M15 entry confirmation; valid candidates={chosen['candidate_count']}")
+                print(f"{asset}: H4 trend scan with M15 entry confirmation; valid candidates={chosen['candidate_count']}")
             else:
                 print(f"{asset}: no valid early setup on available timeframe pairs")
         except TwelveDataRateLimit as exc:
