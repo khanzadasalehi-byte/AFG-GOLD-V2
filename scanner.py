@@ -1670,6 +1670,23 @@ def process_asset(asset, entry_df, trend_df=None, live_quote=None, prebuilt_cand
         f"New signal stored: {asset} {profile} {saved.get('direction')} "
         f"#{saved.get('signal_number')} key={saved.get('signal_key')}"
     )
+    # Attempt delivery immediately after the independent scanner publishes.
+    # The database trigger may already have claimed/sent this same signal;
+    # the shared unique signal_key outbox makes this attempt safely idempotent.
+    try:
+        delivered = deliver_signal(saved)
+        print(
+            f"Immediate scanner Telegram attempt: "
+            f"{'SENT' if delivered else 'already claimed/sent or safely blocked'} "
+            f"for {saved.get('signal_key')}"
+        )
+    except Exception as delivery_exc:
+        # Do not undo a valid signal because Telegram is temporarily unavailable.
+        # The end-of-run active-signal sweep remains the recovery path.
+        print(
+            f"Immediate scanner Telegram attempt deferred for "
+            f"{saved.get('signal_key')}: {delivery_exc}"
+        )
     return f"{asset}/{profile}: created signal #{saved.get('signal_number')}"
 
 
